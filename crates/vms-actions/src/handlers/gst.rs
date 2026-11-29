@@ -374,6 +374,39 @@ pub fn wait_for_eos(pipeline: &gstreamer::Pipeline) -> Result<(), VmsError> {
     Ok(())
 }
 
+/// Play `pipeline` until EOS and check that it wrote a readable video to
+/// `output`. On a pipeline error, a missing or empty file, or a file with no
+/// video stream, removes whatever was written and returns an error.
+pub fn run_to_file(pipeline: &gstreamer::Pipeline, output: &Path) -> Result<(), VmsError> {
+    let result = pipeline
+        .set_state(gstreamer::State::Playing)
+        .map_err(|e| VmsError::Media(format!("set playing: {e}")))
+        .and_then(|_| wait_for_eos(pipeline));
+    pipeline.set_state(gstreamer::State::Null).ok();
+    let result = result.and_then(|()| check_output_file(output));
+    if result.is_err() {
+        std::fs::remove_file(output).ok();
+    }
+    result
+}
+
+/// An encoder that fails on a short clip can let the pipeline reach EOS
+/// without posting an error, leaving a file with no video in it.
+fn check_output_file(output: &Path) -> Result<(), VmsError> {
+    let len = std::fs::metadata(output)
+        .map_err(|e| VmsError::Media(format!("no output file was written: {e}")))?
+        .len();
+    if len == 0 {
+        return Err(VmsError::Media("the output file is empty".into()));
+    }
+    if probe_video(output).is_none() {
+        return Err(VmsError::Media(
+            "the output file has no video, the encoder produced no frames".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn make_test_clip(path: &Path) {
     make_test_clip_with(path, "openh264enc ! h264parse");
