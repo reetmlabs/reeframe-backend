@@ -78,7 +78,7 @@ Pipelines reload without a restart, and each camera only runs what its enabled p
 
 ## Quick start
 
-With Docker Compose:
+With Docker Compose, building the image from source:
 
 ```bash
 git clone https://github.com/reetmlabs/reeframe-backend.git
@@ -137,12 +137,7 @@ The Ubuntu package ships its own gst-libav 1.24.2 in `/usr/lib/reeframe/gstreame
 GST_PLUGIN_PATH=/usr/lib/reeframe/gstreamer-1.0 gst-inspect-1.0 libav | grep Version   # 1.24.2
 ```
 
-The Docker image is `ghcr.io/reetmlabs/reeframe-backend:<version>` (and `latest`). It keeps its data in `/var/lib/reeframe` and works with host networking:
-
-```bash
-docker run -d --name reeframe --network host --env-file /etc/reeframe/env \
-  -v reeframe-data:/var/lib/reeframe ghcr.io/reetmlabs/reeframe-backend:0.3.0
-```
+A Docker image on GHCR is published from 0.4.0 on, once it is built against an FFmpeg without GPL libraries. Until then, run the backend in Docker by building it from source with `docker compose up -d --build` as in [Quick start](#quick-start).
 
 ## Building from source
 
@@ -216,7 +211,7 @@ The defaults assume a trusted local network. The API is plain HTTP, and the RTSP
 
 ## Platforms
 
-Linux on amd64 and arm64, as a Docker image, a `.deb` package or a plain binary. Windows support is in progress.
+Linux on amd64 and arm64, as a `.deb` package or a plain binary, or in Docker built from source (a published image follows in 0.4.0). Windows support is in progress.
 
 ## Status
 
