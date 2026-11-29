@@ -2335,6 +2335,12 @@ mod attach_tests {
         late_viewer_loses_no_frames("subrestream");
     }
 
+    /// The port in an `rtsp://host:port/path` URL.
+    fn url_port(url: &str) -> u16 {
+        let authority = url.trim_start_matches("rtsp://").split('/').next().unwrap();
+        authority.rsplit_once(':').unwrap().1.parse().unwrap()
+    }
+
     /// Connects to `url`, plays, and returns how long PLAY took to be sent along
     /// with the connection.
     fn timed_play(port: u16, url: &str) -> (Duration, std::net::TcpStream) {
@@ -2350,11 +2356,8 @@ mod attach_tests {
         use crate::restream::{RestreamServer, StreamQuality};
 
         gstreamer::init().unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
         let server = RestreamServer::new(
-            &format!("127.0.0.1:{port}"),
+            "127.0.0.1:0",
             None,
             None,
             crate::MediaConfig::default().rtsp_client_threads,
@@ -2384,6 +2387,7 @@ mod attach_tests {
             let url = server.restream_url(camera_id, StreamQuality::Main).unwrap();
             cameras.push((camera_id, pipeline, url));
         }
+        let port = url_port(&cameras[0].2);
 
         let viewers: Vec<_> = cameras
             .iter()

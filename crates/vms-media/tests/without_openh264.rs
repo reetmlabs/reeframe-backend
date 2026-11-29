@@ -62,13 +62,6 @@ fn connect(url: &str) -> gstreamer::Element {
     pipeline
 }
 
-/// A TCP port that was free a moment ago. Restream URLs carry the bind port,
-/// so the restream server cannot bind port 0.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// Bytes a restream viewer receives in `duration`.
 fn watch(url: &str, duration: Duration) -> u64 {
     let pipeline = gstreamer::parse::launch(&format!(
@@ -111,7 +104,7 @@ async fn recording_restream_motion_and_snapshots_work_without_openh264() {
     let (live_tx, _live_rx) = tokio::sync::mpsc::unbounded_channel();
     let config = MediaConfig {
         recording_dir: dir.join("recordings"),
-        rtsp_bind: format!("127.0.0.1:{}", free_port()),
+        rtsp_bind: "127.0.0.1:0".into(),
         chunk_duration_secs: 2,
         ..Default::default()
     };
