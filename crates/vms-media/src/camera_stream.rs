@@ -2282,10 +2282,11 @@ mod attach_tests {
         })
     }
 
-    /// Reads `stream` on a thread and counts the bytes. Dropping it closes the
-    /// connection.
+    /// Reads `stream` on a thread, unless paused, and counts the bytes.
+    /// Dropping it closes the connection.
     struct CountingReader {
         stream: std::net::TcpStream,
+        reading: Arc<std::sync::atomic::AtomicBool>,
         received: Arc<std::sync::atomic::AtomicU64>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -2295,19 +2296,28 @@ mod attach_tests {
             use std::io::Read;
             use std::sync::atomic::Ordering::SeqCst;
 
+            let reading = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let thread = {
-                let received = received.clone();
+                let (reading, received) = (reading.clone(), received.clone());
                 let mut stream = stream.try_clone().unwrap();
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; 64 * 1024];
-                    while let Ok(n @ 1..) = stream.read(&mut buf) {
-                        received.fetch_add(n as u64, SeqCst);
+                    loop {
+                        if !reading.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => received.fetch_add(n as u64, SeqCst),
+                        };
                     }
                 })
             };
             Self {
                 stream,
+                reading,
                 received,
                 thread: Some(thread),
             }
@@ -2316,10 +2326,16 @@ mod attach_tests {
         fn received(&self) -> u64 {
             self.received.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn set_reading(&self, reading: bool) {
+            self.reading
+                .store(reading, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl Drop for CountingReader {
         fn drop(&mut self) {
+            self.set_reading(true);
             self.stream.shutdown(std::net::Shutdown::Both).ok();
             if let Some(thread) = self.thread.take() {
                 thread.join().ok();
@@ -2466,7 +2482,7 @@ mod attach_tests {
         );
     }
 
-    /// Two medias of one mount, kept apart by the port in the request URLs, as
+    /// Two medias of one mount, with different ports in the request URLs, as
     /// behind a published port. When the older one goes away, the newer one
     /// keeps getting frames.
     #[test]
@@ -2510,6 +2526,31 @@ mod attach_tests {
         assert!(
             received.0 > 20_000 && received.1 > 20_000,
             "bytes received in 3 s (direct, published): {received:?}"
+        );
+    }
+
+    /// A viewer that stops reading for long enough to overflow its backlog on
+    /// the server gets video again once it reads again. Another viewer of the
+    /// camera reads all along.
+    #[test]
+    fn a_stalled_restream_viewer_gets_video_after_it_reads_again() {
+        let restream = TestRestream::new(2000, "restream");
+        let stalled = CountingReader::new(rtsp_play(restream.port, &restream.url));
+        let _other = CountingReader::new(rtsp_play(restream.port, &restream.url));
+        std::thread::sleep(Duration::from_secs(3));
+
+        stalled.set_reading(false);
+        std::thread::sleep(Duration::from_secs(20));
+        stalled.set_reading(true);
+        // Lets the viewer read what its socket buffers held.
+        std::thread::sleep(Duration::from_secs(3));
+        let before = stalled.received();
+        std::thread::sleep(Duration::from_secs(3));
+        let received = stalled.received() - before;
+
+        assert!(
+            received > 100_000,
+            "the viewer received {received} bytes in 3 s after reading again"
         );
     }
 
