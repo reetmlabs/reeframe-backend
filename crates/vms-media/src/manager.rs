@@ -1753,6 +1753,39 @@ mod tests {
         frames.load(Ordering::SeqCst)
     }
 
+    /// Stopping a recording that is writing chunks closes the main pipeline
+    /// once nothing else uses the camera.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_recording_closes_main_after_the_branch_detaches() {
+        use std::time::Duration;
+        use vms_core::RecordingChunkEvent;
+
+        let dir = ScratchDir::new("stop-recording-detached");
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+
+        media.start_recording(cam, &url, None).await.unwrap();
+        let opened = tokio::time::timeout(Duration::from_secs(15), chunk_rx.recv()).await;
+        assert!(
+            matches!(opened, Ok(Some(RecordingChunkEvent::Opened { .. }))),
+            "no chunk opened: {opened:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        media.stop_recording(cam).await.unwrap();
+        assert!(!media.is_recording(cam));
+        assert!(!media.is_running(cam), "the main pipeline is still open");
+    }
+
     /// Recording resumes after each camera disconnect, keeps rolling over to
     /// new chunks, and every chunk closes as a readable file.
     #[tokio::test(flavor = "multi_thread")]
@@ -1796,6 +1829,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(session_secs)).await;
         }
         media.stop_recording(cam).await.unwrap();
+        assert!(!media.is_running(cam), "the main pipeline is still open");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut events = Vec::new();
         while let Ok(event) = chunk_rx.try_recv() {
