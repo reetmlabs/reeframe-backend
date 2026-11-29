@@ -134,6 +134,53 @@ jobs:
           path: libav-${{ matrix.distro }}-${{ matrix.arch }}.tar.gz
           retention-days: 1
 
+  # ── Test binaries for decoding against the installed package ────────────────
+  # The vms-media and vms-actions unit tests cover motion, thumbnails,
+  # transcode and watermark. They are built here and run in the package-test
+  # containers, which have no Rust toolchain.
+  test-binaries:
+    name: Build test binaries (linux/amd64)
+    runs-on: ubuntu-24.04
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GStreamer dev libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config jq \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev \
+            libgstrtspserver-1.0-dev \
+            libssl-dev
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target
+          key: debian12-amd64-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: debian12-amd64-cargo-test-
+
+      - name: Build test binaries
+        run: |
+          mkdir -p test-bin
+          cargo test --locked --no-run --lib -p vms-media -p vms-actions --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .target.name + " " + .executable' \
+            | while read -r name exe; do cp "$exe" "test-bin/$name"; done
+          ls -l test-bin
+
+      - name: Upload test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-bin
+          path: test-bin/
+          retention-days: 1
+
   # ── .deb per distro, and .tar.gz per arch ────────────────────────────────────
   package:
     name: Package (${{ matrix.distro }}/${{ matrix.arch }})
@@ -221,11 +268,105 @@ jobs:
             reeframe-backend_*.deb
           retention-days: 1
 
+  # ── The package in a clean system, next to the distro gst-libav ──────────────
+  # Installs the .deb with its Depends and gstreamer1.0-libav, fails if
+  # anything the service can load links a GPL library, and runs the decoding
+  # tests with the service's plugin folder while recording every library the
+  # dynamic loader opens.
+  package-test:
+    name: Test package (${{ matrix.distro }}/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    needs: [package, test-binaries]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: debian12
+            arch: amd64
+            runner: ubuntu-24.04
+            image: debian:12
+            tests: true
+            # Debian 12 has no svtav1enc to make the AV1 test clips.
+            test-args: --skip av1
+          - distro: ubuntu24.04
+            arch: amd64
+            runner: ubuntu-24.04
+            image: ubuntu:24.04
+            tests: true
+            test-args: ''
+          - distro: debian12
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            image: debian:12
+            tests: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ matrix.distro }}-${{ matrix.arch }}
+          path: artifacts/
+
+      - name: Install the package and the distro gst-libav
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ./artifacts/reeframe-backend_*_${{ matrix.distro }}_${{ matrix.arch }}.deb \
+            gstreamer1.0-libav gstreamer1.0-tools
+
+      - name: Check for GPL libraries
+        run: dist/libav/check-gpl.sh package
+
+      - name: Check that the service loads the bundled gst-libav
+        env:
+          GST_PLUGIN_SYSTEM_PATH_1_0: /usr/lib/reeframe/plugins
+          GST_REGISTRY_1_0: ${{ runner.temp }}/registry.bin
+        run: |
+          gst-inspect-1.0 libav | tee libav.txt
+          grep -E 'Filename +/usr/lib/reeframe/plugins/libgstlibav.so$' libav.txt
+          for dec in avdec_h264 avdec_h265 avdec_mjpeg avdec_aac; do grep -q "$dec" libav.txt; done
+
+      - name: Download test binaries
+        if: matrix.tests
+        uses: actions/download-artifact@v4
+        with:
+          name: test-bin
+          path: test-bin/
+
+      - name: Run the decoding tests
+        if: matrix.tests
+        env:
+          GST_PLUGIN_SYSTEM_PATH_1_0: /usr/lib/reeframe/plugins
+          GST_REGISTRY_1_0: ${{ runner.temp }}/registry.bin
+        run: |
+          mkdir -p "$RUNNER_TEMP/ld"
+          for t in test-bin/*; do
+            chmod +x "$t"
+            name=$(basename "$t")
+            echo "== $name"
+            LD_DEBUG=files LD_DEBUG_OUTPUT="$RUNNER_TEMP/ld/$name" "$t" --test-threads=4 ${{ matrix.test-args }}
+          done
+
+      - name: Check the libraries the tests loaded
+        if: matrix.tests
+        run: |
+          cat "$RUNNER_TEMP"/ld/* | awk '/calling init:/ { print $NF }' | sort -u > loaded.txt
+          grep -E 'lib(avcodec|avutil|avformat|avfilter)\.so' loaded.txt
+          GPL=$(grep -Ev '^\s*(#|$)' dist/libav/gpl-libraries | paste -sd'|' -)
+          if grep -E "/lib($GPL)(-[0-9.]+)?\.so" loaded.txt \
+            || grep -vE '^/usr/lib/reeframe/' loaded.txt | grep -E '/lib(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)\.so'; then
+            echo "::error::the tests loaded a distro FFmpeg or a GPL codec library"
+            exit 1
+          fi
+          grep -q '^/usr/lib/reeframe/plugins/../ffmpeg/libavcodec.so' loaded.txt
+
   # ── Every release asset and SHA256SUMS, as one artifact ──────────────────────
   assets:
     name: Release assets
     runs-on: ubuntu-24.04
-    needs: package
+    needs: [package, package-test]
     steps:
       - name: Download packages
         uses: actions/download-artifact@v4
@@ -254,7 +395,7 @@ jobs:
   docker-build:
     name: Docker build (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    needs: libav
+    needs: [libav, test-binaries]
     strategy:
       matrix:
         include:
@@ -285,6 +426,44 @@ jobs:
         run: |
           mkdir -p libav-prebuilt
           tar -xzf artifacts/libav-debian12-${{ matrix.arch }}.tar.gz -C libav-prebuilt
+
+      - name: Build for the GPL check
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: LIBAV_FROM=libav-prebuilt
+          load: true
+          tags: reeframe-backend:check
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Check the image for GPL libraries
+        run: |
+          docker run --rm --user root --entrypoint /bin/bash \
+            -v "$PWD/dist/libav:/check:ro" reeframe-backend:check /check/check-gpl.sh image
+
+      - name: Download test binaries
+        if: matrix.arch == 'amd64'
+        uses: actions/download-artifact@v4
+        with:
+          name: test-bin
+          path: test-bin/
+
+      # The test binaries were built in a container job, so they look for their
+      # fixtures under that job's workspace path. Debian 12 has no svtav1enc
+      # to make the AV1 test clips.
+      - name: Run the decoding tests in the image
+        if: matrix.arch == 'amd64'
+        run: |
+          chmod +x test-bin/*
+          for t in test-bin/*; do
+            echo "== $(basename "$t")"
+            docker run --rm --user root --entrypoint "/tests/$(basename "$t")" \
+              -v "$PWD/test-bin:/tests:ro" \
+              -v "$PWD:/__w/reeframe-backend/reeframe-backend:ro" \
+              -e GST_REGISTRY_1_0=/tmp/registry.bin -w /tmp \
+              reeframe-backend:check --test-threads=4 --skip av1
+          done
 
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
