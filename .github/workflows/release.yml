@@ -2,8 +2,8 @@ name: Release
 
 # A version tag (`git tag v0.3.0 && git push origin v0.3.0`) builds everything,
 # pushes the Docker image and creates the GitHub release. Running the workflow
-# by hand is a dry run: it builds the same assets and uploads them as workflow
-# artifacts, without pushing images or creating a release.
+# by hand is a dry run: it builds and tests the same assets and uploads them
+# as workflow artifacts, without pushing images or creating a release.
 on:
   push:
     tags:
@@ -86,31 +86,59 @@ jobs:
           path: target/release/vms-daemon
           retention-days: 1
 
-  # ── gst-libav 1.24.2 for the Ubuntu 24.04 package ───────────────────────────
-  # Ubuntu 24.04 ships gst-libav 1.24.1, which the daemon refuses, so the
-  # Ubuntu package carries its own plugin built against the distro FFmpeg.
-  gst-libav:
-    name: Build gst-libav (ubuntu24.04/amd64)
-    runs-on: ubuntu-24.04
-    container: ubuntu:24.04
+  # ── LGPL FFmpeg and gst-libav per distro and arch ───────────────────────────
+  # Built from the checksummed sources in a clean container of the target
+  # system and cached until the build script changes. The packages, the
+  # Docker image and the release's source tarballs all use this output.
+  libav:
+    name: Build FFmpeg and gst-libav (${{ matrix.distro }}/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    strategy:
+      matrix:
+        include:
+          - distro: debian12
+            arch: amd64
+            runner: ubuntu-24.04
+            image: debian:12
+          - distro: debian12
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            image: debian:12
+          - distro: ubuntu24.04
+            arch: amd64
+            runner: ubuntu-24.04
+            image: ubuntu:24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build gst-libav
-        run: dist/ubuntu/build-gst-libav.sh out
+      - name: Cache the build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: libav
+          key: libav-${{ matrix.distro }}-${{ matrix.arch }}-${{ hashFiles('dist/libav/build.sh') }}
 
-      - name: Upload plugin
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: dist/libav/build.sh ${{ matrix.distro }} libav
+
+      # A tarball keeps the library symlinks, which artifacts would not.
+      - name: Pack the build
+        run: tar -czf libav-${{ matrix.distro }}-${{ matrix.arch }}.tar.gz -C libav root sources
+
+      - name: Upload the build
         uses: actions/upload-artifact@v4
         with:
-          name: gst-libav-ubuntu24.04-amd64
-          path: out/libgstlibav.so
+          name: libav-${{ matrix.distro }}-${{ matrix.arch }}
+          path: libav-${{ matrix.distro }}-${{ matrix.arch }}.tar.gz
           retention-days: 1
 
   # ── .deb per distro, and .tar.gz per arch ────────────────────────────────────
   package:
     name: Package (${{ matrix.distro }}/${{ matrix.arch }})
     runs-on: ubuntu-24.04
-    needs: [version, build, gst-libav]
+    needs: [version, build, libav]
     strategy:
       matrix:
         include:
@@ -135,19 +163,18 @@ jobs:
           name: vms-daemon-linux-${{ matrix.arch }}
           path: artifacts/
 
-      - name: Download gst-libav
-        if: matrix.distro == 'ubuntu24.04'
+      - name: Download FFmpeg and gst-libav
         uses: actions/download-artifact@v4
         with:
-          name: gst-libav-ubuntu24.04-${{ matrix.arch }}
+          name: libav-${{ matrix.distro }}-${{ matrix.arch }}
           path: artifacts/
 
       - name: Assemble .deb package
         run: |
-          LIBAV=""
-          if [ "${{ matrix.distro }}" = ubuntu24.04 ]; then LIBAV=artifacts/libgstlibav.so; fi
+          mkdir -p libav
+          tar -xzf artifacts/libav-${{ matrix.distro }}-${{ matrix.arch }}.tar.gz -C libav
           dist/debian/build-deb.sh "${{ matrix.distro }}" "${{ matrix.arch }}" "$VERSION" \
-            artifacts/vms-daemon $LIBAV
+            artifacts/vms-daemon libav/root
 
       - name: Assemble tar archive
         if: matrix.tarball
@@ -167,6 +194,8 @@ jobs:
 
           Built on Debian 12 against GStreamer 1.22. On Ubuntu 24.04 use the
           ubuntu24.04 .deb instead, since the distro gst-libav 1.24.1 is refused.
+          The archive has no FFmpeg: it decodes with the gst-libav of the system.
+          The .deb packages bring their own LGPL FFmpeg build instead.
 
           Install:
             sudo install -m 0755 bin/vms-daemon /usr/local/bin/vms-daemon
@@ -225,6 +254,7 @@ jobs:
   docker-build:
     name: Docker build (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    needs: libav
     strategy:
       matrix:
         include:
@@ -244,6 +274,18 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # The image takes the same FFmpeg build as the Debian 12 package.
+      - name: Download FFmpeg and gst-libav
+        uses: actions/download-artifact@v4
+        with:
+          name: libav-debian12-${{ matrix.arch }}
+          path: artifacts/
+
+      - name: Put the FFmpeg build in the build context
+        run: |
+          mkdir -p libav-prebuilt
+          tar -xzf artifacts/libav-debian12-${{ matrix.arch }}.tar.gz -C libav-prebuilt
+
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
@@ -258,6 +300,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: LIBAV_FROM=libav-prebuilt
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
