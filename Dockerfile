@@ -6,6 +6,11 @@
 # dependency layer is only invalidated when Cargo.lock or a Cargo.toml
 # changes, not on every source edit.
 
+# Where the LGPL FFmpeg and gst-libav come from: libav-build compiles them
+# from the pinned sources, libav-prebuilt copies the output of
+# dist/libav/build.sh debian12 from libav-prebuilt/ in the build context.
+ARG LIBAV_FROM=libav-build
+
 # ── Stage 1: chef base ────────────────────────────────────────────────────────
 # Rust toolchain + GStreamer dev libraries + cargo-chef.
 # Shared by both the planner and builder stages so apt installs are cached once.
@@ -45,7 +50,17 @@ RUN cargo chef cook --release --bin vms-daemon --recipe-path recipe.json
 COPY . .
 RUN cargo build --release --bin vms-daemon
 
-# ── Stage 4: runtime ──────────────────────────────────────────────────────────
+# ── Stage 4: LGPL FFmpeg and gst-libav ───────────────────────────────────────
+FROM debian:bookworm AS libav-build
+COPY dist/libav/build.sh /build.sh
+RUN /build.sh debian12 /libav && rm -rf /var/lib/apt/lists/*
+
+FROM scratch AS libav-prebuilt
+COPY libav-prebuilt/ /libav/
+
+FROM ${LIBAV_FROM} AS libav
+
+# ── Stage 5: runtime ──────────────────────────────────────────────────────────
 # Minimal Debian image with only the GStreamer runtime plugins needed to
 # receive RTSP streams and write chunked MP4 recordings.
 FROM debian:bookworm-slim AS runtime
@@ -64,9 +79,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         #        for H.264 encoding in the transcode, watermark and merge actions.
         #        It depends on the distro libopenh264.
         gstreamer1.0-plugins-bad \
-        # libav: software decoders (avdec_*) for motion and thumbnails.
-        # Bookworm ships 1.22; if the base changes, 1.24.0 and 1.24.1 must not be used (frame leak).
-        gstreamer1.0-libav \
         # nice:  ICE transport of webrtcbin (bad), for WebRTC sessions
         gstreamer1.0-nice \
         # TLS + CA trust store (RTSPS, outbound HTTPS transports)
@@ -77,6 +89,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         # Used by the HEALTHCHECK instruction below
         curl \
     && rm -rf /var/lib/apt/lists/*
+
+# Software decoders (avdec_*) for motion, thumbnails and the actions come from
+# the LGPL FFmpeg build. plugins-bad pulls in GPL libraries (x265, libdca,
+# faad2, mjpegtools, libdvdnav and others); they are removed with the plugins
+# that need them, so the image contains no GPL library, and GStreamer only
+# loads plugins from /usr/lib/reeframe/plugins.
+COPY --from=libav /libav/root/ /
+COPY dist/libav/plugin-dir.sh dist/libav/remove-gpl.sh dist/libav/gpl-libraries /usr/lib/reeframe/
+RUN /usr/lib/reeframe/remove-gpl.sh \
+    && /usr/lib/reeframe/plugin-dir.sh /usr/lib/reeframe
+ENV GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/reeframe/plugins
 
 # Non-root service account
 RUN groupadd --system reeframe \
