@@ -1788,6 +1788,11 @@ mod attach_tests {
     use super::*;
 
     fn pipeline_with_tee(camera_id: Uuid) -> gstreamer::Pipeline {
+        pipeline_with_tee_for(camera_id, "video/x-h264")
+    }
+
+    /// A pipeline whose tee takes byte-stream access units of `media_type`.
+    fn pipeline_with_tee_for(camera_id: Uuid, media_type: &str) -> gstreamer::Pipeline {
         gstreamer::init().ok();
         let pipeline = gstreamer::Pipeline::new();
         let tee = gstreamer::ElementFactory::make("tee")
@@ -1795,7 +1800,7 @@ mod attach_tests {
             .build()
             .unwrap();
         let upstream = gstreamer::ElementFactory::make("capsfilter")
-            .property("caps", byte_stream_au_caps("video/x-h264"))
+            .property("caps", byte_stream_au_caps(media_type))
             .build()
             .unwrap();
         pipeline.add_many([&upstream, &tee]).unwrap();
@@ -1882,9 +1887,22 @@ mod attach_tests {
         Arc<std::sync::atomic::AtomicU64>,
         std::sync::mpsc::Receiver<()>,
     ) {
+        live_gop_pipeline_for(camera_id, source, "video/x-h264")
+    }
+
+    /// [`live_gop_pipeline_from`] for a `source` that produces `media_type`.
+    fn live_gop_pipeline_for(
+        camera_id: Uuid,
+        source: &str,
+        media_type: &str,
+    ) -> (
+        gstreamer::Pipeline,
+        Arc<std::sync::atomic::AtomicU64>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
         gstreamer::init().ok();
         let src = gstreamer::parse::bin_from_description(source, true).unwrap();
-        let pipeline = pipeline_with_tee(camera_id);
+        let pipeline = pipeline_with_tee_for(camera_id, media_type);
         let tee = pipeline.by_name(&tee_name(camera_id)).unwrap();
         tee.set_property("allow-not-linked", true);
         let caps_filter = tee
@@ -2167,18 +2185,25 @@ mod attach_tests {
     impl TestRestream {
         /// 20 fps with a keyframe every second, at about `kbps`.
         fn new(kbps: u32, branch_suffix: &str) -> Self {
-            use gstreamer_rtsp_server::prelude::*;
-            use std::sync::atomic::Ordering::SeqCst;
-
-            let camera_id = Uuid::new_v4();
-            let (pipeline, _, key_rx) = live_gop_pipeline_from(
-                camera_id,
+            Self::from_source(
                 &format!(
                     "videotestsrc is-live=true pattern=snow ! video/x-raw,width=320,height=240,framerate=20/1 \
                      ! openh264enc complexity=low gop-size=20 rate-control=bitrate bitrate={kbps}000 qp-min=1 \
                      ! h264parse"
                 ),
-            );
+                "video/x-h264",
+                "H264",
+                branch_suffix,
+            )
+        }
+
+        /// A restream of `source`, which produces `media_type` in `codec`.
+        fn from_source(source: &str, media_type: &str, codec: &str, branch_suffix: &str) -> Self {
+            use gstreamer_rtsp_server::prelude::*;
+            use std::sync::atomic::Ordering::SeqCst;
+
+            let camera_id = Uuid::new_v4();
+            let (pipeline, _, key_rx) = live_gop_pipeline_for(camera_id, source, media_type);
             let tee_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let counted = tee_bytes.clone();
             let tee = pipeline.by_name(&tee_name(camera_id)).unwrap();
@@ -2210,7 +2235,7 @@ mod attach_tests {
                 branch_suffix,
                 &mounts,
                 "/test",
-                "H264",
+                codec,
             )
             .unwrap();
 
@@ -2286,6 +2311,83 @@ mod attach_tests {
         })
     }
 
+    /// Splits an RTSP connection's byte stream into interleaved packets,
+    /// skipping RTSP responses, which carry no body here.
+    #[derive(Default)]
+    struct Interleaved {
+        buf: Vec<u8>,
+    }
+
+    impl Interleaved {
+        /// Adds `data` and returns every complete packet as (channel, bytes).
+        fn feed(&mut self, data: &[u8]) -> Vec<(u8, Vec<u8>)> {
+            self.buf.extend_from_slice(data);
+            let mut packets = Vec::new();
+            loop {
+                if self.buf.first() == Some(&b'$') && self.buf.len() >= 4 {
+                    let len = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]));
+                    if self.buf.len() < 4 + len {
+                        break;
+                    }
+                    packets.push((self.buf[1], self.buf[4..4 + len].to_vec()));
+                    self.buf.drain(..4 + len);
+                } else if self.buf.starts_with(b"RTSP") {
+                    let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        break;
+                    };
+                    self.buf.drain(..end + 4);
+                } else {
+                    break;
+                }
+            }
+            packets
+        }
+    }
+
+    /// Whether an RTP packet starts or carries an H.264 or H.265 keyframe, from
+    /// the type of its (first) NAL unit.
+    fn is_keyframe_packet(rtp: &[u8], h265: bool) -> bool {
+        let p = &rtp[12 + 4 * usize::from(rtp[0] & 0x0f)..];
+        if h265 {
+            let nal = match (p[0] >> 1) & 0x3f {
+                48 => (p[4] >> 1) & 0x3f,
+                49 => p[2] & 0x3f,
+                t => t,
+            };
+            matches!(nal, 19 | 20 | 32 | 33)
+        } else {
+            let nal = match p[0] & 0x1f {
+                24 => p[3] & 0x1f,
+                28 => p[1] & 0x1f,
+                t => t,
+            };
+            matches!(nal, 5 | 7)
+        }
+    }
+
+    /// Connects to `url`, plays it, and returns how long the first keyframe
+    /// took to arrive from the moment of connecting, with the connection.
+    fn time_to_keyframe(port: u16, url: &str, h265: bool) -> (Duration, std::net::TcpStream) {
+        use std::io::Read;
+
+        let start = std::time::Instant::now();
+        let mut stream = rtsp_play(port, url);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut parser = Interleaved::default();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "the restream closed before a keyframe");
+            for (channel, packet) in parser.feed(&buf[..n]) {
+                if channel == 0 && packet.len() > 14 && is_keyframe_packet(&packet, h265) {
+                    return (start.elapsed(), stream);
+                }
+            }
+        }
+    }
+
     /// Reads `stream` on a thread, unless paused, and counts the bytes.
     /// Dropping it closes the connection.
     struct CountingReader {
@@ -2345,6 +2447,47 @@ mod attach_tests {
                 thread.join().ok();
             }
         }
+    }
+
+    /// Viewers that connect mid-GOP get a keyframe at once, without waiting for
+    /// the camera's next one 4 s later.
+    fn new_viewers_get_a_keyframe_at_once(source: &str, media_type: &str, codec: &str) {
+        let restream = TestRestream::from_source(source, media_type, codec, "restream");
+        std::thread::sleep(Duration::from_millis(5200));
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            let (wait, stream) = time_to_keyframe(restream.port, &restream.url, codec == "H265");
+            waits.push(wait);
+            stream.shutdown(std::net::Shutdown::Both).ok();
+            std::thread::sleep(Duration::from_millis(700));
+        }
+
+        assert!(
+            waits.iter().all(|w| *w < Duration::from_millis(500)),
+            "time to the first keyframe: {waits:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_h264_restream_viewer_gets_a_keyframe_at_once() {
+        new_viewers_get_a_keyframe_at_once(
+            "videotestsrc is-live=true pattern=ball ! video/x-raw,width=320,height=240,framerate=20/1 \
+             ! openh264enc complexity=low gop-size=80 scene-change-detection=false \
+             ! h264parse config-interval=-1",
+            "video/x-h264",
+            "H264",
+        );
+    }
+
+    #[test]
+    fn a_new_h265_restream_viewer_gets_a_keyframe_at_once() {
+        new_viewers_get_a_keyframe_at_once(
+            "videotestsrc is-live=true pattern=snow ! video/x-raw,width=320,height=240,framerate=20/1 \
+             ! x265enc tune=zerolatency speed-preset=ultrafast key-int-max=80 bitrate=1000 \
+             ! h265parse config-interval=-1",
+            "video/x-h265",
+            "H265",
+        );
     }
 
     /// A viewer that starts playing long after it connected gets every frame,
