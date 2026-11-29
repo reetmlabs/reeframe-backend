@@ -2,12 +2,19 @@ name: Release
 
 # A version tag (`git tag v0.3.0 && git push origin v0.3.0`) builds everything,
 # pushes the Docker image and creates the GitHub release. Running the workflow
-# by hand is a dry run: it builds and tests the same assets and uploads them
-# as workflow artifacts, without pushing images or creating a release.
+# by hand, or a pull request that changes the packaging, is a dry run: it
+# builds and tests the same assets and uploads them as workflow artifacts,
+# without pushing images or creating a release.
 on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'dist/**'
+      - 'Dockerfile'
   workflow_dispatch:
 
 env:
