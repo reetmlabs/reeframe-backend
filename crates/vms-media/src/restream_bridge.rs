@@ -10,11 +10,10 @@
 //!
 //! Shape: `tee -> appsink` on our side feeds
 //! `appsrc name=src is-live=true format=time -> [parse] -> [pay] -> pay0` on the
-//! restream media's side, built from a launch string. With `set_shared(true)` the
-//! RTSP server shares a media between viewers whose request URLs match, so
-//! viewers that reach the server through another host or port get a media of
-//! their own. The bridge feeds every media of the mount: `media-configure` adds
-//! one and `unprepared` removes it.
+//! restream media's side, built from a launch string. Every viewer gets a media
+//! of its own, so a viewer that stops reading only backs up its own `appsrc`,
+//! and the bridge skips that viewer ahead to a keyframe. The bridge feeds every
+//! media of the mount: `media-configure` adds one and `unprepared` removes it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -218,7 +217,7 @@ pub(crate) fn warmup() {
 }
 
 /// Attach a restream bridge for camera `camera_id`: taps `tee_name`'s tee on
-/// `pipeline` and registers a shared `RTSPMediaFactory` at `mount_path` on
+/// `pipeline` and registers an `RTSPMediaFactory` at `mount_path` on
 /// `mounts`, fed from that tap.
 ///
 /// `branch_suffix` (e.g. `"restream"` or `"subrestream"`) keeps this branch's
@@ -257,7 +256,9 @@ pub fn attach(
 
     let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
     factory.set_launch(&launch);
-    factory.set_shared(true);
+    // In a shared media the RTSP server stops sending to a viewer whose backlog
+    // overflowed, even after it reads again.
+    factory.set_shared(false);
 
     // One entry per media of this mount, added by `media-configure` and removed
     // by `unprepared`. The appsink callback feeds every entry and drops samples
