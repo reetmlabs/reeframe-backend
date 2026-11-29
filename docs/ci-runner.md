@@ -25,8 +25,7 @@ request.
 
 ## Operating system
 
-Ubuntu 24.04 (x86_64). The gst-libav plugin path below assumes the Debian
-multiarch layout of that release.
+Ubuntu 24.04 (x86_64).
 
 ## Apt packages
 
@@ -44,35 +43,38 @@ apt-get install -y --no-install-recommends \
   gstreamer1.0-plugins-bad \
   gstreamer1.0-libav \
   gstreamer1.0-nice \
-  gstreamer1.0-tools \
-  meson ninja-build \
-  libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev
+  gstreamer1.0-tools
 ```
 
 The first line (git, curl, a C toolchain) is what a GitHub-hosted image has by
 default; the rest matches the workflow.
 
-## gst-libav 1.24.2
+## LGPL FFmpeg and gst-libav 1.24.2
 
-Ubuntu 24.04 ships gst-libav 1.24.1, which leaks memory per decoded frame and
-fails the daemon's startup check. Build 1.24.2 with the script the Ubuntu
-package and the GitHub-hosted jobs use, which checks the tarball's SHA-256,
-and put it in place of the packaged plugin, as root from a checkout:
+The tests decode with the same LGPL FFmpeg and gst-libav 1.24.2 the Ubuntu
+package ships, and GStreamer loads only those and the system plugins that link
+no GPL library, as the service does. Ubuntu's own gst-libav is 1.24.1, which
+leaks memory per decoded frame, and links the distro FFmpeg with x264 and x265.
+Build it with the script the packages and the GitHub-hosted jobs use, which
+checks the tarballs' SHA-256 and installs its own build dependencies, as root
+from a checkout:
 
 ```sh
-dist/ubuntu/build-gst-libav.sh /tmp/gst-libav
-
-PLUGINS=/usr/lib/x86_64-linux-gnu/gstreamer-1.0
-dpkg-divert --divert $PLUGINS/libgstlibav.so.distrib --rename --add $PLUGINS/libgstlibav.so
-install -m644 /tmp/gst-libav/libgstlibav.so $PLUGINS/
+dist/libav/build.sh ubuntu24.04 /opt/reeframe-libav
 ```
 
-The test job fails with an error pointing here unless this check passes.
-Run it as the runner user (clear its GStreamer registry cache first):
+Rebuild it whenever `dist/libav/build.sh` changes. The test job copies it,
+builds the plugin folder next to it with `dist/libav/plugin-dir.sh` and points
+`GST_PLUGIN_SYSTEM_PATH_1_0` there, so the system gst-libav can stay installed
+as it is. The job fails with an error pointing here unless `gst-inspect-1.0
+libav` then reports version 1.24.2 from that folder. To check by hand as the
+runner user:
 
 ```sh
-rm -rf ~/.cache/gstreamer-1.0
-gst-inspect-1.0 libav | grep -E 'Version +1\.24\.2$'
+cp -a /opt/reeframe-libav/root/usr/lib/reeframe /tmp/reeframe
+dist/libav/plugin-dir.sh /tmp/reeframe
+GST_PLUGIN_SYSTEM_PATH_1_0=/tmp/reeframe/plugins GST_REGISTRY_1_0=/tmp/registry.bin \
+  gst-inspect-1.0 libav | grep -E 'Filename|Version'
 ```
 
 ## Rust
