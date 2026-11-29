@@ -356,9 +356,10 @@ jobs:
       # Combine the human-written header, the static install block, and the
       # generated commit changelog into a single release body.
       #
-      # Before tagging vX.Y.Z: create release-notes/vX.Y.Z.md with a short
-      # summary of the release. The file is optional; without it the body
-      # starts directly with the install options.
+      # Before tagging vX.Y.Z: run scripts/collect-release-notes.sh X.Y.Z to
+      # build release-notes/vX.Y.Z.md from release-notes/unreleased/, and commit
+      # it. The file is optional; without it the body starts directly with the
+      # install options.
       - name: Assemble release notes
         env:
           DOCKER_IMAGE: ghcr.io/${{ env.IMAGE }}:${{ needs.version.outputs.version }}
