@@ -131,10 +131,12 @@ The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe
 
 The `.tar.gz` archives are for manual installs. Their `README.txt` puts the binary in `/usr/local/bin` and the unit in `/etc/systemd/system`, and the unit in the archive runs the binary from there.
 
-The Ubuntu package ships its own gst-libav 1.24.2 in `/usr/lib/reeframe/gstreamer-1.0`, because the distro's 1.24.1 is refused (see below). The service loads it through `GST_PLUGIN_PATH`. The distro plugin stays installed and untouched. To run `vms-daemon` or `gst-inspect-1.0` by hand with the same plugins, set the variables the unit sets:
+Both packages decode video with their own FFmpeg 6.1, built under the LGPL 2.1 or later without GPL or nonfree parts and with only the H.264, H.265, MJPEG, AAC and G.711 decoders, in `/usr/lib/reeframe/ffmpeg`, and gst-libav built against it in `/usr/lib/reeframe/gstreamer-1.0` (1.22.12 on Debian 12, 1.24.2 on Ubuntu 24.04). The license, the build options and how to rebuild it are in `/usr/share/doc/reeframe-backend/ffmpeg`, and each release has the exact source tarballs.
+
+The service loads GStreamer plugins only from `/usr/lib/reeframe/plugins`, which the package rebuilds whenever system plugins are installed or removed. It has the bundled gst-libav and every system plugin except the system gst-libav and the plugins that link a GPL library or another FFmpeg. gstreamer1.0-plugins-bad, which the package needs for parsing, OpenH264 and WebRTC, still installs GPL libraries on the system for some of its plugins (x265, dtsdec, faad, fluidsynthmidi, ladspa, mpeg2enc, mplex, resindvd, and chromaprint on Debian 12, which brings in the distro FFmpeg with x264 and x265). The service does not load those plugins or libraries, and the distro gstreamer1.0-libav can stay installed. To run `vms-daemon` or `gst-inspect-1.0` by hand with the same plugins, set the variable the unit sets:
 
 ```bash
-GST_PLUGIN_PATH=/usr/lib/reeframe/gstreamer-1.0 gst-inspect-1.0 libav | grep Version   # 1.24.2
+GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/reeframe/plugins gst-inspect-1.0 libav | grep -E 'Filename|Version'
 ```
 
 The Docker image is `ghcr.io/reetmlabs/reeframe-backend:<version>` (and `latest`). It keeps its data in `/var/lib/reeframe` and works with host networking:
@@ -161,29 +163,16 @@ VMS_ENCRYPTION_KEY=... VMS_AUTH__JWT_SECRET=... ./target/release/vms-daemon
 
 ### gst-libav 1.24.2 or newer
 
-gst-libav 1.24.0 and 1.24.1 leak memory on every decoded video frame, so the daemon refuses to start with them. Debian bookworm (1.22) is fine. Ubuntu 24.04 ships 1.24.1 with GStreamer core 1.24.2, so build gst-libav 1.24.2 from the release tarball and install it in place of the packaged plugin:
+gst-libav 1.24.0 and 1.24.1 leak memory on every decoded video frame, so the daemon refuses to start with them. Debian bookworm (1.22) is fine. Ubuntu 24.04 ships 1.24.1 with GStreamer core 1.24.2. To decode with the same LGPL FFmpeg and gst-libav as the packages, build them with the script the packages use, which checks the source checksums and installs its own build dependencies, and point GStreamer at a plugin folder next to them:
 
 ```bash
-sudo apt install meson ninja-build libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev
-curl -LO https://gstreamer.freedesktop.org/src/gst-libav/gst-libav-1.24.2.tar.xz
-tar xf gst-libav-1.24.2.tar.xz && cd gst-libav-1.24.2
-meson setup build --buildtype=release -Ddoc=disabled -Dtests=disabled
-ninja -C build
-
-PLUGINS=/usr/lib/x86_64-linux-gnu/gstreamer-1.0
-sudo dpkg-divert --divert $PLUGINS/libgstlibav.so.distrib --rename --add $PLUGINS/libgstlibav.so
-sudo install -m644 build/ext/libav/libgstlibav.so $PLUGINS/
-rm -rf ~/.cache/gstreamer-1.0
-gst-inspect-1.0 libav | grep Version   # 1.24.2
+sudo dist/libav/build.sh ubuntu24.04 /opt/reeframe-libav   # or debian12
+sudo dist/libav/plugin-dir.sh /opt/reeframe-libav/root/usr/lib/reeframe
+export GST_PLUGIN_SYSTEM_PATH_1_0=/opt/reeframe-libav/root/usr/lib/reeframe/plugins
+gst-inspect-1.0 libav | grep -E 'Filename|Version'   # 1.24.2 from that folder
 ```
 
-The diversion keeps apt from overwriting the plugin. To go back to the packaged one:
-
-```bash
-sudo rm $PLUGINS/libgstlibav.so
-sudo dpkg-divert --rename --remove $PLUGINS/libgstlibav.so
-rm -rf ~/.cache/gstreamer-1.0
-```
+Run `plugin-dir.sh` again after installing or removing GStreamer plugins.
 
 ## Configuration
 
