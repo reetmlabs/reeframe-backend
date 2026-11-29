@@ -41,6 +41,26 @@ cargo test --all-targets
 - Commit messages are one imperative line, for example `Retry a failed codec link on first connect`.
 - Add a test that would have caught the bug when the existing test setup makes that practical.
 - Comment the non-obvious "why", not what the code already says.
+- If users will notice the change, add a release note as its own file in `release-notes/unreleased/`. [release-notes/unreleased/README.md](release-notes/unreleased/README.md) describes the format.
+
+## Working on several branches at once
+
+Use one git worktree per branch, so each branch has its own folder and its own `target/` directory:
+
+```bash
+git worktree add ../ReeframeBackend-<name> -b <branch> origin/main
+cd ../ReeframeBackend-<name>
+```
+
+Tests that listen on a socket bind port 0 and use the port the OS picks, so `cargo test` can run in several worktrees at the same time. Keep it that way in new tests. Benchmarks and other timing-sensitive runs are skewed by test runs in other worktrees, so run them on their own.
+
+Every worktree compiles all the dependencies again. [sccache](https://github.com/mozilla/sccache) caches compiled crates and shares them between worktrees. Install it for your user (`cargo install sccache --locked`) and set the wrapper in your shell profile:
+
+```bash
+export RUSTC_WRAPPER=sccache
+```
+
+`sccache --show-stats` shows whether builds hit the cache. Crates in this workspace still compile in every worktree, because sccache doesn't cache crates that use incremental compilation. Remove a worktree you're done with with `git worktree remove ../ReeframeBackend-<name>`. That also deletes its `target/`.
 
 ## Reporting bugs
 

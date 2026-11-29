@@ -746,18 +746,20 @@ fn link_recording_branch(
 /// `splitmuxsink` to `Null`, which would truncate the file being written. A
 /// short-lived `std::thread` then releases the tee's request pad, waits up to
 /// 5 s for the resulting `splitmuxsink-fragment-closed` message, and tears the
-/// elements down. Returns immediately. Safe to call while `Playing`.
+/// elements down. Returns immediately with a receiver that resolves once
+/// that thread has removed the branch, or `None` if nothing was attached.
+/// Safe to call while `Playing`.
 pub(crate) fn detach_recording_branch(
     camera_id: Uuid,
     gst_pipeline: &gstreamer::Pipeline,
     naming: &Arc<ChunkNaming>,
-) -> Result<(), VmsError> {
+) -> Result<Option<tokio::sync::oneshot::Receiver<()>>, VmsError> {
     let _guard = naming.recording_branch.lock().unwrap();
     let Some(queue) = gst_pipeline.by_name(&recqueue_name(camera_id)) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(splitmux) = gst_pipeline.by_name(&splitmux_name(camera_id)) else {
-        return Ok(());
+        return Ok(None);
     };
     let recparse = gst_pipeline.by_name(&recparse_name(camera_id));
 
@@ -789,6 +791,7 @@ pub(crate) fn detach_recording_branch(
     let tee_src_clone = tee_src.clone();
     let pipeline_clone = gst_pipeline.clone();
     let naming = naming.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(()) => tracing::info!(camera_id = %camera_id, "Recording branch unlinked from tee"),
@@ -820,9 +823,10 @@ pub(crate) fn detach_recording_branch(
         naming
             .finalizing_recording
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = done_tx.send(());
     });
 
-    Ok(())
+    Ok(Some(done_rx))
 }
 
 /// Let the recording branch close its open chunk before the caller forces
@@ -2392,6 +2396,12 @@ mod attach_tests {
         late_viewer_loses_no_frames("subrestream");
     }
 
+    /// The port in an `rtsp://host:port/path` URL.
+    fn url_port(url: &str) -> u16 {
+        let authority = url.trim_start_matches("rtsp://").split('/').next().unwrap();
+        authority.rsplit_once(':').unwrap().1.parse().unwrap()
+    }
+
     /// Connects to `url`, plays, and returns how long PLAY took to be sent along
     /// with the connection.
     fn timed_play(port: u16, url: &str) -> (Duration, std::net::TcpStream) {
@@ -2407,11 +2417,8 @@ mod attach_tests {
         use crate::restream::{RestreamServer, StreamQuality};
 
         gstreamer::init().unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
         let server = RestreamServer::new(
-            &format!("127.0.0.1:{port}"),
+            "127.0.0.1:0",
             None,
             None,
             crate::MediaConfig::default().rtsp_client_threads,
@@ -2441,6 +2448,7 @@ mod attach_tests {
             let url = server.restream_url(camera_id, StreamQuality::Main).unwrap();
             cameras.push((camera_id, pipeline, url));
         }
+        let port = url_port(&cameras[0].2);
 
         let viewers: Vec<_> = cameras
             .iter()
