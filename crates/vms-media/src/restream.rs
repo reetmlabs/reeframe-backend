@@ -104,6 +104,8 @@ impl RestreamServer {
         server
             .attach(Some(&main_context))
             .map_err(|e| VmsError::Media(format!("RTSP server attach failed: {e}")))?;
+        // Port 0 binds a free port, so URLs carry the port the server actually got.
+        let bind = format!("{address}:{}", server.bound_port());
 
         let loop_thread = std::thread::spawn(move || main_loop.run());
 
@@ -113,7 +115,7 @@ impl RestreamServer {
 
         Ok(Self {
             mounts,
-            bind: bind.to_owned(),
+            bind,
             public_host,
             public_port,
             restreams: Mutex::new(HashMap::new()),
