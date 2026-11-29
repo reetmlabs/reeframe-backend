@@ -48,6 +48,27 @@ What it shows:
 - On main, viewers that join a media that is already playing start mid-GOP and wait up to one keyframe interval more for a keyframe. That's the difference between the two first-frame columns at 3 and 5 viewers.
 - On pr, every viewer's DESCRIBE waits for a keyframe while it holds one of the 4 RTSP client threads, so viewers connecting at once go through in rounds about 2 s apart. At 5 viewers per camera the last one gets its first frame after 22 s. Those viewers also received about 20 s more video than real time, which is the video queued while they waited. That suggests they start that far behind live, but this benchmark doesn't measure latency directly.
 
+## Restream only, after the keyframe cache
+
+#111 then started every new viewer from the frames since the camera's last keyframe, and parsed H.264 and H.265 once per camera, so each viewer's media is only an `appsrc` and a payloader. This is the same comparison, rerun with main at 12bdbe7 and #111 at 977a161. main's run at 1 viewer per camera was repeated because the machine suspended during the first one.
+
+| viewers/cam | server | CPU % of one core | CPU % of machine | RSS MB | threads | camera conns | first keyframe p50 / max | fps min / avg | max gap | gaps > 1 s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | go2rtc | 14.5 | 1.2 | 41 | 17 | 16 | 0.8 / 0.8 s | 25.0 / 25.0 | 0.04 s | 0 |
+| 1 | main | 40.3 | 3.4 | 69 | 215 | 16 | 1.9 / 3.9 s | 25.0 / 25.1 | 0.04 s | 0 |
+| 1 | pr | 39.5 | 3.3 | 86 | 215 | 16 | 0.0 / 0.0 s | 25.0 / 25.0 | 0.06 s | 0 |
+| 3 | go2rtc | 20.3 | 1.7 | 65 | 18 | 16 | 0.7 / 0.8 s | 25.0 / 25.0 | 0.05 s | 0 |
+| 3 | main | 55.4 | 4.6 | 74 | 215 | 16 | 3.8 / 5.8 s | 25.0 / 25.3 | 0.05 s | 0 |
+| 3 | pr | 68.4 | 5.7 | 92 | 375 | 16 | 0.0 / 0.1 s | 25.0 / 25.0 | 0.06 s | 0 |
+| 5 | go2rtc | 24.1 | 2.0 | 88 | 18 | 16 | 0.6 / 0.8 s | 25.0 / 25.0 | 0.09 s | 0 |
+| 5 | main | 69.5 | 5.8 | 75 | 215 | 16 | 3.9 / 5.7 s | 25.0 / 25.3 | 0.08 s | 0 |
+| 5 | pr | 98.8 | 8.2 | 100 | 535 | 16 | 0.1 / 0.2 s | 25.0 / 25.0 | 0.07 s | 0 |
+
+- New viewers on pr get a keyframe within 0.2 s, even with 80 connecting at once, and start at live: average fps is exactly 25, with no burst of queued video.
+- An extra viewer costs about 0.9 % of a core on pr, down from 1.9 % before the cache. main costs about 0.46 % and go2rtc about 0.15 %. The extra viewer cost on pr stays at 5 threads: 4 come with every gst-rtsp-server media, and the fifth is the viewer's `appsrc`.
+- pr's RSS is about 17 MB higher at 16 cameras, mostly from the cached frames.
+- main measured lower here than in the first comparison (69.5 % against 80.2 % at 5 viewers per camera). The two runs differ in their main revision and in run-to-run variance.
+
 ## Full pipeline: main and pr
 
 The same cameras, with each camera also recording, keeping a ring buffer (an `extract_clip` pipeline) and running keyframe motion detection on its sub stream, so each camera holds two connections. Viewers watch for 300 s, and the daemon is measured for 240 s. A viewer meanwhile joins cameras 1 to 4 in turn for 15 s each, and "join first frame" is its time to the first frame.
@@ -69,7 +90,7 @@ The scripts are in `scripts/`. They write `bin/`, `media/`, `src/`, `out/` and `
 
 ```bash
 cd benchmarks/2026-11-29-restream-viewers
-MAIN_REV=9a8b7a8 PR_REV=e3c0b0c scripts/build.sh   # bin/vms-daemon-main, bin/vms-daemon-pr, bin/go2rtc
+MAIN_REV=9a8b7a8 PR_REV=e3c0b0c scripts/build.sh   # first comparison; 12bdbe7 and 977a161 for the rerun
 scripts/make-media.sh                              # media/main.mkv, media/sub.mkv, about 5 minutes
 scripts/compare.sh                                 # restream only, 9 runs, about 30 minutes
 scripts/full.sh                                    # full pipeline, 6 runs, about 40 minutes
