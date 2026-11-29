@@ -2282,6 +2282,51 @@ mod attach_tests {
         })
     }
 
+    /// Reads `stream` on a thread and counts the bytes. Dropping it closes the
+    /// connection.
+    struct CountingReader {
+        stream: std::net::TcpStream,
+        received: Arc<std::sync::atomic::AtomicU64>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CountingReader {
+        fn new(stream: std::net::TcpStream) -> Self {
+            use std::io::Read;
+            use std::sync::atomic::Ordering::SeqCst;
+
+            let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let thread = {
+                let received = received.clone();
+                let mut stream = stream.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = stream.read(&mut buf) {
+                        received.fetch_add(n as u64, SeqCst);
+                    }
+                })
+            };
+            Self {
+                stream,
+                received,
+                thread: Some(thread),
+            }
+        }
+
+        fn received(&self) -> u64 {
+            self.received.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for CountingReader {
+        fn drop(&mut self) {
+            self.stream.shutdown(std::net::Shutdown::Both).ok();
+            if let Some(thread) = self.thread.take() {
+                thread.join().ok();
+            }
+        }
+    }
+
     /// A viewer that starts playing long after it connected gets every frame,
     /// and the appsrc goes back to its 2 s limit.
     fn late_viewer_loses_no_frames(branch_suffix: &str) {
@@ -2444,6 +2489,27 @@ mod attach_tests {
             after > before + 20,
             "the newer media got {} frames in 2 s",
             after - before
+        );
+    }
+
+    /// Two viewers that reach the restream through different ports, as through
+    /// a published Docker port, both keep receiving video.
+    #[test]
+    fn restream_viewers_on_different_ports_both_receive_video() {
+        let restream = TestRestream::new(300, "restream");
+        let direct = CountingReader::new(rtsp_play(restream.port, &restream.url));
+        let published = CountingReader::new(rtsp_play(restream.port, "rtsp://127.0.0.1:1/test"));
+        std::thread::sleep(Duration::from_secs(2));
+        let before = (direct.received(), published.received());
+        std::thread::sleep(Duration::from_secs(3));
+        let received = (
+            direct.received() - before.0,
+            published.received() - before.1,
+        );
+
+        assert!(
+            received.0 > 20_000 && received.1 > 20_000,
+            "bytes received in 3 s (direct, published): {received:?}"
         );
     }
 
