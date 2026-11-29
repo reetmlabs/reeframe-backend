@@ -414,8 +414,10 @@ impl MediaManager {
     }
 
     /// Stop recording for a camera by detaching the recording branch, then
-    /// close the main pipeline if nothing else needs it. No-op if the camera
-    /// is not recording or not live.
+    /// close the main pipeline if nothing else needs it. Waits for the branch
+    /// to leave the pipeline first, holding the camera's `main_lock` so
+    /// nothing attaches in between. No-op if the camera is not recording or
+    /// not live.
     pub async fn stop_recording(&self, camera_id: Uuid) -> Result<(), VmsError> {
         let lock = self.main_lock(camera_id);
         let _guard = lock.lock().await;
@@ -428,7 +430,11 @@ impl MediaManager {
         else {
             return Ok(());
         };
-        camera_stream::detach_recording_branch(camera_id, &pipeline, &naming)?;
+        if let Some(detached) =
+            camera_stream::detach_recording_branch(camera_id, &pipeline, &naming)?
+        {
+            detached.await.ok();
+        }
         tracing::info!(camera_id = %camera_id, "Recording stopped");
         self.reconcile_analytics(camera_id).await;
         self.close_main_if_unused(camera_id).await;
