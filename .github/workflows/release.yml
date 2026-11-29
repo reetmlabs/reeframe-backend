@@ -363,10 +363,12 @@ jobs:
           grep -q '^/usr/lib/reeframe/plugins/../ffmpeg/libavcodec.so' loaded.txt
 
   # ── Every release asset and SHA256SUMS, as one artifact ──────────────────────
+  # Includes the exact FFmpeg and gst-libav source tarballs, the LGPL text and
+  # the build options of every FFmpeg build in the packages and the image.
   assets:
     name: Release assets
     runs-on: ubuntu-24.04
-    needs: [package, package-test]
+    needs: [package, package-test, libav]
     steps:
       - name: Download packages
         uses: actions/download-artifact@v4
@@ -374,6 +376,27 @@ jobs:
           path: release-assets/
           pattern: packages-*
           merge-multiple: true
+
+      - name: Download FFmpeg and gst-libav builds
+        uses: actions/download-artifact@v4
+        with:
+          path: libav/
+          pattern: libav-*
+          merge-multiple: true
+
+      - name: Add the sources, license and build options
+        run: |
+          for t in libav/libav-*.tar.gz; do
+            build=$(basename "$t" .tar.gz)
+            build=${build#libav-}
+            mkdir -p "libav/$build"
+            tar -xzf "$t" -C "libav/$build"
+            cp --update=none "libav/$build"/sources/*.tar.xz release-assets/
+            cp "libav/$build/root/usr/share/doc/reeframe-backend/ffmpeg/BUILD-OPTIONS" \
+              "release-assets/ffmpeg-build-options_${build%-*}_${build##*-}.txt"
+            cp --update=none "libav/$build/root/usr/share/doc/reeframe-backend/ffmpeg/COPYING.LGPLv2.1" release-assets/
+          done
+          ls -l release-assets
 
       - name: Write SHA256SUMS
         working-directory: release-assets
@@ -616,6 +639,9 @@ jobs:
             echo ""
             echo "**Manual (.tar.gz)**"
             echo "See \`README.txt\` inside the archive."
+            echo ""
+            echo "**FFmpeg**"
+            echo "The .deb packages and the Docker image decode with FFmpeg built under the LGPL 2.1 or later, without GPL or nonfree parts. The FFmpeg and gst-libav source tarballs, \`COPYING.LGPLv2.1\` and the build options of each build (\`ffmpeg-build-options_*.txt\`) are attached below."
             echo ""
             echo "---"
             echo ""
