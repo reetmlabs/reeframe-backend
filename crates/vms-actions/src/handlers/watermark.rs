@@ -177,14 +177,7 @@ fn watermark_blocking(
 
     gst_util::wire_demux_video(&demux, &parse, &pipeline);
 
-    pipeline
-        .set_state(gstreamer::State::Playing)
-        .map_err(|e| VmsError::Media(format!("set playing: {e}")))?;
-
-    gst_util::wait_for_eos(&pipeline)?;
-
-    pipeline.set_state(gstreamer::State::Null).ok();
-    Ok(())
+    gst_util::run_to_file(&pipeline, output)
 }
 
 // -- Helpers --
