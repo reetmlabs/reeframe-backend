@@ -10,10 +10,11 @@
 //!
 //! Shape: `tee -> appsink` on our side feeds
 //! `appsrc name=src is-live=true format=time -> [parse] -> [pay] -> pay0` on the
-//! restream media's side, built from a launch string. With `set_shared(true)` one
-//! media pipeline serves every viewer of a mount, so `media-configure` only
-//! fires again after all viewers have left and a new one connects. The
-//! `unprepared` signal tells us when the cached `appsrc` handle is stale.
+//! restream media's side, built from a launch string. With `set_shared(true)` the
+//! RTSP server shares a media between viewers whose request URLs match, so
+//! viewers that reach the server through another host or port get a media of
+//! their own. The bridge feeds every media of the mount: `media-configure` adds
+//! one and `unprepared` removes it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,119 @@ const CONNECTING_BACKLOG: Duration = Duration::from_secs(30);
 pub struct RestreamBridgeHandle {
     mount_path: String,
     sink_name: String,
+}
+
+/// The bridge's state for one restream media, fed through its `appsrc`.
+///
+/// `started_at` is set when the media is configured, and every pushed buffer
+/// gets PTS/DTS = time elapsed since then. Using appsrc's `do-timestamp` instead
+/// gave a stuck DTS (ffmpeg: "non monotonically increasing dts"), likely
+/// because the tapped buffers come from an unrelated clock domain. Elapsed
+/// wall-clock time is always monotonic.
+///
+/// Buffers are dropped until the first keyframe (`!DELTA_UNIT`), because a
+/// decoder starting mid-GOP has no reference frame and shows corrupt frames.
+///
+/// `appsrc` queues without blocking, so its `max-bytes` is kept at about
+/// `APPSRC_BACKLOG` of video (`CONNECTING_BACKLOG` until `caught_up`), from
+/// the rate measured after one second and then at each keyframe. Frames are
+/// dropped (`behind`) while the appsrc holds more than that, up to the next
+/// keyframe that finds it back under.
+struct MediaFeed {
+    appsrc: AppSrc,
+    started_at: std::time::Instant,
+    seen_keyframe: bool,
+    caps_set: bool,
+    bytes_seen: u64,
+    rate: Option<u64>,
+    playing: Arc<AtomicBool>,
+    caught_up: bool,
+    behind: bool,
+}
+
+impl MediaFeed {
+    fn new(appsrc: AppSrc, playing: Arc<AtomicBool>) -> Self {
+        Self {
+            appsrc,
+            started_at: std::time::Instant::now(),
+            seen_keyframe: false,
+            caps_set: false,
+            bytes_seen: 0,
+            rate: None,
+            playing,
+            caught_up: false,
+            behind: false,
+        }
+    }
+
+    /// Push `sample` into the appsrc, or drop it as described on [`MediaFeed`].
+    fn push(
+        &mut self,
+        sample: &gstreamer::Sample,
+        reporter: &crate::branch_drop::DropReporter,
+        camera_id: Uuid,
+    ) {
+        // Set caps once per media. Each `AppSrc::set_caps` call sends a new caps
+        // event downstream, and doing it per buffer made the media's `h264parse`
+        // resync repeatedly and corrupt the first frames. The tap's caps do not
+        // change mid-session.
+        if !self.caps_set {
+            if let Some(caps) = sample.caps() {
+                self.appsrc.set_caps(Some(&caps.to_owned()));
+                self.caps_set = true;
+            }
+        }
+        let Some(buffer) = sample.buffer() else {
+            return;
+        };
+        let is_keyframe = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
+        self.bytes_seen += buffer.size() as u64;
+        let elapsed = self.started_at.elapsed();
+        if (is_keyframe || self.rate.is_none()) && elapsed >= Duration::from_secs(1) {
+            let rate = self.bytes_seen as u128 * 1000 / elapsed.as_millis();
+            self.rate = Some(rate as u64);
+        }
+        let level = self.appsrc.current_level_bytes();
+        let mut full = false;
+        if let Some(rate) = self.rate {
+            if !self.caught_up && self.playing.load(Ordering::Relaxed) {
+                self.caught_up = level <= rate * APPSRC_BACKLOG.as_secs();
+            }
+            let backlog = if self.caught_up {
+                APPSRC_BACKLOG
+            } else {
+                CONNECTING_BACKLOG
+            };
+            let limit = rate * backlog.as_secs();
+            if self.appsrc.max_bytes() != limit {
+                self.appsrc.set_max_bytes(limit);
+            }
+            full = level > limit;
+        }
+        if !self.seen_keyframe {
+            if !is_keyframe {
+                return;
+            }
+            self.seen_keyframe = true;
+        }
+        if full || (self.behind && !is_keyframe) {
+            self.behind = true;
+            reporter.dropped(1);
+            return;
+        }
+        self.behind = false;
+
+        let pts = gstreamer::ClockTime::from_nseconds(self.started_at.elapsed().as_nanos() as u64);
+        let mut owned = buffer.to_owned();
+        {
+            let buf_mut = owned.make_mut();
+            buf_mut.set_pts(pts);
+            buf_mut.set_dts(pts);
+        }
+        if let Err(e) = self.appsrc.push_buffer(owned) {
+            tracing::warn!(camera_id = %camera_id, error = %e, "restream bridge: push_buffer failed");
+        }
+    }
 }
 
 /// Launch string for the restream media's pipeline for `codec`, sourced from
@@ -145,39 +259,12 @@ pub fn attach(
     factory.set_launch(&launch);
     factory.set_shared(true);
 
-    // Set by `media-configure` when the first client connects and cleared by
-    // `unprepared` when the shared media is torn down. While it is `None`,
-    // the appsink callback drops samples.
-    //
-    // `started_at` is reset for each new appsrc, and every pushed buffer gets
-    // PTS/DTS = time elapsed since then. Using appsrc's `do-timestamp` instead
-    // gave a stuck DTS (ffmpeg: "non monotonically increasing dts"), likely
-    // because the tapped buffers come from an unrelated clock domain. Elapsed
-    // wall-clock time is always monotonic.
-    //
-    // `seen_keyframe` starts `false` per connection, and buffers are dropped
-    // until a keyframe (`!DELTA_UNIT`) arrives. A decoder starting mid-GOP has
-    // no reference frame and shows corrupt frames.
-    //
-    // `appsrc` queues without blocking, so its `max-bytes` is kept at about
-    // `APPSRC_BACKLOG` of video (`CONNECTING_BACKLOG` until `caught_up`), from
-    // the rate measured after one second and then at each keyframe. Frames are
-    // dropped (`behind`) while the appsrc holds more than that, up to the next
-    // keyframe that finds it back under.
-    struct AppsrcState {
-        appsrc: AppSrc,
-        started_at: std::time::Instant,
-        seen_keyframe: bool,
-        caps_set: bool,
-        bytes_seen: u64,
-        rate: Option<u64>,
-        playing: Arc<AtomicBool>,
-        caught_up: bool,
-        behind: bool,
-    }
-    let appsrc_slot: Arc<Mutex<Option<AppsrcState>>> = Arc::new(Mutex::new(None));
+    // One entry per media of this mount, added by `media-configure` and removed
+    // by `unprepared`. The appsink callback feeds every entry and drops samples
+    // while there is none.
+    let medias: Arc<Mutex<Vec<MediaFeed>>> = Arc::default();
 
-    let slot_for_configure = appsrc_slot.clone();
+    let medias_for_configure = medias.clone();
     let cam_id = camera_id;
     factory.connect_media_configure(move |_factory, media| {
         let Ok(bin) = media.element().downcast::<gstreamer::Bin>() else {
@@ -199,30 +286,21 @@ pub fn attach(
                 playing_for_state.store(true, Ordering::Relaxed);
             }
         });
-        *slot_for_configure.lock().unwrap() = Some(AppsrcState {
-            appsrc: appsrc.clone(),
-            started_at: std::time::Instant::now(),
-            seen_keyframe: false,
-            caps_set: false,
-            bytes_seen: 0,
-            rate: None,
-            playing,
-            caught_up: false,
-            behind: false,
-        });
+        medias_for_configure
+            .lock()
+            .unwrap()
+            .push(MediaFeed::new(appsrc.clone(), playing));
 
-        let slot_for_unprepared = slot_for_configure.clone();
+        let medias_for_unprepared = medias_for_configure.clone();
         media.connect_unprepared(move |_media| {
-            // A newer media of the same mount may already own the slot.
-            let mut slot = slot_for_unprepared.lock().unwrap();
-            if slot.as_ref().is_some_and(|s| s.appsrc == appsrc) {
-                *slot = None;
-            }
+            medias_for_unprepared
+                .lock()
+                .unwrap()
+                .retain(|feed| feed.appsrc != appsrc);
         });
     });
 
-    // -- Forward tapped buffers into whichever appsrc is currently active --
-    let slot_for_sink = appsrc_slot;
+    // -- Forward tapped buffers into every media's appsrc --
     let reporter = crate::branch_drop::DropReporter::new(camera_id, branch_suffix);
     appsink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
@@ -230,73 +308,9 @@ pub fn attach(
                 let sample = sink
                     .pull_sample()
                     .map_err(|_| gstreamer::FlowError::Error)?;
-
-                if let Some(state) = slot_for_sink.lock().unwrap().as_mut() {
-                    // Set caps once per connection. Each `AppSrc::set_caps` call
-                    // sends a new caps event downstream, and doing it per buffer
-                    // made the media's `h264parse` resync repeatedly and corrupt
-                    // the first frames. The tap's caps do not change mid-session.
-                    if !state.caps_set {
-                        if let Some(caps) = sample.caps() {
-                            state.appsrc.set_caps(Some(&caps.to_owned()));
-                            state.caps_set = true;
-                        }
-                    }
-                    if let Some(buffer) = sample.buffer() {
-                        let is_keyframe = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
-                        state.bytes_seen += buffer.size() as u64;
-                        let elapsed = state.started_at.elapsed();
-                        if (is_keyframe || state.rate.is_none())
-                            && elapsed >= Duration::from_secs(1)
-                        {
-                            let rate = state.bytes_seen as u128 * 1000 / elapsed.as_millis();
-                            state.rate = Some(rate as u64);
-                        }
-                        let level = state.appsrc.current_level_bytes();
-                        let mut full = false;
-                        if let Some(rate) = state.rate {
-                            if !state.caught_up && state.playing.load(Ordering::Relaxed) {
-                                state.caught_up = level <= rate * APPSRC_BACKLOG.as_secs();
-                            }
-                            let backlog = if state.caught_up {
-                                APPSRC_BACKLOG
-                            } else {
-                                CONNECTING_BACKLOG
-                            };
-                            let limit = rate * backlog.as_secs();
-                            if state.appsrc.max_bytes() != limit {
-                                state.appsrc.set_max_bytes(limit);
-                            }
-                            full = level > limit;
-                        }
-                        if !state.seen_keyframe {
-                            if !is_keyframe {
-                                return Ok(gstreamer::FlowSuccess::Ok);
-                            }
-                            state.seen_keyframe = true;
-                        }
-                        if full || (state.behind && !is_keyframe) {
-                            state.behind = true;
-                            reporter.dropped(1);
-                            return Ok(gstreamer::FlowSuccess::Ok);
-                        }
-                        state.behind = false;
-
-                        let pts = gstreamer::ClockTime::from_nseconds(
-                            state.started_at.elapsed().as_nanos() as u64,
-                        );
-                        let mut owned = buffer.to_owned();
-                        {
-                            let buf_mut = owned.make_mut();
-                            buf_mut.set_pts(pts);
-                            buf_mut.set_dts(pts);
-                        }
-                        if let Err(e) = state.appsrc.push_buffer(owned) {
-                            tracing::warn!(camera_id = %cam_id, error = %e, "restream bridge: push_buffer failed");
-                        }
-                    }
+                for feed in medias.lock().unwrap().iter_mut() {
+                    feed.push(&sample, &reporter, cam_id);
                 }
-
                 Ok(gstreamer::FlowSuccess::Ok)
             })
             .build(),
