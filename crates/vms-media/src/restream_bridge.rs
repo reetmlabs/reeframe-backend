@@ -15,6 +15,10 @@
 //! a viewer that stops reading only backs up its own `appsrc`, and the bridge
 //! skips that viewer ahead to a keyframe. The bridge feeds every media of the
 //! mount: `media-configure` adds one and `unprepared` removes it.
+//!
+//! The bridge keeps the frames since the last keyframe and starts every new media
+//! with them, so a viewer gets a keyframe at once and its DESCRIBE does not wait
+//! for the camera's next one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,8 +36,13 @@ use vms_core::VmsError;
 const APPSRC_BACKLOG: Duration = Duration::from_secs(2);
 
 /// The same limit until the media has played and drained what it queued before
-/// that. Clients share a few threads, and each handshake waits for a keyframe.
+/// that. Clients share a few threads, and a handshake waits for a keyframe when
+/// none is cached.
 const CONNECTING_BACKLOG: Duration = Duration::from_secs(30);
+
+/// The most video the keyframe cache holds. A longer GOP is not cached, and
+/// viewers that connect during it wait for the next keyframe.
+const GOP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Handle to a running restream bridge: the tee tap on the source pipeline and
 /// the RTSP mount factory it feeds.
@@ -43,10 +52,49 @@ pub struct RestreamBridgeHandle {
     element_names: Vec<String>,
 }
 
+/// The frames since the camera's last keyframe, with the time each one arrived.
+#[derive(Default)]
+struct GopCache {
+    caps: Option<gstreamer::Caps>,
+    frames: Vec<(std::time::Instant, gstreamer::Buffer)>,
+    bytes: usize,
+}
+
+impl GopCache {
+    /// Add `sample`'s buffer, starting over at each keyframe and staying empty
+    /// from an overflow up to the next keyframe.
+    fn add(&mut self, sample: &gstreamer::Sample) {
+        let Some(buffer) = sample.buffer_owned() else {
+            return;
+        };
+        if !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT) {
+            self.frames.clear();
+            self.bytes = 0;
+            self.caps = sample.caps_owned();
+        } else if self.frames.is_empty() {
+            return;
+        }
+        self.bytes += buffer.size();
+        if self.bytes > GOP_CACHE_MAX_BYTES {
+            self.frames.clear();
+            self.bytes = 0;
+            return;
+        }
+        self.frames.push((std::time::Instant::now(), buffer));
+    }
+}
+
+/// The medias the bridge feeds and the cache new ones start from.
+#[derive(Default)]
+struct BridgeState {
+    feeds: Vec<MediaFeed>,
+    gop: GopCache,
+}
+
 /// The bridge's state for one restream media, fed through its `appsrc`.
 ///
-/// `started_at` is set when the media is configured, and every pushed buffer
-/// gets PTS/DTS = time elapsed since then. Using appsrc's `do-timestamp` instead
+/// `started_at` is when the first frame pushed into the media arrived, and every
+/// pushed buffer gets PTS/DTS = time elapsed since its arrival. Using appsrc's `do-timestamp` instead
 /// gave a stuck DTS (ffmpeg: "non monotonically increasing dts"), likely
 /// because the tapped buffers come from an unrelated clock domain. Elapsed
 /// wall-clock time is always monotonic.
@@ -72,10 +120,15 @@ struct MediaFeed {
 }
 
 impl MediaFeed {
-    fn new(appsrc: AppSrc, playing: Arc<AtomicBool>) -> Self {
-        Self {
+    /// A feed that starts with the cached frames, or waits for a keyframe if
+    /// there are none.
+    fn new(appsrc: AppSrc, playing: Arc<AtomicBool>, gop: &GopCache) -> Self {
+        let mut feed = Self {
             appsrc,
-            started_at: std::time::Instant::now(),
+            started_at: gop
+                .frames
+                .first()
+                .map_or_else(std::time::Instant::now, |(at, _)| *at),
             seen_keyframe: false,
             caps_set: false,
             bytes_seen: 0,
@@ -83,7 +136,17 @@ impl MediaFeed {
             playing,
             caught_up: false,
             behind: false,
+        };
+        if let (Some(caps), false) = (&gop.caps, gop.frames.is_empty()) {
+            feed.appsrc.set_caps(Some(caps));
+            feed.caps_set = true;
+            feed.seen_keyframe = true;
+            for (at, buffer) in &gop.frames {
+                feed.bytes_seen += buffer.size() as u64;
+                feed.push_at(buffer, *at - feed.started_at);
+            }
         }
+        feed
     }
 
     /// Push `buffer` stamped `elapsed` after `started_at`.
@@ -292,7 +355,7 @@ pub fn attach(
     // One entry per media of this mount, added by `media-configure` and removed
     // by `unprepared`. The appsink callback feeds every entry and drops samples
     // while there is none.
-    let medias: Arc<Mutex<Vec<MediaFeed>>> = Arc::default();
+    let medias: Arc<Mutex<BridgeState>> = Arc::default();
 
     let medias_for_configure = medias.clone();
     let cam_id = camera_id;
@@ -316,16 +379,17 @@ pub fn attach(
                 playing_for_state.store(true, Ordering::Relaxed);
             }
         });
-        medias_for_configure
-            .lock()
-            .unwrap()
-            .push(MediaFeed::new(appsrc.clone(), playing));
+        let mut state = medias_for_configure.lock().unwrap();
+        let feed = MediaFeed::new(appsrc.clone(), playing, &state.gop);
+        state.feeds.push(feed);
+        drop(state);
 
         let medias_for_unprepared = medias_for_configure.clone();
         media.connect_unprepared(move |_media| {
             medias_for_unprepared
                 .lock()
                 .unwrap()
+                .feeds
                 .retain(|feed| feed.appsrc != appsrc);
         });
     });
@@ -338,7 +402,9 @@ pub fn attach(
                 let sample = sink
                     .pull_sample()
                     .map_err(|_| gstreamer::FlowError::Error)?;
-                for feed in medias.lock().unwrap().iter_mut() {
+                let mut state = medias.lock().unwrap();
+                state.gop.add(&sample);
+                for feed in state.feeds.iter_mut() {
                     feed.push(&sample, &reporter);
                 }
                 Ok(gstreamer::FlowSuccess::Ok)
