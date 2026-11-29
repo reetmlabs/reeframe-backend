@@ -75,6 +75,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         # Plugin sets required for RTSP receive + MP4 recording
         # good:  rtspsrc, rtph26{4,5}depay, rtpjpegdepay, splitmuxsink, mp4mux
         gstreamer1.0-plugins-good \
+        # x:     textoverlay (pango) for the watermark text
+        gstreamer1.0-x \
         # bad:   h264parse, h265parse, rtpav1depay, av1parse, and openh264enc
         #        for H.264 encoding in the transcode, watermark and merge actions.
         #        It depends on the distro libopenh264.

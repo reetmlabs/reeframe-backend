@@ -12,6 +12,7 @@ libgstreamer-plugins-bad1.0-0 (>= 1.22.0)
 libgstrtspserver-1.0-0 (>= 1.22.0)
 gstreamer1.0-plugins-base (>= 1.22.0)
 gstreamer1.0-plugins-good (>= 1.22.0)
+gstreamer1.0-x (>= 1.22.0)
 gstreamer1.0-plugins-bad (>= 1.22.0)
 gstreamer1.0-nice
 ca-certificates
