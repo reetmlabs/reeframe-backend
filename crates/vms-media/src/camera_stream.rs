@@ -2388,12 +2388,13 @@ mod attach_tests {
         }
     }
 
-    /// Reads `stream` on a thread, unless paused, and counts the bytes.
-    /// Dropping it closes the connection.
+    /// Reads `stream` on a thread, unless paused, counting the bytes and noting
+    /// when each video frame ends. Dropping it closes the connection.
     struct CountingReader {
         stream: std::net::TcpStream,
         reading: Arc<std::sync::atomic::AtomicBool>,
         received: Arc<std::sync::atomic::AtomicU64>,
+        frames: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -2404,20 +2405,31 @@ mod attach_tests {
 
             let reading = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let frames: Arc<std::sync::Mutex<Vec<std::time::Instant>>> = Arc::default();
             let thread = {
-                let (reading, received) = (reading.clone(), received.clone());
+                let (reading, received, frames) =
+                    (reading.clone(), received.clone(), frames.clone());
                 let mut stream = stream.try_clone().unwrap();
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; 64 * 1024];
+                    let mut parser = Interleaved::default();
                     loop {
                         if !reading.load(SeqCst) {
                             std::thread::sleep(Duration::from_millis(10));
                             continue;
                         }
-                        match stream.read(&mut buf) {
+                        let n = match stream.read(&mut buf) {
                             Ok(0) | Err(_) => break,
-                            Ok(n) => received.fetch_add(n as u64, SeqCst),
+                            Ok(n) => n,
                         };
+                        received.fetch_add(n as u64, SeqCst);
+                        let now = std::time::Instant::now();
+                        for (channel, packet) in parser.feed(&buf[..n]) {
+                            // The RTP marker bit ends a frame.
+                            if channel == 0 && packet.len() >= 12 && packet[1] & 0x80 != 0 {
+                                frames.lock().unwrap().push(now);
+                            }
+                        }
                     }
                 })
             };
@@ -2425,6 +2437,7 @@ mod attach_tests {
                 stream,
                 reading,
                 received,
+                frames,
                 thread: Some(thread),
             }
         }
@@ -2436,6 +2449,17 @@ mod attach_tests {
         fn set_reading(&self, reading: bool) {
             self.reading
                 .store(reading, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// When each frame received since `since` ended.
+        fn frames_since(&self, since: std::time::Instant) -> Vec<std::time::Instant> {
+            self.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|at| *at >= since)
+                .collect()
         }
     }
 
@@ -2488,6 +2512,45 @@ mod attach_tests {
             "video/x-h265",
             "H265",
         );
+    }
+
+    /// Two viewers keep getting every frame while other viewers join and leave
+    /// and one stops reading.
+    #[test]
+    fn restream_viewers_are_not_stalled_by_others_joining_leaving_or_stalling() {
+        let restream = TestRestream::new(2000, "restream");
+        let steady: Vec<_> = (0..2)
+            .map(|_| CountingReader::new(rtsp_play(restream.port, &restream.url)))
+            .collect();
+        std::thread::sleep(Duration::from_secs(2));
+
+        let from = std::time::Instant::now();
+        let stalled = CountingReader::new(rtsp_play(restream.port, &restream.url));
+        stalled.set_reading(false);
+        for _ in 0..3 {
+            let joined = CountingReader::new(rtsp_play(restream.port, &restream.url));
+            std::thread::sleep(Duration::from_secs(1));
+            drop(joined);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        drop(stalled);
+        std::thread::sleep(Duration::from_secs(2));
+        let watched = from.elapsed();
+
+        for (i, viewer) in steady.iter().enumerate() {
+            let frames = viewer.frames_since(from);
+            let gap = frames.windows(2).map(|w| w[1] - w[0]).max();
+            assert!(
+                gap < Some(Duration::from_millis(400)),
+                "viewer {i} went {gap:?} without a frame"
+            );
+            assert!(
+                frames.len() as f64 > watched.as_secs_f64() * 20.0 * 0.9,
+                "viewer {i} got {} frames in {watched:?}",
+                frames.len()
+            );
+        }
     }
 
     /// A viewer that starts playing long after it connected gets every frame,
