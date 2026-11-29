@@ -1,9 +1,10 @@
 name: Release
 
 # A version tag (`git tag v0.3.0 && git push origin v0.3.0`) builds everything,
-# pushes the Docker image and creates the GitHub release. Running the workflow
-# by hand is a dry run: it builds the same assets and uploads them as workflow
-# artifacts, without pushing images or creating a release.
+# pushes the Docker image when PUBLISH_DOCKER is 'true', and creates the GitHub
+# release. Running the workflow by hand is a dry run: it builds the same assets
+# and uploads them as workflow artifacts, without pushing images or creating a
+# release.
 on:
   push:
     tags:
@@ -14,6 +15,9 @@ env:
   REGISTRY: ghcr.io
   IMAGE: ${{ github.repository_owner }}/reeframe-backend
   PUBLISH: ${{ github.event_name == 'push' }}
+  # The Docker image is always built; only with 'true' does a tag push publish
+  # it to GHCR and add `docker pull` to the release notes.
+  PUBLISH_DOCKER: 'false'
 
 jobs:
   # ── The version, from the daemon's Cargo.toml ────────────────────────────────
@@ -22,6 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      push-docker: ${{ env.PUBLISH == 'true' && env.PUBLISH_DOCKER == 'true' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -218,13 +223,17 @@ jobs:
           path: release-assets/*
           retention-days: ${{ env.PUBLISH == 'true' && 1 || 7 }}
 
-  # ── Docker image per arch; a tag push pushes it by digest only ───────────────
-  # Each leg builds natively on its own architecture. On a tag push it pushes
-  # an untagged image identified by digest, and the `docker-manifest` job below
-  # merges the digests into the multi-arch tags. A dry run only builds.
+  # ── Docker image per arch; a published tag pushes it by digest only ─────────
+  # Each leg builds natively on its own architecture. When the image is
+  # published it pushes an untagged image identified by digest, and the
+  # `docker-manifest` job below merges the digests into the multi-arch tags.
+  # Otherwise it only builds.
   docker-build:
     name: Docker build (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    needs: version
+    env:
+      PUSH_DOCKER: ${{ needs.version.outputs.push-docker }}
     strategy:
       matrix:
         include:
@@ -245,7 +254,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: env.PUBLISH == 'true'
+        if: env.PUSH_DOCKER == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -258,19 +267,19 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH_DOCKER }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 
       - name: Export digest
-        if: env.PUBLISH == 'true'
+        if: env.PUSH_DOCKER == 'true'
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        if: env.PUBLISH == 'true'
+        if: env.PUSH_DOCKER == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: digests-${{ matrix.arch }}
@@ -280,9 +289,9 @@ jobs:
   # ── Merge the per-arch digests into the multi-arch tags ──────────────────────
   docker-manifest:
     name: Docker manifest (multi-arch)
-    if: github.event_name == 'push'
+    if: needs.version.outputs.push-docker == 'true'
     runs-on: ubuntu-24.04
-    needs: docker-build
+    needs: [version, docker-build]
     permissions:
       contents: read
       packages: write
@@ -329,11 +338,18 @@ jobs:
         run: docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
 
   # ── Create the GitHub release and attach the assets ─────────────────────────
+  # Runs after the Docker image built, and after its manifest when the image is
+  # published; an unpublished image skips the manifest job.
   release:
     name: GitHub Release
-    if: github.event_name == 'push'
+    if: >-
+      always() && github.event_name == 'push'
+      && needs.version.result == 'success'
+      && needs.assets.result == 'success'
+      && needs.docker-build.result == 'success'
+      && (needs.docker-manifest.result == 'success' || needs.docker-manifest.result == 'skipped')
     runs-on: ubuntu-24.04
-    needs: [version, assets, docker-manifest]
+    needs: [version, assets, docker-build, docker-manifest]
     permissions:
       contents: write
 
@@ -363,6 +379,7 @@ jobs:
       - name: Assemble release notes
         env:
           DOCKER_IMAGE: ghcr.io/${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+          PUSH_DOCKER: ${{ needs.version.outputs.push-docker }}
           VERSION: ${{ needs.version.outputs.version }}
           CHANGELOG: ${{ steps.cliff.outputs.content }}
         run: |
@@ -378,11 +395,13 @@ jobs:
 
             echo "## Install options"
             echo ""
-            echo "**Docker**"
-            echo '```bash'
-            echo "docker pull ${DOCKER_IMAGE}"
-            echo '```'
-            echo ""
+            if [ "${PUSH_DOCKER}" = true ]; then
+              echo "**Docker**"
+              echo '```bash'
+              echo "docker pull ${DOCKER_IMAGE}"
+              echo '```'
+              echo ""
+            fi
             echo "**Debian 12 / Ubuntu 24.04 (.deb, amd64)**"
             echo '```bash'
             echo "sudo install -d -m 0755 /etc/reeframe"
