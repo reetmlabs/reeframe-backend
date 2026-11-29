@@ -8,12 +8,13 @@
 //! buffers into an `appsrc` inside the RTSP media's pipeline, obtained through
 //! `gstreamer_rtsp_server`'s `media-configure` signal.
 //!
-//! Shape: `tee -> appsink` on our side feeds
-//! `appsrc name=src is-live=true format=time -> [parse] -> [pay] -> pay0` on the
-//! restream media's side, built from a launch string. Every viewer gets a media
-//! of its own, so a viewer that stops reading only backs up its own `appsrc`,
-//! and the bridge skips that viewer ahead to a keyframe. The bridge feeds every
-//! media of the mount: `media-configure` adds one and `unprepared` removes it.
+//! Shape: `tee -> [parse] -> appsink` on our side feeds
+//! `appsrc name=src is-live=true format=time -> [parse] -> pay0` on the restream
+//! media's side, built from a launch string. H.264 and H.265 are parsed once on
+//! our side, other codecs in each media. Every viewer gets a media of its own, so
+//! a viewer that stops reading only backs up its own `appsrc`, and the bridge
+//! skips that viewer ahead to a keyframe. The bridge feeds every media of the
+//! mount: `media-configure` adds one and `unprepared` removes it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +39,8 @@ const CONNECTING_BACKLOG: Duration = Duration::from_secs(30);
 /// the RTSP mount factory it feeds.
 pub struct RestreamBridgeHandle {
     mount_path: String,
-    sink_name: String,
+    /// The tap's elements in link order, from the one linked to the tee to the appsink.
+    element_names: Vec<String>,
 }
 
 /// The bridge's state for one restream media, fed through its `appsrc`.
@@ -84,13 +86,22 @@ impl MediaFeed {
         }
     }
 
+    /// Push `buffer` stamped `elapsed` after `started_at`.
+    fn push_at(&self, buffer: &gstreamer::Buffer, elapsed: Duration) {
+        let pts = gstreamer::ClockTime::from_nseconds(elapsed.as_nanos() as u64);
+        let mut owned = buffer.clone();
+        {
+            let buf_mut = owned.make_mut();
+            buf_mut.set_pts(pts);
+            buf_mut.set_dts(pts);
+        }
+        if let Err(e) = self.appsrc.push_buffer(owned) {
+            tracing::warn!(error = %e, "restream bridge: push_buffer failed");
+        }
+    }
+
     /// Push `sample` into the appsrc, or drop it as described on [`MediaFeed`].
-    fn push(
-        &mut self,
-        sample: &gstreamer::Sample,
-        reporter: &crate::branch_drop::DropReporter,
-        camera_id: Uuid,
-    ) {
+    fn push(&mut self, sample: &gstreamer::Sample, reporter: &crate::branch_drop::DropReporter) {
         // Set caps once per media. Each `AppSrc::set_caps` call sends a new caps
         // event downstream, and doing it per buffer made the media's `h264parse`
         // resync repeatedly and corrupt the first frames. The tap's caps do not
@@ -140,17 +151,7 @@ impl MediaFeed {
             return;
         }
         self.behind = false;
-
-        let pts = gstreamer::ClockTime::from_nseconds(self.started_at.elapsed().as_nanos() as u64);
-        let mut owned = buffer.to_owned();
-        {
-            let buf_mut = owned.make_mut();
-            buf_mut.set_pts(pts);
-            buf_mut.set_dts(pts);
-        }
-        if let Err(e) = self.appsrc.push_buffer(owned) {
-            tracing::warn!(camera_id = %camera_id, error = %e, "restream bridge: push_buffer failed");
-        }
+        self.push_at(&buffer.to_owned(), self.started_at.elapsed());
     }
 }
 
@@ -162,17 +163,9 @@ fn appsrc_launch_str(codec: &str) -> Option<String> {
     // clock, which is unrelated to this media's clock, and `do-timestamp=true`
     // produced a stuck, non-monotonic DTS.
     let s = match codec.to_uppercase().as_str() {
-        "H264" => {
-            "( appsrc name=src is-live=true format=time \
-             ! h264parse config-interval=-1 \
-             ! video/x-h264,stream-format=byte-stream,alignment=nal \
-             ! rtph264pay name=pay0 pt=96 )"
-        }
+        "H264" => "( appsrc name=src is-live=true format=time ! rtph264pay name=pay0 pt=96 )",
         "H265" | "HEVC" => {
-            "( appsrc name=src is-live=true format=time \
-             ! h265parse config-interval=-1 \
-             ! video/x-h265,stream-format=byte-stream,alignment=nal \
-             ! rtph265pay name=pay0 pt=96 )"
+            "( appsrc name=src is-live=true format=time ! rtph265pay name=pay0 pt=96 )"
         }
         "JPEG" => {
             "( appsrc name=src is-live=true format=time \
@@ -187,6 +180,16 @@ fn appsrc_launch_str(codec: &str) -> Option<String> {
         _ => return None,
     };
     Some(s.to_owned())
+}
+
+/// The parser and output caps the bridge applies before its appsink for `codec`,
+/// or `None` when the media parses it instead.
+fn bridge_parser(codec: &str) -> Option<(&'static str, &'static str)> {
+    match codec.to_uppercase().as_str() {
+        "H264" => Some(("h264parse", "video/x-h264")),
+        "H265" | "HEVC" => Some(("h265parse", "video/x-h265")),
+        _ => None,
+    }
 }
 
 /// Build and immediately tear down a throwaway H264 restream pipeline so
@@ -238,6 +241,8 @@ pub fn attach(
 
     let id = camera_id.as_simple().to_string();
     let sink_name = format!("cam_{id}_{branch_suffix}sink");
+    let launch = appsrc_launch_str(codec)
+        .ok_or_else(|| VmsError::Media(format!("restream bridge: unsupported codec '{codec}'")))?;
 
     // The callback runs on the tee's streaming thread and never blocks, since
     // `appsrc` queues without blocking.
@@ -246,14 +251,38 @@ pub fn attach(
         .sync(false)
         .build();
 
+    // Byte-stream access units with parameter sets before every keyframe, which
+    // the media's payloader takes as they are.
+    let mut elements = Vec::new();
+    if let Some((parser, media_type)) = bridge_parser(codec) {
+        let parse = gstreamer::ElementFactory::make(parser)
+            .name(format!("cam_{id}_{branch_suffix}parse"))
+            .property("config-interval", -1i32)
+            .build()
+            .map_err(|e| VmsError::Media(format!("restream bridge {parser}: {e}")))?;
+        let caps = gstreamer::ElementFactory::make("capsfilter")
+            .name(format!("cam_{id}_{branch_suffix}parsecaps"))
+            .property(
+                "caps",
+                gstreamer::Caps::builder(media_type)
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build(),
+            )
+            .build()
+            .map_err(|e| VmsError::Media(format!("restream bridge capsfilter: {e}")))?;
+        elements.push(parse);
+        elements.push(caps);
+    }
+    elements.push(appsink.clone().upcast());
+
     pipeline
-        .add(&appsink)
-        .map_err(|e| VmsError::Media(format!("restream bridge add appsink: {e}")))?;
+        .add_many(&elements)
+        .map_err(|e| VmsError::Media(format!("restream bridge add elements: {e}")))?;
+    gstreamer::Element::link_many(&elements)
+        .map_err(|e| VmsError::Media(format!("restream bridge link elements: {e}")))?;
 
     // -- Build the restream media factory --
-    let launch = appsrc_launch_str(codec)
-        .ok_or_else(|| VmsError::Media(format!("restream bridge: unsupported codec '{codec}'")))?;
-
     let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
     factory.set_launch(&launch);
     // In a shared media the RTSP server stops sending to a viewer whose backlog
@@ -310,7 +339,7 @@ pub fn attach(
                     .pull_sample()
                     .map_err(|_| gstreamer::FlowError::Error)?;
                 for feed in medias.lock().unwrap().iter_mut() {
-                    feed.push(&sample, &reporter, cam_id);
+                    feed.push(&sample, &reporter);
                 }
                 Ok(gstreamer::FlowSuccess::Ok)
             })
@@ -318,24 +347,26 @@ pub fn attach(
     );
 
     // Running before the tee is linked, so no buffer reaches an element in `Null`.
-    crate::camera_stream::sync_branch_state(appsink.upcast_ref())
-        .map_err(|e| VmsError::Media(format!("sync restream bridge appsink: {e}")))?;
+    for element in elements.iter().rev() {
+        crate::camera_stream::sync_branch_state(element)
+            .map_err(|e| VmsError::Media(format!("sync restream bridge element: {e}")))?;
+    }
     let tee_src = tee.request_pad_simple("src_%u").ok_or_else(|| {
         VmsError::Media(format!("tee src pad request failed for camera {camera_id}"))
     })?;
-    let appsink_sink = appsink
+    let head_sink = elements[0]
         .static_pad("sink")
-        .ok_or_else(|| VmsError::Media("restream bridge appsink has no sink pad".into()))?;
+        .ok_or_else(|| VmsError::Media("restream bridge tap has no sink pad".into()))?;
     tee_src
-        .link(&appsink_sink)
-        .map_err(|e| VmsError::Media(format!("link tee->restreamsink: {e}")))?;
+        .link(&head_sink)
+        .map_err(|e| VmsError::Media(format!("link tee->restream tap: {e}")))?;
 
     mounts.add_factory(mount_path, factory);
 
     tracing::info!(camera_id = %camera_id, mount_path, codec, "Restream bridge attached");
     Ok(RestreamBridgeHandle {
         mount_path: mount_path.to_owned(),
-        sink_name,
+        element_names: elements.iter().map(|e| e.name().to_string()).collect(),
     })
 }
 
@@ -355,16 +386,21 @@ pub fn detach(
 ) -> Result<(), VmsError> {
     mounts.remove_factory(&handle.mount_path);
 
-    let Some(appsink) = pipeline.by_name(&handle.sink_name) else {
+    let elements: Vec<gstreamer::Element> = handle
+        .element_names
+        .iter()
+        .filter_map(|name| pipeline.by_name(name))
+        .collect();
+    let Some(head) = elements.first() else {
         return Ok(());
     };
 
-    let appsink_sink = appsink
+    let head_sink = head
         .static_pad("sink")
-        .ok_or_else(|| VmsError::Media("restream bridge appsink has no sink pad".into()))?;
-    let tee_src = appsink_sink
+        .ok_or_else(|| VmsError::Media("restream bridge tap has no sink pad".into()))?;
+    let tee_src = head_sink
         .peer()
-        .ok_or_else(|| VmsError::Media("restream bridge appsink sink has no peer pad".into()))?;
+        .ok_or_else(|| VmsError::Media("restream bridge tap sink has no peer pad".into()))?;
     let tee = tee_src.parent_element().ok_or_else(|| {
         VmsError::Media("restream bridge tee src pad has no parent element".into())
     })?;
@@ -372,13 +408,12 @@ pub fn detach(
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
 
     let pipeline_clone = pipeline.clone();
-    let appsink_sink_clone = appsink_sink.clone();
-    let appsink_clone = appsink.clone();
+    let head_sink_clone = head_sink.clone();
+    let elements_clone = elements.clone();
 
     let probe_id = tee_src.add_probe(gstreamer::PadProbeType::BLOCK_DOWNSTREAM, move |pad, _| {
-        pad.unlink(&appsink_sink_clone).ok();
-        appsink_clone.set_state(gstreamer::State::Null).ok();
-        pipeline_clone.remove(&appsink_clone).ok();
+        pad.unlink(&head_sink_clone).ok();
+        remove_elements(&pipeline_clone, &elements_clone);
 
         let _ = tx.send(());
         gstreamer::PadProbeReturn::Remove
@@ -393,8 +428,8 @@ pub fn detach(
         } else {
             // A BLOCK_DOWNSTREAM probe only fires when a buffer or event
             // crosses the pad, so it never fires if the camera connection is
-            // dead. Without forced removal, `appsink` would stay in
-            // the pipeline under its fixed name and every later `attach()`
+            // dead. Without forced removal, the tap's elements would stay in
+            // the pipeline under their fixed names and every later `attach()`
             // for this camera and quality would fail at `add_many` until the
             // pipeline is rebuilt. Five seconds with no frame means nothing
             // is flowing, so forcing the teardown is safe.
@@ -405,14 +440,21 @@ pub fn detach(
             if let Some(id) = probe_id {
                 tee_src_clone.remove_probe(id);
             }
-            if let Some(peer) = appsink_sink.peer() {
-                peer.unlink(&appsink_sink).ok();
+            if let Some(peer) = head_sink.peer() {
+                peer.unlink(&head_sink).ok();
             }
-            appsink.set_state(gstreamer::State::Null).ok();
-            pipeline_clone2.remove(&appsink).ok();
+            remove_elements(&pipeline_clone2, &elements);
         }
         tee.release_request_pad(&tee_src_clone);
     });
 
     Ok(())
+}
+
+/// Stop `elements` and take them out of `pipeline`.
+fn remove_elements(pipeline: &gstreamer::Pipeline, elements: &[gstreamer::Element]) {
+    for element in elements {
+        element.set_state(gstreamer::State::Null).ok();
+        pipeline.remove(element).ok();
+    }
 }
