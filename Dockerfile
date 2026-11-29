@@ -64,6 +64,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         #        for H.264 encoding in the transcode, watermark and merge actions.
         #        It depends on the distro libopenh264.
         gstreamer1.0-plugins-bad \
+        # x:     textoverlay for the watermark action
+        gstreamer1.0-x \
         # libav: software decoders (avdec_*) for motion and thumbnails.
         # Bookworm ships 1.22; if the base changes, 1.24.0 and 1.24.1 must not be used (frame leak).
         gstreamer1.0-libav \
