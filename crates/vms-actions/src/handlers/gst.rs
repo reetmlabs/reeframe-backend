@@ -622,3 +622,73 @@ mod codec_mapping_tests {
         assert!(!output_is_h264("video/x-av1"));
     }
 }
+
+#[cfg(test)]
+mod run_to_file_tests {
+    use super::*;
+
+    fn output(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("run_to_file_{name}_{}.mp4", std::process::id()))
+    }
+
+    /// A 3-frame clip larger than OpenH264 accepts, encoded without scaling.
+    /// The encoder fails, but the clip is so short that the pipeline still
+    /// reaches EOS and mp4mux writes a file with no video.
+    #[test]
+    fn a_short_clip_the_encoder_rejects_fails_and_leaves_no_file() {
+        gstreamer::init().ok();
+        let out = output("rejected");
+        let pipeline = gstreamer::parse::launch(&format!(
+            "filesrc location={} ! qtdemux ! h265parse ! avdec_h265 ! videoconvert name=conv \
+             mp4mux name=mux ! filesink location={}",
+            large_h265_clip().display(),
+            out.display()
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let convert = pipeline.by_name("conv").unwrap();
+        let mux = pipeline.by_name("mux").unwrap();
+        let encoder = make_h264_encoder(4_000_000, H264Complexity::Medium).unwrap();
+        pipeline.add(&encoder).unwrap();
+        gstreamer::Element::link_many([&convert, &encoder, &mux]).unwrap();
+
+        let err = run_to_file(&pipeline, &out).unwrap_err().to_string();
+
+        assert!(err.contains("no video"), "{err}");
+        assert!(!out.exists(), "the output file was left behind");
+    }
+
+    #[test]
+    fn a_missing_output_file_fails() {
+        gstreamer::init().ok();
+        let out = output("missing");
+        let pipeline = gstreamer::parse::launch("videotestsrc num-buffers=2 ! fakesink")
+            .unwrap()
+            .downcast::<gstreamer::Pipeline>()
+            .unwrap();
+
+        let err = run_to_file(&pipeline, &out).unwrap_err().to_string();
+
+        assert!(err.contains("no output file"), "{err}");
+    }
+
+    #[test]
+    fn a_playable_output_is_kept() {
+        gstreamer::init().ok();
+        let out = output("playable");
+        let pipeline = gstreamer::parse::launch(&format!(
+            "videotestsrc num-buffers=5 ! video/x-raw,width=64,height=64,framerate=10/1,format=I420 ! \
+             openh264enc ! h264parse ! mp4mux ! filesink location={}",
+            out.display()
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+
+        run_to_file(&pipeline, &out).unwrap();
+
+        assert!(out.exists());
+        std::fs::remove_file(&out).ok();
+    }
+}
