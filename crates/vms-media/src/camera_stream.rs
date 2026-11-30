@@ -571,6 +571,49 @@ pub(crate) async fn wait_for_codec_wired(
     }
 }
 
+/// Encoding name ("H264", "H265", "JPEG", "AV1") of the video flowing into
+/// the tee `tee_name`, read from the caps negotiated on the elements feeding
+/// it. `None` until the stream has connected and negotiated.
+pub(crate) fn tee_codec(gst_pipeline: &gstreamer::Pipeline, tee_name: &str) -> Option<String> {
+    let mut pad = gst_pipeline.by_name(tee_name)?.static_pad("sink")?.peer()?;
+    loop {
+        if let Some(codec) = pad.current_caps().as_ref().and_then(caps_codec) {
+            return Some(codec);
+        }
+        pad = pad.parent_element()?.static_pad("sink")?.peer()?;
+    }
+}
+
+fn caps_codec(caps: &gstreamer::Caps) -> Option<String> {
+    let s = caps.structure(0)?;
+    let codec = match s.name().as_str() {
+        "application/x-rtp" => return s.get::<&str>("encoding-name").ok().map(str::to_uppercase),
+        "video/x-h264" => "H264",
+        "video/x-h265" => "H265",
+        "image/jpeg" => "JPEG",
+        "video/x-av1" => "AV1",
+        _ => return None,
+    };
+    Some(codec.to_owned())
+}
+
+/// Wait up to `timeout` for [`tee_codec`] to know the codec. `None` if it
+/// still doesn't by then.
+pub(crate) async fn wait_for_tee_codec(
+    gst_pipeline: &gstreamer::Pipeline,
+    tee_name: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let codec = tee_codec(gst_pipeline, tee_name);
+        if codec.is_some() || tokio::time::Instant::now() >= deadline {
+            return codec;
+        }
+        tokio::time::sleep(CODEC_WIRE_POLL_INTERVAL).await;
+    }
+}
+
 fn recqueue_name(camera_id: Uuid) -> String {
     format!("cam_{}_recqueue", camera_id.as_simple())
 }

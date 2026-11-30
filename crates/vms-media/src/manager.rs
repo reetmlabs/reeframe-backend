@@ -85,14 +85,15 @@ struct CameraHandle {
 /// no recording branch). See `sub_stream.rs`.
 struct SubStreamHandle {
     pipeline: gstreamer::Pipeline,
-    /// The RTSP source URL this sub-stream was started with, used when a
-    /// sub-quality restream has to probe the codec.
-    sub_rtsp_url: String,
     shutdown_tx: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 /// Name of the main pipeline's tee element for a camera.
+/// How long a restream start waits for a pipeline it just started to
+/// connect and negotiate its codec.
+const RESTREAM_CODEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn main_tee_name(camera_id: Uuid) -> String {
     format!("cam_{}_tee", camera_id.as_simple())
 }
@@ -461,11 +462,12 @@ impl MediaManager {
     /// not running yet. `StreamQuality::Sub` needs `sub_rtsp_url` the first
     /// time it is requested for a camera.
     ///
-    /// With `cached_codec` set, the codec probe is skipped. Otherwise a short
-    /// separate connection probes the stream, which can take up to 10 s.
-    /// Returns the codec in use so the caller can persist it. Main and sub
-    /// streams are assumed to share one encoding, matching the camera's
-    /// single `codec` DB column.
+    /// The codec comes from the caps the pipeline negotiated. Until the
+    /// pipeline has connected, `cached_codec` is used if set; otherwise this
+    /// waits up to `RESTREAM_CODEC_TIMEOUT` for the pipeline. Returns the
+    /// codec in use so the caller can persist it. Main and sub streams are
+    /// assumed to share one encoding, matching the camera's single `codec`
+    /// DB column.
     pub async fn start_restream(
         &self,
         camera_id: Uuid,
@@ -480,18 +482,14 @@ impl MediaManager {
             return Ok(self.restream.codec(camera_id, quality).unwrap_or_default());
         }
 
-        let (pipeline, tee_name, probe_url) = match quality {
+        let (pipeline, tee_name) = match quality {
             StreamQuality::Main => {
                 self.start_main(camera_id, rtsp_url, sub_rtsp_url).await?;
                 let cameras = self.cameras.lock().unwrap();
                 let h = cameras
                     .get(&camera_id)
                     .expect("start_main just inserted this camera");
-                (
-                    h.pipeline.clone(),
-                    main_tee_name(camera_id),
-                    h.rtsp_url.clone(),
-                )
+                (h.pipeline.clone(), main_tee_name(camera_id))
             }
             StreamQuality::Sub => {
                 if !self.sub_streams.lock().unwrap().contains_key(&camera_id) {
@@ -506,17 +504,21 @@ impl MediaManager {
                 let h = subs
                     .get(&camera_id)
                     .expect("start_sub_stream just inserted this camera");
-                (
-                    h.pipeline.clone(),
-                    sub_tee_name(camera_id),
-                    h.sub_rtsp_url.clone(),
-                )
+                (h.pipeline.clone(), sub_tee_name(camera_id))
             }
         };
 
-        let codec = match cached_codec {
-            Some(c) => c.to_owned(),
-            None => crate::restream::probe_codec(&probe_url).await?,
+        let live_codec = camera_stream::tee_codec(&pipeline, &tee_name);
+        let codec = match live_codec.or_else(|| cached_codec.map(str::to_owned)) {
+            Some(c) => c,
+            None => camera_stream::wait_for_tee_codec(&pipeline, &tee_name, RESTREAM_CODEC_TIMEOUT)
+                .await
+                .ok_or_else(|| {
+                    VmsError::Media(format!(
+                        "camera {camera_id} stream not connected after {}s",
+                        RESTREAM_CODEC_TIMEOUT.as_secs()
+                    ))
+                })?,
         };
 
         self.restream
@@ -718,7 +720,6 @@ impl MediaManager {
             camera_id,
             SubStreamHandle {
                 pipeline: pipeline.clone(),
-                sub_rtsp_url: sub_rtsp_url.to_owned(),
                 shutdown_tx,
                 task,
             },

@@ -476,7 +476,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Resource manager ready");
 
     // -- Auto-start restreams for cameras that have a cached codec --
-    // These start instantly (no probe needed). A restream feeds from its
+    // These start without waiting for the camera to connect. A restream feeds from its
     // camera pipeline's tee and could bring that pipeline up itself, but at
     // boot we only pre-warm restreams for cameras whose pipeline
     // `resource_manager.recover()` already started. Other cameras start

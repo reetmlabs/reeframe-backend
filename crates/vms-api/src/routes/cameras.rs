@@ -488,8 +488,8 @@ pub fn live_view_quality(
 /// sub stream and falls back to main if there is none; a camera whose
 /// `live_view_stream` is `main` always gets main (see [`live_view_quality`]).
 /// Does not start recording (see `POST /cameras/{id}/recording/start`).
-/// Probes the codec on first use, assuming main and sub share one encoding,
-/// then registers the mount.
+/// Takes the codec from the camera's main or sub pipeline, assuming both share
+/// one encoding, then registers the mount.
 #[handler]
 pub async fn start_restream(
     req: &mut Request,
@@ -524,7 +524,7 @@ pub async fn start_restream(
         )
         .await?;
 
-    // Persist the detected codec so future daemon restarts can skip the probe.
+    // Persist the detected codec so the restream can auto-start after a daemon restart.
     if !had_cached_codec {
         if let Err(e) = state.camera_repo.set_codec(id, &codec).await {
             tracing::warn!(camera_id = %id, error = %e, "Failed to persist detected codec");
