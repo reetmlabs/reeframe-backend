@@ -1718,6 +1718,88 @@ mod tests {
         port
     }
 
+    /// Forwards TCP connections to `target` while fewer than two are open,
+    /// like a camera that accepts two sessions. Connections beyond that are
+    /// closed at once and counted.
+    struct TwoSessionCamera {
+        port: u16,
+        refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TwoSessionCamera {
+        fn new(target: u16) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let open = Arc::new(AtomicUsize::new(0));
+            let refused = Arc::new(AtomicUsize::new(0));
+            let refusals = refused.clone();
+            std::thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    if open.load(Ordering::SeqCst) >= 2 {
+                        refusals.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    open.fetch_add(1, Ordering::SeqCst);
+                    let server = std::net::TcpStream::connect(("127.0.0.1", target)).unwrap();
+                    let (mut client_in, mut server_out) =
+                        (client.try_clone().unwrap(), server.try_clone().unwrap());
+                    let (mut server_in, mut client_out) = (server, client);
+                    let closed = open.clone();
+                    std::thread::spawn(move || {
+                        std::io::copy(&mut client_in, &mut server_out).ok();
+                        server_out.shutdown(std::net::Shutdown::Both).ok();
+                        closed.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    std::thread::spawn(move || {
+                        std::io::copy(&mut server_in, &mut client_out).ok();
+                        client_out.shutdown(std::net::Shutdown::Both).ok();
+                    });
+                }
+            });
+            Self { port, refused }
+        }
+
+        fn url(&self) -> String {
+            format!("rtsp://127.0.0.1:{}/cam", self.port)
+        }
+
+        fn refused(&self) -> usize {
+            self.refused.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// With the main and sub pipelines holding both of the camera's sessions,
+    /// restreams of both qualities start without a codec stored for the camera.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restreams_start_without_opening_a_third_camera_session() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("restream-two-sessions");
+        let media = manager(&dir);
+        let cam = Uuid::new_v4();
+        let camera = TwoSessionCamera::new(tcp_camera());
+        let url = camera.url();
+
+        media.hold_live(cam, &url, Some(&url)).await.unwrap();
+        for quality in [StreamQuality::Sub, StreamQuality::Main] {
+            let started = tokio::time::timeout(
+                Duration::from_secs(15),
+                media.start_restream(cam, quality, &url, Some(&url), None),
+            )
+            .await;
+            assert!(
+                matches!(&started, Ok(Ok(codec)) if codec == "H264"),
+                "{quality:?} restream did not start: {started:?}"
+            );
+        }
+        assert_eq!(camera.refused(), 0, "the camera refused a session");
+
+        media.stop_live(cam).await.unwrap();
+    }
+
     /// Number of video frames a demuxer reads from `path`, which must be a
     /// complete, readable MP4.
     fn mp4_frames(path: &str) -> u64 {
