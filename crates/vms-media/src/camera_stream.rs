@@ -1901,7 +1901,12 @@ mod attach_tests {
         std::sync::mpsc::Receiver<()>,
     ) {
         gstreamer::init().ok();
-        let src = gstreamer::parse::bin_from_description(source, true).unwrap();
+        // Only the source's output is ghosted, so a demuxer inside it can still
+        // link its pads once they appear.
+        let src = gstreamer::parse::bin_from_description(source, false).unwrap();
+        let out = src.find_unlinked_pad(gstreamer::PadDirection::Src).unwrap();
+        src.add_pad(&gstreamer::GhostPad::with_target(&out).unwrap())
+            .unwrap();
         let pipeline = pipeline_with_tee_for(camera_id, media_type);
         let tee = pipeline.by_name(&tee_name(camera_id)).unwrap();
         tee.set_property("allow-not-linked", true);
