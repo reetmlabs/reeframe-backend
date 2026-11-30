@@ -17,6 +17,7 @@ libavutil58 (>= 7:6.1)
 gstreamer1.0-plugins-base (>= 1.24.2)
 gstreamer1.0-plugins-good (>= 1.24.2)
 gstreamer1.0-plugins-bad (>= 1.24.2)
+gstreamer1.0-x (>= 1.24.2)
 gstreamer1.0-nice
 ca-certificates
 systemd
