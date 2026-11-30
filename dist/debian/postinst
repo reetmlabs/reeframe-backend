@@ -1,8 +1,21 @@
 #!/bin/bash
 set -e
 
+# GStreamer loads plugins for the service only from /usr/lib/reeframe/plugins,
+# which holds the bundled gst-libav and the system plugins that link no GPL
+# library and no other FFmpeg.
+update_plugins() {
+    /usr/lib/reeframe/plugin-dir.sh /usr/lib/reeframe >/dev/null
+}
+
 case "$1" in
+    triggered)
+        update_plugins
+        ;;
+
     configure)
+        update_plugins
+
         # ── Create service account ─────────────────────────────────────────────
         if ! getent group reeframe > /dev/null 2>&1; then
             groupadd --system reeframe

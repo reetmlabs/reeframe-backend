@@ -10,8 +10,8 @@ Description: Reeframe, a pipeline-driven video management system
  Records RTSP camera streams as chunked MP4 files, with automatic reconnection
  and per-credential AES-256-GCM encryption at rest.
  .
- This package installs the daemon (vms-daemon) and a systemd unit file.
- The Ubuntu 24.04 build also ships gst-libav 1.24.2 in /usr/lib/reeframe,
- used by the service in place of the distro plugin.
+ This package installs the daemon (vms-daemon), a systemd unit file, and
+ an LGPL build of FFmpeg with gst-libav in /usr/lib/reeframe, used by the
+ service in place of the distro gst-libav.
  VMS_ENCRYPTION_KEY and VMS_AUTH__JWT_SECRET must be set in /etc/reeframe/env
  before the service can start.

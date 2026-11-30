@@ -1,0 +1,47 @@
+# Shared libraries under the GPL, by name without "lib" and the soname suffix,
+# one per line. A file that links one, directly or through another library,
+# must not be loaded by the daemon or shipped by us. FFmpeg libraries are
+# checked separately, by the options they were built with.
+a52
+cdio
+cdio_cdda
+cdio_paranoia
+dca
+dvdcss
+dvdnav
+dvdread
+faad
+faad_drm
+fftw3
+fftw3_omp
+fftw3_threads
+fftw3f
+fftw3f_omp
+fftw3f_threads
+fftw3l
+frei0r
+gdbm
+gdbm_compat
+history
+iso9660
+lavfile
+lavjpeg
+lavplay
+lrdf
+mad
+mjpegutils
+mpeg2
+mpeg2convert
+mpeg2encpp
+mplex2
+postproc
+readline
+rubberband
+sidplay
+sidplay2
+smbclient
+udf
+vidstab
+x264
+x265
+xvidcore

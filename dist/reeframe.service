@@ -20,10 +20,10 @@ Group=reeframe
 # Generate with: openssl rand -base64 32 | sudo tee -a /etc/reeframe/env
 EnvironmentFile=-/etc/reeframe/env
 
-# GStreamer loads plugins from this folder before the system ones; the Ubuntu
-# package ships its own gst-libav there. The registry cache is kept with the
-# data, since the service account has no home directory.
-Environment=GST_PLUGIN_PATH=/usr/lib/reeframe/gstreamer-1.0
+# GStreamer loads plugins only from this folder: the package's LGPL gst-libav
+# and the system plugins that link no GPL library. The registry cache is kept
+# with the data, since the service account has no home directory.
+Environment=GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/reeframe/plugins
 Environment=GST_REGISTRY_1_0=/var/lib/reeframe/gstreamer-registry.bin
 # Fontconfig (watermark text) needs a writable cache directory too.
 Environment=XDG_CACHE_HOME=/var/lib/reeframe/.cache

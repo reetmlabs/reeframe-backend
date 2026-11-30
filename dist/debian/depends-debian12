@@ -1,5 +1,6 @@
 # Depends of the Debian 12 package, one per line. The libraries are what
-# dpkg-shlibdeps reports for vms-daemon built on Debian 12.
+# dpkg-shlibdeps reports for vms-daemon and the bundled FFmpeg and gst-libav
+# built on Debian 12.
 libc6 (>= 2.35)
 libgcc-s1 (>= 4.2)
 libglib2.0-0 (>= 2.53.1)
@@ -11,9 +12,8 @@ libgstreamer-plugins-bad1.0-0 (>= 1.22.0)
 libgstrtspserver-1.0-0 (>= 1.22.0)
 gstreamer1.0-plugins-base (>= 1.22.0)
 gstreamer1.0-plugins-good (>= 1.22.0)
-gstreamer1.0-plugins-bad (>= 1.22.0)
 gstreamer1.0-x (>= 1.22.0)
-gstreamer1.0-libav (>= 1.22.0)
+gstreamer1.0-plugins-bad (>= 1.22.0)
 gstreamer1.0-nice
 ca-certificates
 systemd

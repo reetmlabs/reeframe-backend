@@ -105,37 +105,49 @@ jobs:
             gstreamer1.0-libav \
             gstreamer1.0-nice
 
-      # Ubuntu 24.04 ships gst-libav 1.24.1, which leaks memory per decoded frame
-      # and fails the daemon's startup check, so build the fixed 1.24.2 once and cache it.
-      # It is the same checksummed build the Ubuntu package ships.
-      - name: Cache gst-libav 1.24.2
-        id: gst-libav-cache
+      # The tests decode with the LGPL FFmpeg and gst-libav 1.24.2 the Ubuntu
+      # package ships, built once from the checksummed sources and cached.
+      # Ubuntu's own gst-libav 1.24.1 leaks memory per decoded frame and links
+      # the distro FFmpeg with x264 and x265.
+      - name: Cache the LGPL FFmpeg build
+        id: libav-cache
         if: runner.environment == 'github-hosted'
         uses: actions/cache@v4
         with:
-          path: ~/gst-libav
-          key: gst-libav-1.24.2-ubuntu-24.04-v2-${{ hashFiles('dist/ubuntu/build-gst-libav.sh') }}
+          path: ~/libav
+          key: libav-ubuntu24.04-amd64-${{ hashFiles('dist/libav/build.sh') }}
 
-      - name: Build gst-libav 1.24.2
-        if: runner.environment == 'github-hosted' && steps.gst-libav-cache.outputs.cache-hit != 'true'
+      - name: Build the LGPL FFmpeg
+        if: runner.environment == 'github-hosted' && steps.libav-cache.outputs.cache-hit != 'true'
         run: |
-          sudo dist/ubuntu/build-gst-libav.sh ~/gst-libav
-          sudo chown -R "$(id -u):$(id -g)" ~/gst-libav
+          sudo dist/libav/build.sh ubuntu24.04 ~/libav
+          sudo chown -R "$(id -u):$(id -g)" ~/libav
 
-      - name: Install gst-libav 1.24.2
+      # GStreamer then loads only the bundled gst-libav and the system plugins
+      # without GPL libraries, as the service does. The self-hosted runner has
+      # the build in /opt/reeframe-libav (see docs/ci-runner.md).
+      - name: Use the service's plugin folder
+        run: |
+          LIBAV=$HOME/libav
+          [ "$RUNNER_ENVIRONMENT" = github-hosted ] || LIBAV=/opt/reeframe-libav
+          rm -rf "$RUNNER_TEMP/reeframe"
+          cp -a "$LIBAV/root/usr/lib/reeframe" "$RUNNER_TEMP/reeframe"
+          dist/libav/plugin-dir.sh "$RUNNER_TEMP/reeframe"
+          echo "GST_PLUGIN_SYSTEM_PATH_1_0=$RUNNER_TEMP/reeframe/plugins" >> "$GITHUB_ENV"
+          echo "GST_REGISTRY_1_0=$RUNNER_TEMP/gstreamer-registry.bin" >> "$GITHUB_ENV"
+
+      - name: Install gst-inspect
         if: runner.environment == 'github-hosted'
-        run: |
-          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools
-          PLUGINS=/usr/lib/x86_64-linux-gnu/gstreamer-1.0
-          sudo dpkg-divert --divert $PLUGINS/libgstlibav.so.distrib --rename --add $PLUGINS/libgstlibav.so
-          sudo install -m644 ~/gst-libav/libgstlibav.so $PLUGINS/
-          rm -rf ~/.cache/gstreamer-1.0
+        run: sudo apt-get install -y --no-install-recommends gstreamer1.0-tools
 
       # Runs on every runner, so a self-hosted image with the wrong plugin fails here
-      - name: Check gst-libav version
+      - name: Check gst-libav
         run: |
-          if ! gst-inspect-1.0 libav | grep -E 'Version +1\.24\.2$' >/dev/null; then
-            echo "::error::gst-libav 1.24.2 is required but gst-inspect-1.0 libav reports a different or missing version. See docs/ci-runner.md for how to install it."
+          gst-inspect-1.0 libav > libav.txt || true
+          if ! grep -E 'Version +1\.24\.2$' libav.txt >/dev/null \
+            || ! grep -E "Filename +$RUNNER_TEMP/reeframe/plugins/libgstlibav.so$" libav.txt >/dev/null; then
+            cat libav.txt
+            echo "::error::gst-libav 1.24.2 from the LGPL FFmpeg build is required but gst-inspect-1.0 libav reports a different or missing plugin. See docs/ci-runner.md for how to install it."
             exit 1
           fi
 
