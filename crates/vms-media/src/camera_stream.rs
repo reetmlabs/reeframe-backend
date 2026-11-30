@@ -1901,7 +1901,12 @@ mod attach_tests {
         std::sync::mpsc::Receiver<()>,
     ) {
         gstreamer::init().ok();
-        let src = gstreamer::parse::bin_from_description(source, true).unwrap();
+        // Only the source's output is ghosted, so a demuxer inside it can still
+        // link its pads once they appear.
+        let src = gstreamer::parse::bin_from_description(source, false).unwrap();
+        let out = src.find_unlinked_pad(gstreamer::PadDirection::Src).unwrap();
+        src.add_pad(&gstreamer::GhostPad::with_target(&out).unwrap())
+            .unwrap();
         let pipeline = pipeline_with_tee_for(camera_id, media_type);
         let tee = pipeline.by_name(&tee_name(camera_id)).unwrap();
         tee.set_property("allow-not-linked", true);
@@ -2503,12 +2508,18 @@ mod attach_tests {
         );
     }
 
+    /// The H.265 source replays a 15 s fixture with a keyframe every 80
+    /// frames at 20 fps, in real time, so no H.265 encoder is needed.
     #[test]
     fn a_new_h265_restream_viewer_gets_a_keyframe_at_once() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/h265_160x120_gop80.mp4");
         new_viewers_get_a_keyframe_at_once(
-            "videotestsrc is-live=true pattern=snow ! video/x-raw,width=320,height=240,framerate=20/1 \
-             ! x265enc tune=zerolatency speed-preset=ultrafast key-int-max=80 bitrate=1000 \
-             ! h265parse config-interval=-1",
+            &format!(
+                "filesrc location={} ! qtdemux ! h265parse config-interval=-1 \
+                 ! video/x-h265,stream-format=byte-stream,alignment=au ! identity sync=true",
+                fixture.display()
+            ),
             "video/x-h265",
             "H265",
         );
