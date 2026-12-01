@@ -85,14 +85,15 @@ struct CameraHandle {
 /// no recording branch). See `sub_stream.rs`.
 struct SubStreamHandle {
     pipeline: gstreamer::Pipeline,
-    /// The RTSP source URL this sub-stream was started with, used when a
-    /// sub-quality restream has to probe the codec.
-    sub_rtsp_url: String,
     shutdown_tx: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 /// Name of the main pipeline's tee element for a camera.
+/// How long a restream start waits for a pipeline it just started to
+/// connect and negotiate its codec.
+const RESTREAM_CODEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn main_tee_name(camera_id: Uuid) -> String {
     format!("cam_{}_tee", camera_id.as_simple())
 }
@@ -461,11 +462,12 @@ impl MediaManager {
     /// not running yet. `StreamQuality::Sub` needs `sub_rtsp_url` the first
     /// time it is requested for a camera.
     ///
-    /// With `cached_codec` set, the codec probe is skipped. Otherwise a short
-    /// separate connection probes the stream, which can take up to 10 s.
-    /// Returns the codec in use so the caller can persist it. Main and sub
-    /// streams are assumed to share one encoding, matching the camera's
-    /// single `codec` DB column.
+    /// The codec comes from the caps the pipeline negotiated. Until the
+    /// pipeline has connected, `cached_codec` is used if set; otherwise this
+    /// waits up to `RESTREAM_CODEC_TIMEOUT` for the pipeline. Returns the
+    /// codec in use so the caller can persist it. Main and sub streams are
+    /// assumed to share one encoding, matching the camera's single `codec`
+    /// DB column.
     pub async fn start_restream(
         &self,
         camera_id: Uuid,
@@ -480,18 +482,14 @@ impl MediaManager {
             return Ok(self.restream.codec(camera_id, quality).unwrap_or_default());
         }
 
-        let (pipeline, tee_name, probe_url) = match quality {
+        let (pipeline, tee_name) = match quality {
             StreamQuality::Main => {
                 self.start_main(camera_id, rtsp_url, sub_rtsp_url).await?;
                 let cameras = self.cameras.lock().unwrap();
                 let h = cameras
                     .get(&camera_id)
                     .expect("start_main just inserted this camera");
-                (
-                    h.pipeline.clone(),
-                    main_tee_name(camera_id),
-                    h.rtsp_url.clone(),
-                )
+                (h.pipeline.clone(), main_tee_name(camera_id))
             }
             StreamQuality::Sub => {
                 if !self.sub_streams.lock().unwrap().contains_key(&camera_id) {
@@ -506,17 +504,21 @@ impl MediaManager {
                 let h = subs
                     .get(&camera_id)
                     .expect("start_sub_stream just inserted this camera");
-                (
-                    h.pipeline.clone(),
-                    sub_tee_name(camera_id),
-                    h.sub_rtsp_url.clone(),
-                )
+                (h.pipeline.clone(), sub_tee_name(camera_id))
             }
         };
 
-        let codec = match cached_codec {
-            Some(c) => c.to_owned(),
-            None => crate::restream::probe_codec(&probe_url).await?,
+        let live_codec = camera_stream::tee_codec(&pipeline, &tee_name);
+        let codec = match live_codec.or_else(|| cached_codec.map(str::to_owned)) {
+            Some(c) => c,
+            None => camera_stream::wait_for_tee_codec(&pipeline, &tee_name, RESTREAM_CODEC_TIMEOUT)
+                .await
+                .ok_or_else(|| {
+                    VmsError::Media(format!(
+                        "camera {camera_id} stream not connected after {}s",
+                        RESTREAM_CODEC_TIMEOUT.as_secs()
+                    ))
+                })?,
         };
 
         self.restream
@@ -718,7 +720,6 @@ impl MediaManager {
             camera_id,
             SubStreamHandle {
                 pipeline: pipeline.clone(),
-                sub_rtsp_url: sub_rtsp_url.to_owned(),
                 shutdown_tx,
                 task,
             },
@@ -1715,6 +1716,88 @@ mod tests {
             gstreamer::glib::MainLoop::new(Some(&context), false).run();
         });
         port
+    }
+
+    /// Forwards TCP connections to `target` while fewer than two are open,
+    /// like a camera that accepts two sessions. Connections beyond that are
+    /// closed at once and counted.
+    struct TwoSessionCamera {
+        port: u16,
+        refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TwoSessionCamera {
+        fn new(target: u16) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let open = Arc::new(AtomicUsize::new(0));
+            let refused = Arc::new(AtomicUsize::new(0));
+            let refusals = refused.clone();
+            std::thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    if open.load(Ordering::SeqCst) >= 2 {
+                        refusals.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    open.fetch_add(1, Ordering::SeqCst);
+                    let server = std::net::TcpStream::connect(("127.0.0.1", target)).unwrap();
+                    let (mut client_in, mut server_out) =
+                        (client.try_clone().unwrap(), server.try_clone().unwrap());
+                    let (mut server_in, mut client_out) = (server, client);
+                    let closed = open.clone();
+                    std::thread::spawn(move || {
+                        std::io::copy(&mut client_in, &mut server_out).ok();
+                        server_out.shutdown(std::net::Shutdown::Both).ok();
+                        closed.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    std::thread::spawn(move || {
+                        std::io::copy(&mut server_in, &mut client_out).ok();
+                        client_out.shutdown(std::net::Shutdown::Both).ok();
+                    });
+                }
+            });
+            Self { port, refused }
+        }
+
+        fn url(&self) -> String {
+            format!("rtsp://127.0.0.1:{}/cam", self.port)
+        }
+
+        fn refused(&self) -> usize {
+            self.refused.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// With the main and sub pipelines holding both of the camera's sessions,
+    /// restreams of both qualities start without a codec stored for the camera.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restreams_start_without_opening_a_third_camera_session() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("restream-two-sessions");
+        let media = manager(&dir);
+        let cam = Uuid::new_v4();
+        let camera = TwoSessionCamera::new(tcp_camera());
+        let url = camera.url();
+
+        media.hold_live(cam, &url, Some(&url)).await.unwrap();
+        for quality in [StreamQuality::Sub, StreamQuality::Main] {
+            let started = tokio::time::timeout(
+                Duration::from_secs(15),
+                media.start_restream(cam, quality, &url, Some(&url), None),
+            )
+            .await;
+            assert!(
+                matches!(&started, Ok(Ok(codec)) if codec == "H264"),
+                "{quality:?} restream did not start: {started:?}"
+            );
+        }
+        assert_eq!(camera.refused(), 0, "the camera refused a session");
+
+        media.stop_live(cam).await.unwrap();
     }
 
     /// Number of video frames a demuxer reads from `path`, which must be a
