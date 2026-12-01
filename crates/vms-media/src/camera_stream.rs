@@ -1119,6 +1119,22 @@ pub(crate) fn take_queued_messages(
     std::iter::from_fn(|| bus_stream.next().now_or_never().flatten()).collect()
 }
 
+/// Start a stopped camera pipeline again, then set each of its sinks to
+/// `Playing` directly. A sink that prerolls in `Paused` blocks the tee while
+/// `splitmuxsink` waits for a full GOP to finish its own preroll, so the
+/// pipeline would never reach `Playing`.
+pub(crate) fn restart_pipeline(
+    gst_pipeline: &gstreamer::Pipeline,
+) -> Result<(), gstreamer::StateChangeError> {
+    gst_pipeline.set_state(gstreamer::State::Playing)?;
+    for el in gst_pipeline.iterate_sinks().into_iter().flatten() {
+        if el.current_state() != gstreamer::State::Playing {
+            el.set_state(gstreamer::State::Playing)?;
+        }
+    }
+    Ok(())
+}
+
 /// How often a monitor checks its [`FlowWatchdog`] against `stall_timeout`.
 pub(crate) fn stall_check_period(stall_timeout: Duration) -> Duration {
     (stall_timeout / 4).max(Duration::from_millis(100))
@@ -1299,7 +1315,7 @@ pub(crate) fn spawn_monitor(
                     }
                 }
 
-                match gst_pipeline.set_state(gstreamer::State::Playing) {
+                match restart_pipeline(&gst_pipeline) {
                     Ok(_) => {
                         tracing::info!(camera_id = %camera_id, "Camera stream restarted");
                         policy.record_attempt();
