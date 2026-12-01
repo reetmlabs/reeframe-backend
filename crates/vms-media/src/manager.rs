@@ -1654,10 +1654,12 @@ mod tests {
     }
 
     /// Forwards TCP connections to `target`. Every open connection is cut
-    /// each time `cut` is called.
+    /// each time `cut` is called, and `drop_for` also refuses new ones for a
+    /// while, like a camera that goes away.
     struct CuttableProxy {
         port: u16,
         open: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+        down_until: std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
     }
 
     impl CuttableProxy {
@@ -1666,8 +1668,13 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let open = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let accepted = open.clone();
+            let down_until = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+            let down = down_until.clone();
             std::thread::spawn(move || {
                 for client in listener.incoming().flatten() {
+                    if std::time::Instant::now() < *down.lock().unwrap() {
+                        continue;
+                    }
                     let server = std::net::TcpStream::connect(("127.0.0.1", target)).unwrap();
                     for (from, to) in [(&client, &server), (&server, &client)] {
                         let mut from = from.try_clone().unwrap();
@@ -1680,7 +1687,17 @@ mod tests {
                     accepted.lock().unwrap().extend([client, server]);
                 }
             });
-            Self { port, open }
+            Self {
+                port,
+                open,
+                down_until,
+            }
+        }
+
+        fn drop_for(&self, secs: u64) {
+            *self.down_until.lock().unwrap() =
+                std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            self.cut();
         }
 
         fn cut(&self) {
@@ -1751,6 +1768,97 @@ mod tests {
             "{path} is not readable"
         );
         frames.load(Ordering::SeqCst)
+    }
+
+    /// Number of video buffers an RTSP client receives from `url` in `secs`.
+    fn rtsp_frames(url: &str, secs: u64) -> u64 {
+        use gstreamer::prelude::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let pipeline = gstreamer::parse::launch(&format!(
+            "rtspsrc location={url} protocols=tcp ! fakesink name=sink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let frames = std::sync::Arc::new(AtomicU64::new(0));
+        let counted = frames.clone();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap();
+        sink.add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            gstreamer::PadProbeReturn::Ok
+        });
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        frames.load(Ordering::SeqCst)
+    }
+
+    /// A camera that records, runs motion detection and restreams main and
+    /// sub records and restreams again after it was gone for 10 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_branch_resumes_after_the_camera_was_gone() {
+        use std::time::Duration;
+        use vms_core::RecordingChunkEvent;
+
+        let dir = ScratchDir::new("all-branches-reconnect");
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            chunk_duration_secs: 4,
+            stall_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+
+        for quality in [StreamQuality::Main, StreamQuality::Sub] {
+            media
+                .start_restream(cam, quality, &url, Some(&url), Some("H264"))
+                .await
+                .unwrap();
+        }
+        media.set_motion_detection_enabled(cam, true).await;
+        media.start_recording(cam, &url, Some(&url)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        proxy.drop_for(10);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        while chunk_rx.try_recv().is_ok() {}
+
+        let opened = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                if let Some(RecordingChunkEvent::Opened { .. }) = chunk_rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            opened.is_ok(),
+            "recording never resumed after the camera came back"
+        );
+        for quality in [StreamQuality::Main, StreamQuality::Sub] {
+            let restream = media.restream_url(cam, quality).unwrap();
+            let url = restream.clone();
+            let frames = tokio::task::spawn_blocking(move || rtsp_frames(&url, 3))
+                .await
+                .unwrap();
+            assert!(
+                frames > 0,
+                "no video from {restream} after the camera came back"
+            );
+        }
+        media.shutdown().await.unwrap();
     }
 
     /// Stopping a recording that is writing chunks closes the main pipeline
