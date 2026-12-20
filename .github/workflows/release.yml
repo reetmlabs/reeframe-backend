@@ -246,7 +246,7 @@ jobs:
 
       - name: Check that the daemon loads the package's libreeflow and FFmpeg
         run: |
-          ldd /usr/bin/vms-daemon | tee ldd.txt
+          ldd /usr/bin/vms-daemon 2>&1 | tee ldd.txt
           ! grep -q 'not found' ldd.txt
           for lib in reeflow avcodec avutil swscale swresample; do
             grep -E "lib$lib\.so\.[0-9.]+ => /usr/lib/reeframe/reeflow/" ldd.txt
@@ -335,7 +335,7 @@ jobs:
 
       - name: Check that the daemon loads the image's libreeflow and FFmpeg
         run: |
-          docker run --rm --entrypoint /usr/bin/ldd reeframe-backend:check /usr/local/bin/vms-daemon | tee ldd.txt
+          docker run --rm --entrypoint /usr/bin/ldd reeframe-backend:check /usr/local/bin/vms-daemon 2>&1 | tee ldd.txt
           ! grep -q 'not found' ldd.txt
           grep -E 'libreeflow\.so\.[0-9.]+ => /usr/lib/reeframe/reeflow/' ldd.txt
           grep -E 'libavcodec\.so\.[0-9]+ => /usr/lib/reeframe/reeflow/' ldd.txt
