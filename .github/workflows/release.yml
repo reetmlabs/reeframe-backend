@@ -29,9 +29,6 @@ jobs:
   # ── The version, from the daemon's Cargo.toml ────────────────────────────────
   version:
     name: Version
-    # Pull request dry runs need GitHub-hosted runners, which a repo on the
-    # self-hosted runners doesn't have, so they are skipped there.
-    if: github.event_name != 'pull_request' || vars.CI_SELF_HOSTED != 'true'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -57,9 +54,6 @@ jobs:
   # build.
   build:
     name: Build binary (linux/${{ matrix.arch }})
-    # Pull request dry runs need GitHub-hosted runners, which a repo on the
-    # self-hosted runners doesn't have, so they are skipped there.
-    if: github.event_name != 'pull_request' || vars.CI_SELF_HOSTED != 'true'
     runs-on: ${{ matrix.runner }}
     container: rust:1-bookworm
     strategy:
