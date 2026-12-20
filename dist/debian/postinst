@@ -1,21 +1,8 @@
 #!/bin/bash
 set -e
 
-# GStreamer loads plugins for the service only from /usr/lib/reeframe/plugins,
-# which holds the bundled gst-libav and the system plugins that link no GPL
-# library and no other FFmpeg.
-update_plugins() {
-    /usr/lib/reeframe/plugin-dir.sh /usr/lib/reeframe >/dev/null
-}
-
 case "$1" in
-    triggered)
-        update_plugins
-        ;;
-
     configure)
-        update_plugins
-
         # ── Create service account ─────────────────────────────────────────────
         if ! getent group reeframe > /dev/null 2>&1; then
             groupadd --system reeframe
@@ -56,6 +43,13 @@ case "$1" in
 # VMS_LOG_LEVEL=info
 EOF
             chmod 0600 /etc/reeframe/env
+        fi
+
+        # H.264 encoding needs Cisco's OpenH264, downloaded here from Cisco
+        # rather than shipped. Without it, watermark and merge_clips write AV1.
+        if [ "${REEFRAME_NO_OPENH264:-0}" != 1 ]; then
+            /usr/lib/reeframe/fetch-openh264 \
+                || echo "reeframe: could not download Cisco's OpenH264; run /usr/lib/reeframe/fetch-openh264 later for H.264 encoding"
         fi
 
         # Up to 0.2.0 the unit was in /etc/systemd/system. Its enable link is

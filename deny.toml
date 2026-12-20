@@ -24,5 +24,9 @@ allow = [
 confidence-threshold = 0.9
 
 [sources]
-# The control channel wire protocol is shared with the Coordinator.
-allow-git = ["https://github.com/reetmlabs/reeframe-protocol"]
+# The control channel wire protocol is shared with the Coordinator; the
+# reeflow SDK's Rust crates are not on crates.io yet.
+allow-git = [
+    "https://github.com/reetmlabs/reeframe-protocol",
+    "https://github.com/reetmlabs/reeframe-reeflow-sdk",
+]

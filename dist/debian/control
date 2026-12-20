@@ -11,7 +11,9 @@ Description: Reeframe, a pipeline-driven video management system
  and per-credential AES-256-GCM encryption at rest.
  .
  This package installs the daemon (vms-daemon), a systemd unit file, and
- an LGPL build of FFmpeg with gst-libav in /usr/lib/reeframe, used by the
- service in place of the distro gst-libav.
+ the reeflow SDK library it runs cameras with, with the LGPL build of FFmpeg
+ it decodes and encodes with, in /usr/lib/reeframe/reeflow. H.264 encoding
+ uses Cisco's OpenH264, which the package downloads from Cisco while
+ installing.
  VMS_ENCRYPTION_KEY and VMS_AUTH__JWT_SECRET must be set in /etc/reeframe/env
  before the service can start.

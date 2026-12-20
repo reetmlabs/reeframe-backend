@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use gstreamer::prelude::*;
 use minijinja::Environment;
 use vms_core::{
     action::{WatermarkConfig, WatermarkPosition},
@@ -8,26 +7,20 @@ use vms_core::{
     pipeline::NodeId,
     VmsError,
 };
+use vms_media::reeflow_encode::{encode_files, EncodeJob, OverlayAnchor, OverlayImage};
 
-use super::gst as gst_util;
+use super::text_image;
 use crate::dispatcher::ActionContext;
 
 // -- Handler --
 
-/// Burn a text watermark onto every frame of the upstream video artifact.
-///
-/// Pipeline: `filesrc → qtdemux → parser → software decoder → videoconvert →
-/// textoverlay → videoconvert → [videoscale → capsfilter] → encoder → mp4mux →
-/// filesink`, with the parser and decoder matching the input codec (H.264,
-/// H.265 or AV1). AV1 is encoded to AV1 and everything else to H.264, scaled
-/// down if the frame is larger than the H.264 encoder accepts.
-///
-/// Decoding uses an explicit software decoder rather than decodebin's own
-/// autoplug, since a hardware H.264 decoder on this machine produces
-/// corrupted frames when textoverlay follows it on content with B-frames.
+/// Burn a text watermark onto every frame of the upstream video artifact, on
+/// a reeflow encode session: the text is drawn with the embedded DejaVu Sans
+/// and blended in as an overlay, and the clip is encoded to MP4: H.264 when
+/// Cisco's OpenH264 is there, else AV1. H.264 and H.265 inputs are decoded.
 ///
 /// The text is a minijinja template rendered with `TriggerContext` variables.
-/// Audio is dropped. Output is MP4.
+/// Audio is dropped.
 pub async fn execute(
     node_id: NodeId,
     cfg: &WatermarkConfig,
@@ -58,12 +51,11 @@ pub async fn execute(
     let in_path = input_path.clone();
     let out_path = output_path.clone();
 
-    let result = tokio::task::spawn_blocking(move || {
-        watermark_blocking(&in_path, &text, &cfg_clone, &out_path)
-    })
-    .await
-    .map_err(|e| format!("watermark task panic: {e}"))
-    .and_then(|r| r.map_err(|e| e.to_string()));
+    let result =
+        tokio::task::spawn_blocking(move || watermark_file(&in_path, &text, &cfg_clone, &out_path))
+            .await
+            .map_err(|e| format!("watermark task panic: {e}"))
+            .and_then(|r| r.map_err(|e| e.to_string()));
 
     match result {
         Ok(()) => {
@@ -76,108 +68,29 @@ pub async fn execute(
 
 // -- Blocking implementation --
 
-fn watermark_blocking(
+/// Burns `text` into `input`.
+fn watermark_file(
     input: &Path,
     text: &str,
     cfg: &WatermarkConfig,
     output: &Path,
 ) -> Result<(), VmsError> {
-    gstreamer::init().ok();
-
-    let Some(input_str) = input.to_str() else {
-        return Err(VmsError::Media("watermark: non-UTF-8 input path".into()));
+    let overlay =
+        text_image::render(text, text_image::points_to_px(cfg.font_size)).map(|img| OverlayImage {
+            width: img.width,
+            height: img.height,
+            rgba: img.rgba,
+            anchor: anchor(&cfg.position),
+            opacity: cfg.opacity.clamp(0.0, 1.0),
+        });
+    let job = EncodeJob {
+        codec: super::default_codec(),
+        kbps: cfg.bitrate_kbps,
+        size: None,
+        speed: vms_core::video_encoding::H264Complexity::Medium,
+        overlay,
     };
-    let Some(output_str) = output.to_str() else {
-        return Err(VmsError::Media("watermark: non-UTF-8 output path".into()));
-    };
-
-    let probe = gst_util::probe_video(input);
-    let codec_caps = probe.as_ref().map(|p| p.caps_name.clone());
-    let gst_util::OutputEncoder {
-        encoder,
-        scale_to: fit,
-    } = gst_util::make_output_encoder("watermark", probe.as_ref(), cfg.bitrate_kbps)?;
-    let parser_name = codec_caps
-        .as_deref()
-        .map(gst_util::codec_to_parser)
-        .unwrap_or("h264parse");
-    let decoder_name = codec_caps
-        .as_deref()
-        .map(gst_util::codec_to_software_decoder)
-        .unwrap_or("avdec_h264");
-
-    let pipeline = gstreamer::Pipeline::new();
-
-    let src = gstreamer::ElementFactory::make("filesrc")
-        .property("location", input_str)
-        .build()
-        .map_err(|e| VmsError::Media(format!("filesrc: {e}")))?;
-
-    let demux = gstreamer::ElementFactory::make("qtdemux")
-        .build()
-        .map_err(|e| VmsError::Media(format!("qtdemux: {e}")))?;
-
-    let parse = gstreamer::ElementFactory::make(parser_name)
-        .build()
-        .map_err(|e| VmsError::Media(format!("{parser_name}: {e}")))?;
-
-    let decoder = gstreamer::ElementFactory::make(decoder_name)
-        .build()
-        .map_err(|e| VmsError::Media(format!("{decoder_name}: {e}")))?;
-
-    let convert_in = gstreamer::ElementFactory::make("videoconvert")
-        .build()
-        .map_err(|e| VmsError::Media(format!("videoconvert (pre-overlay): {e}")))?;
-
-    let (valign, halign) = position_to_alignment(&cfg.position);
-    let alpha = (cfg.opacity.clamp(0.0, 1.0) * 255.0) as u32;
-    let color: u32 = (alpha << 24) | 0x00FF_FFFF; // white with configurable alpha
-
-    let overlay = gstreamer::ElementFactory::make("textoverlay")
-        .property("text", text)
-        .property_from_str("valignment", valign)
-        .property_from_str("halignment", halign)
-        .property("font-desc", format!("Sans {}", cfg.font_size))
-        .property("color", color)
-        .build()
-        .map_err(|e| VmsError::Media(format!("textoverlay: {e}")))?;
-
-    // Second videoconvert ensures the encoder gets a compatible raw format.
-    let convert_out = gstreamer::ElementFactory::make("videoconvert")
-        .build()
-        .map_err(|e| VmsError::Media(format!("videoconvert (post-overlay): {e}")))?;
-
-    let muxer = gstreamer::ElementFactory::make("mp4mux")
-        .build()
-        .map_err(|e| VmsError::Media(format!("mp4mux: {e}")))?;
-
-    let sink = gstreamer::ElementFactory::make("filesink")
-        .property("location", output_str)
-        .build()
-        .map_err(|e| VmsError::Media(format!("filesink: {e}")))?;
-
-    // parse → decoder → convert → overlay → convert → [scale → capsfilter] →
-    // encoder → muxer → sink
-    let mut chain = vec![parse.clone(), decoder, convert_in, overlay, convert_out];
-    if let Some((w, h)) = fit {
-        let (scale, filter) = gst_util::make_scaler(w, h)?;
-        chain.extend([scale, filter]);
-    }
-    chain.extend([encoder, muxer, sink]);
-
-    pipeline
-        .add_many([&src, &demux])
-        .and_then(|()| pipeline.add_many(&chain))
-        .map_err(|e| VmsError::Media(format!("add elements: {e}")))?;
-    gstreamer::Element::link_many(&chain)
-        .map_err(|e| VmsError::Media(format!("link chain: {e}")))?;
-
-    src.link(&demux)
-        .map_err(|e| VmsError::Media(format!("link src→demux: {e}")))?;
-
-    gst_util::wire_demux_video(&demux, &parse, &pipeline);
-
-    gst_util::run_to_file(&pipeline, output)
+    encode_files(&[input.to_path_buf()], output, &job)
 }
 
 // -- Helpers --
@@ -198,13 +111,13 @@ fn render_text(template: &str, input: &NodeInput) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-fn position_to_alignment(pos: &WatermarkPosition) -> (&'static str, &'static str) {
+fn anchor(pos: &WatermarkPosition) -> OverlayAnchor {
     match pos {
-        WatermarkPosition::TopLeft => ("top", "left"),
-        WatermarkPosition::TopRight => ("top", "right"),
-        WatermarkPosition::BottomLeft => ("bottom", "left"),
-        WatermarkPosition::BottomRight => ("bottom", "right"),
-        WatermarkPosition::Center => ("center", "center"),
+        WatermarkPosition::TopLeft => OverlayAnchor::TopLeft,
+        WatermarkPosition::TopRight => OverlayAnchor::TopRight,
+        WatermarkPosition::BottomLeft => OverlayAnchor::BottomLeft,
+        WatermarkPosition::BottomRight => OverlayAnchor::BottomRight,
+        WatermarkPosition::Center => OverlayAnchor::Center,
     }
 }
 
@@ -213,80 +126,55 @@ fn position_to_alignment(pos: &WatermarkPosition) -> (&'static str, &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::test_clips::*;
 
-    #[test]
-    fn position_top_left() {
-        assert_eq!(
-            position_to_alignment(&WatermarkPosition::TopLeft),
-            ("top", "left")
-        );
-    }
-
-    #[test]
-    fn position_center() {
-        assert_eq!(
-            position_to_alignment(&WatermarkPosition::Center),
-            ("center", "center")
-        );
-    }
-
-    #[test]
-    fn color_encoding_full_opacity() {
-        let opacity: f32 = 1.0;
-        let alpha = (opacity * 255.0) as u32;
-        let color = (alpha << 24) | 0x00FF_FFFF;
-        assert_eq!(color, 0xFFFF_FFFF);
-    }
-
-    #[test]
-    fn color_encoding_half_opacity() {
-        let opacity: f32 = 0.5;
-        let alpha = (opacity * 255.0) as u32; // 127
-        let color = (alpha << 24) | 0x00FF_FFFF;
-        assert_eq!(color >> 24, 127);
-    }
-
-    #[test]
-    fn av1_input_is_watermarked_as_av1() {
-        gstreamer::init().ok();
-        let dir = std::env::temp_dir();
-        let input = dir.join(format!("watermark_av1_in_{}.mp4", std::process::id()));
-        let output = dir.join(format!("watermark_av1_out_{}.mp4", std::process::id()));
-        gst_util::make_test_clip_with(&input, "svtav1enc");
-        let cfg = WatermarkConfig {
+    fn config(position: WatermarkPosition) -> WatermarkConfig {
+        WatermarkConfig {
             text_template: "cam".into(),
-            position: WatermarkPosition::TopLeft,
-            font_size: 12,
-            opacity: 1.0,
+            position,
+            font_size: 48,
+            opacity: 0.8,
             bitrate_kbps: None,
-        };
+        }
+    }
 
-        watermark_blocking(&input, "cam", &cfg, &output).unwrap();
-
+    #[test]
+    fn positions_map_to_their_anchor() {
+        assert_eq!(anchor(&WatermarkPosition::TopLeft), OverlayAnchor::TopLeft);
+        assert_eq!(anchor(&WatermarkPosition::Center), OverlayAnchor::Center);
         assert_eq!(
-            gst_util::probe_video_codec(&output).as_deref(),
-            Some("video/x-av1")
+            anchor(&WatermarkPosition::BottomRight),
+            OverlayAnchor::BottomRight
         );
-        std::fs::remove_file(&input).ok();
-        std::fs::remove_file(&output).ok();
     }
 
     #[test]
     fn a_large_h265_input_is_watermarked_as_scaled_h264() {
-        gstreamer::init().ok();
-        let output =
-            std::env::temp_dir().join(format!("watermark_h265_out_{}.mp4", std::process::id()));
-        let cfg = WatermarkConfig {
-            text_template: "cam".into(),
-            position: WatermarkPosition::TopLeft,
-            font_size: 12,
-            opacity: 1.0,
-            bitrate_kbps: None,
+        if !openh264() {
+            return;
+        }
+        let out = output("watermark_h265");
+        let cfg = config(WatermarkPosition::BottomRight);
+        watermark_file(&large_h265_clip(), "cam 1 | lobby", &cfg, &out).unwrap();
+        assert_scaled_h264(&out);
+        std::fs::remove_file(&out).ok();
+    }
+
+    #[test]
+    fn an_av1_input_fails_with_a_clear_error() {
+        let av1 = output("watermark_av1_in");
+        let transcode = vms_core::action::TranscodeConfig {
+            codec: "av1".into(),
+            bitrate_kbps: 300,
+            resolution: Some("64x64".into()),
+            preset: String::new(),
+            output_format: "mp4".into(),
         };
-
-        watermark_blocking(&gst_util::large_h265_clip(), "cam", &cfg, &output).unwrap();
-
-        gst_util::assert_scaled_h264(&output);
-        std::fs::remove_file(&output).ok();
+        crate::handlers::transcode::transcode_file(&large_h265_clip(), &transcode, &av1).unwrap();
+        let out = output("watermark_av1_out");
+        let err =
+            watermark_file(&av1, "cam", &config(WatermarkPosition::TopLeft), &out).unwrap_err();
+        assert!(err.to_string().contains("only H.264 and H.265"), "{err}");
+        std::fs::remove_file(&av1).ok();
     }
 }

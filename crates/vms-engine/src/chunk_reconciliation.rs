@@ -7,7 +7,6 @@
 
 use std::path::Path;
 
-use gstreamer_pbutils::prelude::*;
 use vms_db::RecordingRepo;
 use vms_media::resolve_recording_file;
 
@@ -95,36 +94,16 @@ enum ChunkProbe {
     Invalid,
 }
 
-/// Must run on a blocking thread: `Discoverer` does synchronous I/O and
-/// decoding, which can take a while on a large file. A missing file, or one
-/// without a readable video stream, is `Invalid`. Otherwise the file's mtime
-/// and size stand in for the unknown real `end_time` and `size_bytes`.
+/// Must run on a blocking thread: reading the MP4 index is synchronous I/O.
+/// A missing file, or one without a readable video track, is `Invalid`.
+/// Otherwise the file's mtime and size stand in for the unknown real
+/// `end_time` and `size_bytes`.
 fn probe_chunk_file(path: &str) -> ChunkProbe {
     let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return ChunkProbe::Invalid,
     };
-
-    // `file_path` in the DB is relative to the daemon's working directory
-    // (e.g. `./recordings/...`), but `g_filename_to_uri` (and any `file://`
-    // URI) requires an absolute path, so canonicalize first.
-    let uri = match std::fs::canonicalize(path)
-        .ok()
-        .and_then(|abs| gstreamer::glib::filename_to_uri(abs, None).ok())
-    {
-        Some(uri) => uri,
-        None => return ChunkProbe::Invalid,
-    };
-    let has_video_stream =
-        gstreamer_pbutils::Discoverer::new(gstreamer::ClockTime::from_seconds(5))
-            .and_then(|d| d.discover_uri(&uri))
-            .map(|info| {
-                info.stream_list().into_iter().any(|s| {
-                    s.downcast::<gstreamer_pbutils::DiscovererVideoInfo>()
-                        .is_ok()
-                })
-            })
-            .unwrap_or(false);
+    let has_video_stream = vms_media::has_video(Path::new(path));
 
     if !has_video_stream {
         return ChunkProbe::Invalid;
@@ -144,7 +123,6 @@ fn probe_chunk_file(path: &str) -> ChunkProbe {
 #[cfg(test)]
 mod tests {
     use super::{probe_chunk_file, ChunkProbe};
-    use gstreamer::prelude::*;
 
     fn scratch_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("vms-engine-test-{name}-{}", uuid::Uuid::new_v4()))
@@ -178,9 +156,17 @@ mod tests {
         ));
     }
 
+    /// A 2 s H.264 MP4 copied to `path`.
+    fn write_clip(path: &std::path::Path) {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../vms-media/tests/fixtures/h264_64x64_2s.mp4"
+        );
+        std::fs::copy(fixture, path).unwrap();
+    }
+
     #[test]
     fn garbage_file_is_invalid() {
-        gstreamer::init().unwrap();
         let path = scratch_path("garbage.mp4");
         std::fs::write(&path, b"not an mp4 file").unwrap();
 
@@ -192,21 +178,8 @@ mod tests {
 
     #[test]
     fn valid_mp4_is_healed_with_size_and_mtime() {
-        gstreamer::init().unwrap();
         let path = scratch_path("valid.mp4");
-
-        let pipeline = gstreamer::parse::launch(&format!(
-            "videotestsrc num-buffers=5 ! video/x-raw,width=64,height=64 ! openh264enc complexity=low ! h264parse ! mp4mux ! filesink location={}",
-            path.display()
-        ))
-        .unwrap();
-        pipeline.set_state(gstreamer::State::Playing).unwrap();
-        let bus = pipeline.bus().unwrap();
-        bus.timed_pop_filtered(
-            gstreamer::ClockTime::from_seconds(10),
-            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
-        );
-        pipeline.set_state(gstreamer::State::Null).unwrap();
+        write_clip(&path);
 
         let on_disk_size = std::fs::metadata(&path).unwrap().len();
         let result = probe_chunk_file(path.to_str().unwrap());
@@ -219,24 +192,11 @@ mod tests {
     }
 
     /// `recordings.file_path` is relative to the daemon's working directory
-    /// (e.g. `./recordings/...`). A `file://<relative path>` string is not a
-    /// valid URI, and `Discoverer` would reject every real chunk as corrupt.
+    /// (e.g. `./recordings/...`), so relative paths must probe as well.
     #[test]
     fn relative_path_valid_mp4_is_healed() {
-        gstreamer::init().unwrap();
         let rel_path = format!("./vms-engine-test-relative-{}.mp4", uuid::Uuid::new_v4());
-
-        let pipeline = gstreamer::parse::launch(&format!(
-            "videotestsrc num-buffers=5 ! video/x-raw,width=64,height=64 ! openh264enc complexity=low ! h264parse ! mp4mux ! filesink location={rel_path}"
-        ))
-        .unwrap();
-        pipeline.set_state(gstreamer::State::Playing).unwrap();
-        let bus = pipeline.bus().unwrap();
-        bus.timed_pop_filtered(
-            gstreamer::ClockTime::from_seconds(10),
-            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
-        );
-        pipeline.set_state(gstreamer::State::Null).unwrap();
+        write_clip(std::path::Path::new(&rel_path));
 
         let result = probe_chunk_file(&rel_path);
         std::fs::remove_file(&rel_path).ok();

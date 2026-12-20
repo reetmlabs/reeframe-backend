@@ -133,7 +133,7 @@ pub enum AnalyticsCapability {
 
 /// Records security-relevant events for compliance and forensics.
 ///
-/// The workspace ships no implementation of this trait.
+/// [`LogAuditSink`] writes them to the log.
 #[async_trait]
 pub trait AuditSink: Send + Sync {
     /// Persist one audit entry.
@@ -146,6 +146,32 @@ pub trait AuditSink: Send + Sync {
 
     /// A short human-readable name for this sink (e.g. `"tracing-audit"`).
     fn sink_name(&self) -> &'static str;
+}
+
+/// Writes each audit entry to the log, under the `audit` target.
+pub struct LogAuditSink;
+
+#[async_trait]
+impl AuditSink for LogAuditSink {
+    async fn record(&self, entry: AuditEntry) -> Result<(), VmsError> {
+        tracing::info!(
+            target: "audit",
+            id = %entry.id,
+            occurred_at = %entry.occurred_at,
+            actor_id = ?entry.actor_id,
+            actor_name = ?entry.actor_name,
+            action = entry.action,
+            resource_type = entry.resource_type,
+            resource_id = ?entry.resource_id,
+            outcome = ?entry.outcome,
+            metadata = %entry.metadata,
+        );
+        Ok(())
+    }
+
+    fn sink_name(&self) -> &'static str {
+        "log-audit"
+    }
 }
 
 /// A single audit record describing one security-relevant action.

@@ -20,15 +20,11 @@ Group=reeframe
 # Generate with: openssl rand -base64 32 | sudo tee -a /etc/reeframe/env
 EnvironmentFile=-/etc/reeframe/env
 
-# GStreamer loads plugins only from this folder: the package's LGPL gst-libav
-# and the system plugins that link no GPL library. The registry cache is kept
-# with the data, since the service account has no home directory.
-Environment=GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/reeframe/plugins
-Environment=GST_REGISTRY_1_0=/var/lib/reeframe/gstreamer-registry.bin
-# Fontconfig (watermark text) needs a writable cache directory too.
-Environment=XDG_CACHE_HOME=/var/lib/reeframe/.cache
-
 ExecStart=/usr/bin/vms-daemon
+
+# 64 cameras with 4 viewers each need about 1043 fds, past systemd's default
+# soft limit of 1024.
+LimitNOFILE=65536
 
 Restart=on-failure
 RestartSec=5s

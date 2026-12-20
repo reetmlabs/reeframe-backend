@@ -1,10 +1,10 @@
 # CI runner requirements
 
-The `lint` and `test` jobs of `.github/workflows/ci.yml` run on GitHub-hosted
+The jobs of `.github/workflows/ci.yml` run on GitHub-hosted
 `ubuntu-24.04` runners by default. When the organization variable
 `CI_SELF_HOSTED` is `true`, pushes to main and pull requests from branches in
 this repo run them on a self-hosted runner with the labels `self-hosted`,
-`linux`, `x64` and `wsl` instead. Pull requests from forks always run on
+`linux`, `x64` and `vps` instead. Pull requests from forks always run on
 GitHub-hosted runners.
 
 ## Turning the self-hosted runner on and off
@@ -33,49 +33,38 @@ Ubuntu 24.04 (x86_64).
 apt-get update
 apt-get install -y --no-install-recommends \
   git curl ca-certificates xz-utils build-essential \
-  pkg-config \
-  libgstreamer1.0-dev \
-  libgstreamer-plugins-base1.0-dev \
-  libgstreamer-plugins-bad1.0-dev \
-  libgstrtspserver-1.0-dev \
-  gstreamer1.0-plugins-good \
-  gstreamer1.0-x \
-  gstreamer1.0-plugins-bad \
-  gstreamer1.0-libav \
-  gstreamer1.0-nice \
-  gstreamer1.0-tools
+  pkg-config libssl-dev libdrm2
 ```
 
-The first line (git, curl, a C toolchain) is what a GitHub-hosted image has by
-default; the rest matches the workflow.
+The first line (git, curl, xz to unpack the SDK, a C toolchain) is what a
+GitHub-hosted image has by default. pkg-config and libssl-dev are for the
+SFTP and HTTPS transports, and libdrm2 is what the reeflow SDK loads
+(below). Neither the daemon nor the tests use GStreamer: the tests loop MP4
+fixtures over RTSP with the SDK's test camera.
 
-## LGPL FFmpeg and gst-libav 1.24.2
+## The reeflow SDK
 
-The tests decode with the same LGPL FFmpeg and gst-libav 1.24.2 the Ubuntu
-package ships, and GStreamer loads only those and the system plugins that link
-no GPL library, as the service does. Ubuntu's own gst-libav is 1.24.1, which
-leaks memory per decoded frame, and links the distro FFmpeg with x264 and x265.
-Build it with the script the packages and the GitHub-hosted jobs use, which
-checks the tarballs' SHA-256 and installs its own build dependencies, as root
-from a checkout:
+vms-media links the public reeflow SDK release (libreeflow and the LGPL
+FFmpeg libraries beside it), through the `reeflow` and `reeflow-sys` crates
+from reetmlabs/reeframe-reeflow-sdk, pinned to a commit in `Cargo.toml`. Both
+jobs run `dist/sdk/fetch-sdk.sh`, which downloads the release archive with
+its `SHA256SUMS` and minisign signature into `.reeflow-sdk` (cached by the
+script's hash) and checks the archive against the hash the script pins.
+`.cargo/config.toml` points `REEFLOW_SDK_ARCHIVE` at it, and reeflow-sys
+checks the signature with the release key and the archive against
+`SHA256SUMS` before it links it. No credentials are needed.
+
+The SDK needs `libdrm.so.2` (the `libdrm2` package) at run time. Binaries
+and tests carry an rpath to the SDK's `lib/`, so they need no
+`LD_LIBRARY_PATH`. Locally:
 
 ```sh
-dist/libav/build.sh ubuntu24.04 /opt/reeframe-libav
+dist/sdk/fetch-sdk.sh
+cargo test --workspace --all-targets
 ```
 
-Rebuild it whenever `dist/libav/build.sh` changes. The test job copies it,
-builds the plugin folder next to it with `dist/libav/plugin-dir.sh` and points
-`GST_PLUGIN_SYSTEM_PATH_1_0` there, so the system gst-libav can stay installed
-as it is. The job fails with an error pointing here unless `gst-inspect-1.0
-libav` then reports version 1.24.2 from that folder. To check by hand as the
-runner user:
-
-```sh
-cp -a /opt/reeframe-libav/root/usr/lib/reeframe /tmp/reeframe
-dist/libav/plugin-dir.sh /tmp/reeframe
-GST_PLUGIN_SYSTEM_PATH_1_0=/tmp/reeframe/plugins GST_REGISTRY_1_0=/tmp/registry.bin \
-  gst-inspect-1.0 libav | grep -E 'Filename|Version'
-```
+H.264 encoding tests run only with Cisco's OpenH264 at `REEFLOW_OPENH264`
+(`dist/fetch-openh264.sh <path>` downloads it); without it they are skipped.
 
 ## Rust
 

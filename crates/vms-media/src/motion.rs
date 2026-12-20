@@ -1,17 +1,20 @@
 //! Frame-difference motion, scene-change, and tamper/signal-loss detection.
 //!
 //! Classical computer vision with no ML dependency, cheap enough to run on
-//! every live camera that has it enabled. See [`crate::motion_branch`] for how
-//! it is attached to a camera's stream.
+//! every live camera that has it enabled. reeflow decodes the camera's
+//! pictures for it (see `reeflow_analytics`).
 //!
-//! [`MotionAnalyzer`] is pure Rust with no GStreamer types, so it can be
-//! tested directly against synthetic pixel buffers and timestamps.
+//! [`MotionAnalyzer`] is pure Rust, so it can be tested directly against
+//! synthetic pixel buffers and timestamps.
 //!
 //! Every rule is measured in stream time, not frames, so the analyzer behaves
 //! the same whether it sees keyframes only (about one frame per GOP) or a
 //! steady 2 fps.
 
 use std::time::Duration;
+
+use uuid::Uuid;
+use vms_core::event::{Event, TopicKey};
 
 /// Width of the downscaled grayscale frames analyzed for motion.
 ///
@@ -290,6 +293,29 @@ fn population_variance(frame: &[u8]) -> f64 {
         })
         .sum::<f64>()
         / n
+}
+
+/// The event a motion signal is published as.
+pub(crate) fn signal_to_event(camera_id: Uuid, signal: MotionSignal) -> Event {
+    let (event_type, payload) = match signal {
+        MotionSignal::MotionStarted { changed_ratio } => (
+            "motion_started",
+            serde_json::json!({ "changed_ratio": changed_ratio }),
+        ),
+        MotionSignal::MotionStopped => ("motion_stopped", serde_json::json!({})),
+        MotionSignal::SceneChange { changed_ratio } => (
+            "scene_change",
+            serde_json::json!({ "changed_ratio": changed_ratio }),
+        ),
+        MotionSignal::TamperDetected { variance } => (
+            "tamper_detected",
+            serde_json::json!({ "variance": variance }),
+        ),
+        MotionSignal::TamperCleared => ("tamper_cleared", serde_json::json!({})),
+        MotionSignal::SignalLost => ("signal_lost", serde_json::json!({})),
+        MotionSignal::SignalRestored => ("signal_restored", serde_json::json!({})),
+    };
+    Event::new(&TopicKey::Camera(camera_id), event_type, payload)
 }
 
 #[cfg(test)]

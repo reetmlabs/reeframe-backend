@@ -1,9 +1,11 @@
 services:
   vms:
-    build: .
+    build:
+      context: .
     ports:
       - "${VMS_PORT:-8080}:8080"
       - "${VMS_RTSP_PORT:-8554}:8554"
+      - "${VMS_WEBRTC_PORT:-8556}:8556/udp"
     environment:
       # Required. Generate each with: openssl rand -base64 32
       VMS_ENCRYPTION_KEY: "${VMS_ENCRYPTION_KEY:?VMS_ENCRYPTION_KEY is not set, generate one with openssl rand -base64 32}"
@@ -16,6 +18,11 @@ services:
       VMS_RTSP__PUBLIC_PORT: "${VMS_RTSP_PORT:-8554}"
     volumes:
       - reeframe-data:/var/lib/reeframe
+    # Many cameras and viewers need more than the common soft limit of 1024 fds.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     restart: unless-stopped
 
 volumes:

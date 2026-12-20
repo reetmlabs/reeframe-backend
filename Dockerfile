@@ -1,27 +1,31 @@
 # syntax=docker/dockerfile:1
 #
-# Multi-stage build for vms-daemon.
+# Multi-stage build for vms-daemon and the reeflow SDK libraries it links.
 #
 # cargo-chef is used for workspace-aware dependency caching: the compiled
 # dependency layer is only invalidated when Cargo.lock or a Cargo.toml
 # changes, not on every source edit.
 
-# Where the LGPL FFmpeg and gst-libav come from: libav-build compiles them
-# from the pinned sources, libav-prebuilt copies the output of
-# dist/libav/build.sh debian12 from libav-prebuilt/ in the build context.
-ARG LIBAV_FROM=libav-build
+# ── Stage 1: the reeflow SDK ─────────────────────────────────────────────────
+# The release archive, checked against the hash fetch-sdk.sh pins, and its
+# libraries with their licences collected by dist/sdk/package.sh.
+FROM debian:bookworm AS sdk
 
-# ── Stage 1: chef base ────────────────────────────────────────────────────────
-# Rust toolchain + GStreamer dev libraries + cargo-chef.
-# Shared by both the planner and builder stages so apt installs are cached once.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dist/sdk/ /sdk-scripts/
+RUN /sdk-scripts/fetch-sdk.sh /sdk \
+    && /sdk-scripts/package.sh /sdk/reeflow-sdk-*-x86_64-unknown-linux-gnu.tar.xz /out
+
+# ── Stage 2: chef base ────────────────────────────────────────────────────────
+# Rust toolchain + cargo-chef, shared by the planner and builder stages so apt
+# installs are cached once.
 FROM rust:1-bookworm AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
-        libgstreamer1.0-dev \
-        libgstreamer-plugins-base1.0-dev \
-        libgstreamer-plugins-bad1.0-dev \
-        libgstrtspserver-1.0-dev \
         libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -29,7 +33,7 @@ RUN cargo install cargo-chef --locked
 
 WORKDIR /build
 
-# ── Stage 2: planner ──────────────────────────────────────────────────────────
+# ── Stage 3: planner ──────────────────────────────────────────────────────────
 # Computes the dependency recipe for the workspace.
 # Runs fast; nothing is compiled here.
 FROM chef AS planner
@@ -37,8 +41,16 @@ FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-# ── Stage 3: builder ──────────────────────────────────────────────────────────
+# ── Stage 4: builder ──────────────────────────────────────────────────────────
 FROM chef AS builder
+
+# reeflow-sys checks the archive's signature and SHA256SUMS before it links
+# it, and the binary finds the libraries at run time in
+# /usr/lib/reeframe/reeflow. The version is the one fetch-sdk.sh pins.
+ARG REEFLOW_SDK_VERSION=0.3.0
+COPY --from=sdk /sdk /sdk
+ENV REEFLOW_SDK_ARCHIVE=/sdk/reeflow-sdk-${REEFLOW_SDK_VERSION}-x86_64-unknown-linux-gnu.tar.xz \
+    REEFRAME_REEFLOW_RPATH=/usr/lib/reeframe/reeflow
 
 # Cook workspace dependencies first.
 # This layer is only re-run when recipe.json changes (i.e. Cargo.lock /
@@ -48,67 +60,38 @@ RUN cargo chef cook --release --bin vms-daemon --recipe-path recipe.json
 
 # Build the real binary.
 COPY . .
-RUN cargo build --release --bin vms-daemon
-
-# ── Stage 4: LGPL FFmpeg and gst-libav ───────────────────────────────────────
-FROM debian:bookworm AS libav-build
-COPY dist/libav/build.sh /build.sh
-RUN /build.sh debian12 /libav && rm -rf /var/lib/apt/lists/*
-
-FROM scratch AS libav-prebuilt
-COPY libav-prebuilt/ /libav/
-
-FROM ${LIBAV_FROM} AS libav
+RUN cargo build --release --locked --bin vms-daemon
 
 # ── Stage 5: runtime ──────────────────────────────────────────────────────────
-# Minimal Debian image with only the GStreamer runtime plugins needed to
-# receive RTSP streams and write chunked MP4 recordings.
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        # GStreamer core runtime
-        libgstreamer1.0-0 \
-        libgstreamer-plugins-base1.0-0 \
-        libgstreamer-plugins-bad1.0-0 \
-        # Built-in RTSP restream server
-        libgstrtspserver-1.0-0 \
-        # Plugin sets required for RTSP receive + MP4 recording
-        # good:  rtspsrc, rtph26{4,5}depay, rtpjpegdepay, splitmuxsink, mp4mux
-        gstreamer1.0-plugins-good \
-        # x:     textoverlay (pango) for the watermark text
-        gstreamer1.0-x \
-        # bad:   h264parse, h265parse, rtpav1depay, av1parse, and openh264enc
-        #        for H.264 encoding in the transcode, watermark and merge actions.
-        #        It depends on the distro libopenh264.
-        gstreamer1.0-plugins-bad \
-        # nice:  ICE transport of webrtcbin (bad), for WebRTC sessions
-        gstreamer1.0-nice \
         # TLS + CA trust store (RTSPS, outbound HTTPS transports)
         libssl3 \
         ca-certificates \
+        zlib1g \
+        # The reeflow SDK, and libva beside it, need libdrm
+        libdrm2 \
         # SQLite shared library (sqlx-sqlite may bundle its own; kept as fallback)
         libsqlite3-0 \
-        # Used by the HEALTHCHECK instruction below
+        # The HEALTHCHECK below, and fetch-openh264
         curl \
+        bzip2 \
     && rm -rf /var/lib/apt/lists/*
 
-# Software decoders (avdec_*) for motion, thumbnails and the actions come from
-# the LGPL FFmpeg build. plugins-bad pulls in GPL libraries (x265, libdca,
-# faad2, mjpegtools, libdvdnav and others); they are removed with the plugins
-# that need them, so the image contains no GPL library, and GStreamer only
-# loads plugins from /usr/lib/reeframe/plugins.
-COPY --from=libav /libav/root/ /
-COPY dist/libav/plugin-dir.sh dist/libav/remove-gpl.sh dist/libav/gpl-libraries /usr/lib/reeframe/
-RUN /usr/lib/reeframe/remove-gpl.sh \
-    && /usr/lib/reeframe/plugin-dir.sh /usr/lib/reeframe
-ENV GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/reeframe/plugins
+# The reeflow SDK libraries (with its LGPL FFmpeg) and their licences. The
+# image contains no GPL library and no OpenH264: run
+#   docker exec <container> /usr/lib/reeframe/fetch-openh264
+# to download Cisco's OpenH264 into the data volume and turn on H.264 encoding.
+COPY --from=sdk /out/root/ /
+COPY dist/fetch-openh264.sh /usr/lib/reeframe/fetch-openh264
 
 # Non-root service account
 RUN groupadd --system reeframe \
     && useradd --system --gid reeframe --no-create-home --shell /usr/sbin/nologin reeframe
 
-# Persistent data directory (recordings + SQLite DB)
-RUN mkdir -p /var/lib/reeframe/recordings \
+# Persistent data directory (recordings, SQLite DB, OpenH264)
+RUN mkdir -p /var/lib/reeframe/recordings /var/lib/reeframe/openh264 \
     && chown -R reeframe:reeframe /var/lib/reeframe
 
 COPY --from=builder /build/target/release/vms-daemon /usr/local/bin/vms-daemon
@@ -123,12 +106,12 @@ ENV VMS_DATABASE__URL="sqlite:///var/lib/reeframe/reeframe.db?mode=rwc" \
     VMS_API__BIND="0.0.0.0:8080" \
     VMS_RTSP__BIND="0.0.0.0:8554"
 
-# /var/lib/reeframe holds both the SQLite database and the recordings directory.
+# /var/lib/reeframe holds the SQLite database, the recordings and OpenH264.
 # Mount a named volume here so data survives container restarts.
 VOLUME ["/var/lib/reeframe"]
 
-# 8080: REST API. 8554: RTSP restream for live view.
-EXPOSE 8080 8554
+# 8080: REST API. 8554: RTSP restream for live view. 8556/udp: WebRTC media.
+EXPOSE 8080 8554 8556/udp
 
 ENTRYPOINT ["/usr/local/bin/vms-daemon"]
 

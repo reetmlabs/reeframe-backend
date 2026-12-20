@@ -1,23 +1,15 @@
-//! Concatenate recorded chunk files into one exported file, trimming the
-//! first and last chunk where needed. This is the media side of
-//! `POST /recordings/export`.
+//! Recorded chunk files joined into one exported file, the first and last
+//! trimmed where needed. This is the media side of `POST /recordings/export`.
 //!
-//! All chunks of a camera share one known codec (cached on the `cameras` row
-//! and carried on each `recordings` row), so unlike `merge_clips` there is no
-//! probing or transcoding. Every stage is a stream copy (demux, parse, mux),
-//! which is cheaper and loses no quality.
-//!
-//! A trimmed chunk gets its own single-source seek-and-remux pass into a temp
-//! file before concatenation. Seeking one branch of the multi-source concat
-//! pipeline would work too, but two simple stages (a single-file trim, then a
-//! concat where every input plays start to finish) are easier to reason about.
+//! Samples are copied, so nothing is decoded and no quality is lost. A
+//! trimmed piece starts on the keyframe at or before its start. All chunks
+//! must share one codec and its parameter sets.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use gstreamer::prelude::*;
+use reeflow::{Codec, ErrorKind, ExportPiece};
 use vms_core::VmsError;
-
-use crate::camera_stream::codec_for;
 
 /// One recorded chunk contributing to an export.
 ///
@@ -31,280 +23,169 @@ pub struct ExportChunk {
     pub trim_stop_ns: Option<u64>,
 }
 
-/// Build `output_path` from `chunks`, in order. Blocking, so call it via
-/// `spawn_blocking`.
+/// Build `output_path` from `chunks`, in order. `codec` is the camera's codec
+/// as stored on its recordings; only H.264 and H.265 are exported. A failed
+/// export leaves no output. Blocking, so call it via `spawn_blocking`.
 pub fn export_range(
     chunks: &[ExportChunk],
     codec: &str,
     output_path: &Path,
 ) -> Result<(), VmsError> {
-    gstreamer::init().ok();
-
-    let parse_factory = codec_for(codec)
-        .ok_or_else(|| VmsError::Media(format!("export: unsupported codec '{codec}'")))?
-        .parse_factory;
-
-    let mut temp_files: Vec<PathBuf> = Vec::new();
-    let mut pieces: Vec<String> = Vec::with_capacity(chunks.len());
-
-    let result = (|| {
-        for chunk in chunks {
-            if chunk.trim_start_ns.is_some() || chunk.trim_stop_ns.is_some() {
-                let tmp_path = format!("{}.export_trim.tmp.mp4", chunk.file_path);
-                // Tracked before trimming so a trim that fails partway is removed too.
-                temp_files.push(PathBuf::from(&tmp_path));
-                trim_single(
-                    &chunk.file_path,
-                    chunk.trim_start_ns.unwrap_or(0),
-                    chunk.trim_stop_ns,
-                    parse_factory,
-                    &tmp_path,
-                )?;
-                pieces.push(tmp_path);
-            } else {
-                pieces.push(chunk.file_path.clone());
-            }
-        }
-
-        concat_stream_copy(&pieces, parse_factory, output_path)
-    })();
-
-    for tmp in temp_files {
-        std::fs::remove_file(&tmp).ok();
+    if !matches!(codec.to_ascii_uppercase().as_str(), "H264" | "H265") {
+        return Err(VmsError::Media(format!(
+            "export: unsupported codec '{codec}'"
+        )));
     }
-
-    result
+    let paths: Vec<PathBuf> = chunks.iter().map(|c| c.file_path.clone().into()).collect();
+    let pieces: Vec<ExportPiece> = chunks
+        .iter()
+        .zip(&paths)
+        .map(|(c, path)| ExportPiece {
+            path,
+            start: c.trim_start_ns.map(Duration::from_nanos),
+            stop: c.trim_stop_ns.map(Duration::from_nanos),
+        })
+        .collect();
+    reeflow::mp4_export(&pieces, output_path)
+        .map(|_| ())
+        .map_err(|e| {
+            let piece = e.input.and_then(|i| chunks.get(i)).map(|c| &c.file_path);
+            match (e.error.kind, piece) {
+                (ErrorKind::Unsupported, Some(path)) => VmsError::Media(format!(
+                    "export: {path}: other codec settings than the first chunk"
+                )),
+                (_, Some(path)) => VmsError::Media(format!("export: {path}: {}", e.error)),
+                (ErrorKind::NotFound, None) => {
+                    VmsError::Media("export: the range holds no frames".into())
+                }
+                (_, None) => {
+                    VmsError::Media(format!("export: {}: {}", output_path.display(), e.error))
+                }
+            }
+        })
 }
 
-// -- Single-chunk trim --
+/// The video track of an MP4 file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoInfo {
+    /// `"h264"`, `"h265"` or `"av1"`.
+    pub codec: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub frames: usize,
+}
 
-/// Rewrite `input`'s `[start_ns, stop_ns)` window into `output` via
-/// `filesrc -> qtdemux -> {codec}parse -> mp4mux -> filesink`. `stop_ns = None`
-/// means "to the end". With a single source there is only one timeline to seek.
-fn trim_single(
-    input: &str,
-    start_ns: u64,
-    stop_ns: Option<u64>,
-    parse_factory: &str,
-    output: &str,
-) -> Result<(), VmsError> {
-    let pipeline = gstreamer::Pipeline::new();
-
-    let filesrc = gstreamer::ElementFactory::make("filesrc")
-        .property("location", input)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export trim filesrc: {e}")))?;
-    let demux = gstreamer::ElementFactory::make("qtdemux")
-        .build()
-        .map_err(|e| VmsError::Media(format!("export trim qtdemux: {e}")))?;
-    let parse = gstreamer::ElementFactory::make(parse_factory)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export trim {parse_factory}: {e}")))?;
-    let mux = gstreamer::ElementFactory::make("mp4mux")
-        .property("faststart", true)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export trim mp4mux: {e}")))?;
-    let sink = gstreamer::ElementFactory::make("filesink")
-        .property("location", output)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export trim filesink: {e}")))?;
-
-    pipeline
-        .add_many([&filesrc, &demux, &parse, &mux, &sink])
-        .map_err(|e| VmsError::Media(format!("export trim add_many: {e}")))?;
-
-    filesrc
-        .link(&demux)
-        .map_err(|e| VmsError::Media(format!("export trim link filesrc->demux: {e}")))?;
-    gstreamer::Element::link_many([&parse, &mux, &sink])
-        .map_err(|e| VmsError::Media(format!("export trim link parse->mux->sink: {e}")))?;
-
-    let parse_weak = parse.downgrade();
-    demux.connect_pad_added(move |_demux, pad| {
-        let Some(parse) = parse_weak.upgrade() else {
-            return;
-        };
-        let Some(sink_pad) = parse.static_pad("sink") else {
-            return;
-        };
-        if sink_pad.is_linked() {
-            return;
-        }
-        if let Err(e) = pad.link(&sink_pad) {
-            tracing::error!("export trim: link demux->parse failed: {e}");
-        }
-    });
-
-    pipeline
-        .set_state(gstreamer::State::Paused)
-        .map_err(|e| VmsError::Media(format!("export trim pause: {e}")))?;
-    let (state_result, _, _) = pipeline.state(gstreamer::ClockTime::from_seconds(10));
-    state_result.map_err(|e| VmsError::Media(format!("export trim pause preroll: {e:?}")))?;
-
-    let start = gstreamer::ClockTime::from_nseconds(start_ns);
-    let seek_flags = gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE;
-    let seek_result = match stop_ns {
-        Some(stop) => pipeline.seek(
-            1.0,
-            seek_flags,
-            gstreamer::SeekType::Set,
-            start,
-            gstreamer::SeekType::Set,
-            gstreamer::ClockTime::from_nseconds(stop),
-        ),
-        None => pipeline.seek_simple(seek_flags, start),
+/// The video track of the MP4 at `path`, when reeflow can read it.
+pub fn video_info(path: &Path) -> Option<VideoInfo> {
+    let info = reeflow::mp4_inspect(path).ok()?;
+    let codec = match info.codec? {
+        Codec::H264 => "h264",
+        Codec::H265 => "h265",
+        Codec::Av1 => "av1",
     };
-    seek_result.map_err(|e| VmsError::Media(format!("export trim seek: {e}")))?;
-
-    pipeline
-        .set_state(gstreamer::State::Playing)
-        .map_err(|e| VmsError::Media(format!("export trim play: {e}")))?;
-
-    wait_for_eos(&pipeline)?;
-    pipeline.set_state(gstreamer::State::Null).ok();
-    Ok(())
+    if info.width == 0 || info.height == 0 {
+        return None;
+    }
+    Some(VideoInfo {
+        codec,
+        width: info.width,
+        height: info.height,
+        frames: usize::try_from(info.frames).unwrap_or(usize::MAX),
+    })
 }
 
-// -- Multi-chunk concat --
-
-/// Concatenate already-trimmed `pieces` into `output` via
-/// `concat -> {codec}parse -> mp4mux -> filesink`, with one
-/// `filesrc -> qtdemux -> {codec}parse` branch per piece feeding `concat`.
-/// Every branch plays start to finish without seeking.
-fn concat_stream_copy(
-    pieces: &[String],
-    parse_factory: &str,
-    output: &Path,
-) -> Result<(), VmsError> {
-    let Some(output_str) = output.to_str() else {
-        return Err(VmsError::Media("export: non-UTF-8 output path".into()));
-    };
-
-    let pipeline = gstreamer::Pipeline::new();
-
-    let concat = gstreamer::ElementFactory::make("concat")
-        .build()
-        .map_err(|e| VmsError::Media(format!("export concat: {e}")))?;
-    let out_parse = gstreamer::ElementFactory::make(parse_factory)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export concat {parse_factory}: {e}")))?;
-    let mux = gstreamer::ElementFactory::make("mp4mux")
-        .property("faststart", true)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export concat mp4mux: {e}")))?;
-    let sink = gstreamer::ElementFactory::make("filesink")
-        .property("location", output_str)
-        .build()
-        .map_err(|e| VmsError::Media(format!("export concat filesink: {e}")))?;
-
-    pipeline
-        .add_many([&concat, &out_parse, &mux, &sink])
-        .map_err(|e| VmsError::Media(format!("export concat add output chain: {e}")))?;
-    gstreamer::Element::link_many([&concat, &out_parse, &mux, &sink])
-        .map_err(|e| VmsError::Media(format!("export concat link output chain: {e}")))?;
-
-    for piece in pieces {
-        let filesrc = gstreamer::ElementFactory::make("filesrc")
-            .property("location", piece.as_str())
-            .build()
-            .map_err(|e| VmsError::Media(format!("export concat filesrc: {e}")))?;
-        let demux = gstreamer::ElementFactory::make("qtdemux")
-            .build()
-            .map_err(|e| VmsError::Media(format!("export concat qtdemux: {e}")))?;
-        let parse = gstreamer::ElementFactory::make(parse_factory)
-            .build()
-            .map_err(|e| VmsError::Media(format!("export concat {parse_factory}: {e}")))?;
-
-        pipeline
-            .add_many([&filesrc, &demux, &parse])
-            .map_err(|e| VmsError::Media(format!("export concat add branch: {e}")))?;
-
-        let concat_sink = concat
-            .request_pad_simple("sink_%u")
-            .ok_or_else(|| VmsError::Media("export concat: could not request sink pad".into()))?;
-        let parse_src = parse
-            .static_pad("src")
-            .ok_or_else(|| VmsError::Media("export concat: parse has no src pad".into()))?;
-        parse_src
-            .link(&concat_sink)
-            .map_err(|e| VmsError::Media(format!("export concat link parse->concat: {e}")))?;
-
-        filesrc
-            .link(&demux)
-            .map_err(|e| VmsError::Media(format!("export concat link filesrc->demux: {e}")))?;
-
-        let parse_weak = parse.downgrade();
-        demux.connect_pad_added(move |_demux, pad| {
-            let Some(parse) = parse_weak.upgrade() else {
-                return;
-            };
-            let Some(sink_pad) = parse.static_pad("sink") else {
-                return;
-            };
-            if sink_pad.is_linked() {
-                return;
-            }
-            if let Err(e) = pad.link(&sink_pad) {
-                tracing::error!("export concat: link demux->parse failed: {e}");
-            }
-        });
-    }
-
-    pipeline
-        .set_state(gstreamer::State::Playing)
-        .map_err(|e| VmsError::Media(format!("export concat play: {e}")))?;
-
-    wait_for_eos(&pipeline)?;
-    pipeline.set_state(gstreamer::State::Null).ok();
-    Ok(())
-}
-
-// -- Helpers --
-
-fn wait_for_eos(pipeline: &gstreamer::Pipeline) -> Result<(), VmsError> {
-    let bus = pipeline.bus().expect("pipeline bus missing");
-    loop {
-        let Some(msg) = bus.timed_pop(gstreamer::ClockTime::from_seconds(60)) else {
-            return Err(VmsError::Media("export: pipeline timed out".into()));
-        };
-        match msg.view() {
-            gstreamer::MessageView::Eos(_) => return Ok(()),
-            gstreamer::MessageView::Error(e) => {
-                return Err(VmsError::Media(format!(
-                    "export pipeline error: {}",
-                    e.error()
-                )));
-            }
-            _ => {}
-        }
-    }
+/// True when `path` is an MP4 with an H.264, H.265 or AV1 video track that
+/// reeflow can read.
+pub fn has_video(path: &Path) -> bool {
+    video_info(path).is_some_and(|v| v.frames > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_trim_leaves_no_tmp_file() {
+    fn fixture() -> String {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/h264_64x64_2s.mp4"
+        )
+        .into()
+    }
+
+    fn scratch() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("vms-media-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let chunk = dir.join("not_an_mp4.mp4");
-        std::fs::write(&chunk, b"definitely not an mp4").unwrap();
-        let chunk = chunk.to_string_lossy().to_string();
+        dir
+    }
 
-        let result = export_range(
-            &[ExportChunk {
-                file_path: chunk.clone(),
-                trim_start_ns: Some(1_000_000_000),
-                trim_stop_ns: None,
-            }],
+    fn chunk(start_ms: Option<u64>, stop_ms: Option<u64>) -> ExportChunk {
+        ExportChunk {
+            file_path: fixture(),
+            trim_start_ns: start_ms.map(|ms| ms * 1_000_000),
+            trim_stop_ns: stop_ms.map(|ms| ms * 1_000_000),
+        }
+    }
+
+    #[test]
+    fn chunks_join_with_the_ends_trimmed_on_keyframes() {
+        let dir = scratch();
+        let out = dir.join("out.mp4");
+        // 20 frames at 10 fps with a keyframe every 5: the first piece starts
+        // on the keyframe at 1.0 s and keeps 10 frames, the last keeps 5.
+        export_range(
+            &[
+                chunk(Some(1200), None),
+                chunk(None, None),
+                chunk(None, Some(500)),
+            ],
             "H264",
-            &dir.join("out.mp4"),
+            &out,
+        )
+        .unwrap();
+        let mp4 = reeflow::mp4_inspect(&out).unwrap();
+        assert_eq!(mp4.frames, 10 + 20 + 5);
+        assert!(mp4.starts_with_keyframe);
+        // 35 frames at 10 fps, in reeflow's 90 kHz timescale.
+        assert_eq!(mp4.timescale, 90_000);
+        assert_eq!(mp4.fps, Some((90_000, 9000)));
+        assert_eq!(mp4.duration, Duration::from_millis(3500));
+        assert_eq!(
+            video_info(&out),
+            Some(VideoInfo {
+                codec: "h264",
+                width: 64,
+                height: 64,
+                frames: 35
+            })
         );
-        let tmp_left = Path::new(&format!("{chunk}.export_trim.tmp.mp4")).exists();
-        std::fs::remove_dir_all(&dir).ok();
+        assert!(has_video(&out));
+        std::fs::remove_dir_all(dir).ok();
+    }
 
-        assert!(result.is_err());
-        assert!(!tmp_left);
+    #[test]
+    fn a_bad_chunk_fails_with_its_path_and_leaves_no_output() {
+        let dir = scratch();
+        let bad = dir.join("not_an_mp4.mp4");
+        std::fs::write(&bad, b"definitely not an mp4").unwrap();
+        let out = dir.join("out.mp4");
+        let chunks = [
+            chunk(None, None),
+            ExportChunk {
+                file_path: bad.to_string_lossy().into(),
+                trim_start_ns: None,
+                trim_stop_ns: None,
+            },
+        ];
+        let err = export_range(&chunks, "H264", &out).unwrap_err();
+        assert!(err.to_string().contains("not_an_mp4.mp4"), "{err}");
+        assert!(!out.exists());
+        assert!(!has_video(&bad));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn other_codecs_are_refused() {
+        let err = export_range(&[chunk(None, None)], "MJPEG", Path::new("/tmp/x.mp4")).unwrap_err();
+        assert!(err.to_string().contains("unsupported codec"), "{err}");
     }
 }

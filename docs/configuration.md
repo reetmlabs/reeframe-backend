@@ -43,6 +43,8 @@ Generate each with `openssl rand -base64 32`.
 | `media.recording_dir` | `/var/lib/reeframe/recordings` | Where MP4 chunks and thumbnails are written. Chunks go in a `cam_<id>` folder per camera, exports in `exports`. |
 | `media.chunk_duration_secs` | `300` | Length of each recording chunk |
 | `media.thumbnail_interval_secs` | `30` | Spacing between thumbnails, for cameras that have them turned on |
+| `media.openh264_path` | `/var/lib/reeframe/openh264/libopenh264.so` | Cisco's OpenH264 library, which turns on H.264 encoding. `/usr/lib/reeframe/fetch-openh264` downloads it there. `REEFLOW_OPENH264` wins when set. See [video-encoding.md](video-encoding.md). |
+| `media.reeflow_worker_threads` | `1` | Threads of the reeflow media engine, which runs every camera, the restream and WebRTC, 1 to 64. Any other value stops startup. |
 | `recordings.retention_days` | `30` | Delete recordings older than this. `0` keeps them. |
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
 | `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
@@ -50,7 +52,6 @@ Generate each with `openssl rand -base64 32`.
 | `rtsp.bind` | `0.0.0.0:8554` | RTSP restream address |
 | `rtsp.public_host` | unset | Host put in `restream_url`. Unset, a `0.0.0.0` bind advertises the machine's outbound IP, which in Docker is the container's address. Set it to the host's LAN address or name. |
 | `rtsp.public_port` | unset | Port put in `restream_url`, when the published port differs from the bind port |
-| `rtsp.client_threads` | `4` | Threads that handle RTSP requests and send media to restream clients, 1 to 64. Any number of clients share them, so this limits neither viewers nor cameras. A client that connects holds its thread until the camera's next keyframe, so raise this when many clients connect at once. Any other value stops startup. |
 | `auth.mode` | `local` | `local` issues and checks its own tokens. `oidc` also accepts tokens issued by a Reeframe Coordinator. |
 | `auth.access_token_ttl_secs` | `900` | 15 minutes |
 | `auth.refresh_token_ttl_secs` | `2592000` | 30 days |
@@ -61,7 +62,9 @@ Generate each with `openssl rand -base64 32`.
 | `coordinator.ca_file` | empty | PEM file with extra CA certificates to trust for the Coordinator, for a Coordinator whose certificate comes from a private or company CA. They are added to the public roots, so public certificates keep working. Every connection to the Coordinator uses the same roots: enrollment, the control channel and fetching its token signing keys (`auth.jwks_url`). A file that cannot be read or holds no certificate stops startup. |
 | `identity.path` | `site_identity.json` | Site identity written by `vms-daemon enroll`: key, site ID and Coordinator URL, readable only by its owner. Relative to the working directory. The Coordinator URL must start with `https://`; `vms-daemon enroll` refuses anything else, and the daemon does not start with an identity that holds another scheme. |
 | `network.outbound_proxy_url` | empty | HTTP proxy in the site own network that outgoing connections must go through (HTTP CONNECT). Leave empty for direct access. This is not the reverse proxy in front of the Coordinator. Format `http://[user:pass@]host:port`, only `http://` is accepted. Used for the control channel WebSocket fallback; QUIC (UDP) does not go through it. |
-| `webrtc.max_sessions` | `16` | Most WebRTC sessions the Coordinator may open at once. Each runs its own encoder. WebRTC needs the `gstreamer1.0-nice` package next to `gstreamer1.0-plugins-bad`. Sessions only run on an enrolled backend, and their site tokens are checked against `auth.jwks_url`, or the enrolled Coordinator URL plus `/.well-known/jwks.json` when it is unset. |
+| `webrtc.max_sessions` | `16` | Most WebRTC sessions the Coordinator may open at once. Sessions run on reeflow's WebRTC server, and only on an enrolled backend. Their site tokens are checked against `auth.jwks_url`, or the enrolled Coordinator URL plus `/.well-known/jwks.json` when it is unset. |
+| `webrtc.udp_bind` | `0.0.0.0:8556` | UDP address for the media of every WebRTC session. Sessions pick cameras over their `ctl` DataChannel; open this port to clients. |
+| `webrtc.announce_ip` | unset | Address offered to clients for `webrtc.udp_bind`. When unset and the bind address is unspecified, the primary LAN address is used. |
 | `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. Changes apply on restart. |
 
 Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are always available at `/metrics`.

@@ -4,9 +4,7 @@ set -e
 case "$1" in
     remove)
         # prerm stopped the service. Data and config stay, so an accidental
-        # removal does not destroy recordings. The plugin folder is generated
-        # by postinst, so dpkg does not remove it.
-        rm -rf /usr/lib/reeframe/plugins /usr/lib/reeframe/plugins.new
+        # removal does not destroy recordings.
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
         fi

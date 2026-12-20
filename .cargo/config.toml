@@ -1,0 +1,9 @@
+# Fetch git dependencies with the git CLI, so its credentials and URL rewrites apply.
+[net]
+git-fetch-with-cli = true
+
+# The reeflow SDK archive that dist/sdk/fetch-sdk.sh downloads. reeflow-sys
+# checks its signature and checksum before it links it. Set the variable
+# yourself to use another copy.
+[env]
+REEFLOW_SDK_ARCHIVE = { value = ".reeflow-sdk/reeflow-sdk-0.3.0-x86_64-unknown-linux-gnu.tar.xz", relative = true }
