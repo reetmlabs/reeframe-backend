@@ -122,19 +122,19 @@ To connect the backend to a Reeframe Coordinator, create an enrollment code for 
 
 ## Installing a package
 
-Each release has a `.deb` for Debian 12 and one for Ubuntu 24.04 (amd64), a `.deb` for Debian 12 on arm64, `.tar.gz` archives, and `SHA256SUMS` covering all of them. The service reads its secrets from `/etc/reeframe/env`, so write that file first:
+Each release has a `.deb` for Ubuntu 24.04 (amd64), a `.tar.gz` archive, and `SHA256SUMS` covering them. Both need glibc 2.38 or newer, which the reeflow SDK libraries require, so Debian 12 (glibc 2.36) isn't supported for now. The service reads its secrets from `/etc/reeframe/env`, so write that file first:
 
 ```bash
 sudo install -d -m 0755 /etc/reeframe
 sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32); } > /etc/reeframe/env'
-sudo apt install ./reeframe-backend_0.3.0_ubuntu24.04_amd64.deb   # or _debian12_amd64.deb
+sudo apt install ./reeframe-backend_0.3.0_ubuntu24.04_amd64.deb
 ```
 
 The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe.service`, creates the `reeframe` user and `/var/lib/reeframe`, starts the service, and keeps an existing `/etc/reeframe/env` as it is. If the secrets are missing it installs anyway, skips the start and says what to set. Then create the first admin with `POST /auth/setup` as shown above.
 
 The `.tar.gz` archives are for manual installs. Their `README.txt` puts the binary in `/usr/local/bin` and the unit in `/etc/systemd/system`, and the unit in the archive runs the binary from there.
 
-Both packages run cameras on the reeflow SDK, which decodes and encodes video with its own FFmpeg, built under the LGPL 2.1 or later without GPL or nonfree parts, with Opus, SVT-AV1 (AV1 encoding) and libva (H.264 encoding on Intel and AMD GPUs), in `/usr/lib/reeframe/reeflow`. The licences and notices are in `/usr/share/doc/reeframe-backend/reeflow`, and each release has the sources of the LGPL libraries as built. The packages need no GStreamer, and are built for amd64 only, like the SDK.
+Both packages run cameras on the reeflow SDK, which decodes and encodes video with its own FFmpeg, built under the LGPL 2.1 or later without GPL or nonfree parts, with Opus, SVT-AV1 (AV1 encoding) and libva (H.264 encoding on Intel and AMD GPUs), in `/usr/lib/reeframe/reeflow`. The licences and notices are in `/usr/share/doc/reeframe-backend/reeflow`, and each release has the sources of the LGPL libraries as built. The packages need no GStreamer, and are built for amd64 only, like the SDK. The Docker image is based on Ubuntu 24.04 for the same glibc reason.
 
 H.264 encoding (`transcode`, and `watermark` and `merge_clips` when available) runs on the GPU when one has an H.264 encoder: VA-API through the host's libva driver (such as `intel-media-va-driver` or `mesa-va-drivers`), then NVENC with NVIDIA's driver 530.41 or newer. Otherwise it uses Cisco's OpenH264, which Reeframe never ships: the `.deb` downloads it from Cisco while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256. Run that script again any time; without a GPU encoder or OpenH264, `watermark` and `merge_clips` write AV1. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
@@ -142,7 +142,7 @@ A Docker image on GHCR is published from 0.4.0 on, once it is built against an F
 
 ## Building from source
 
-Requires stable Rust on Linux x86_64, and the reeflow SDK release, which `dist/sdk/fetch-sdk.sh` downloads into `.reeflow-sdk` and checks against the hash it pins. The build checks the SDK's minisign signature and checksum again before it links it. On Debian or Ubuntu:
+Requires stable Rust on Linux x86_64 with glibc 2.38 or newer to run (such as Ubuntu 24.04), and the reeflow SDK release, which `dist/sdk/fetch-sdk.sh` downloads into `.reeflow-sdk` and checks against the hash it pins. The build checks the SDK's minisign signature and checksum again before it links it. On Debian or Ubuntu:
 
 ```bash
 sudo apt install pkg-config libssl-dev xz-utils libdrm2

@@ -63,11 +63,13 @@ COPY . .
 RUN cargo build --release --locked --bin vms-daemon
 
 # ── Stage 5: runtime ──────────────────────────────────────────────────────────
-FROM debian:bookworm-slim AS runtime
+# Ubuntu 24.04, since the reeflow SDK 0.3.0 libraries need glibc 2.38 and
+# Debian 12 has 2.36. The binary is built on Debian 12 and runs on either.
+FROM ubuntu:24.04 AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         # TLS + CA trust store (RTSPS, outbound HTTPS transports)
-        libssl3 \
+        libssl3t64 \
         ca-certificates \
         zlib1g \
         # The reeflow SDK, and libva beside it, need libdrm

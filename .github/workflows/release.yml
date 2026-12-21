@@ -47,11 +47,11 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   # ── The release binary and the reeflow SDK's libraries ───────────────────────
-  # Built in Debian 12, so the same binary and libraries also run on Ubuntu
-  # 24.04 (newer glibc). The binary finds libreeflow, and the LGPL FFmpeg
-  # beside it, in /usr/lib/reeframe/reeflow, where the packages and the image
-  # put them. The SDK is built for x86_64 only so far, so there is no arm64
-  # build.
+  # Built in Debian 12 for its older glibc. The SDK 0.3.0 libraries need glibc
+  # 2.38, so the release runs on Ubuntu 24.04 and newer for now. The binary
+  # finds libreeflow, and the LGPL FFmpeg beside it, in /usr/lib/reeframe/reeflow,
+  # where the packages and the image put them. The SDK is built for x86_64
+  # only so far, so there is no arm64 build.
   build:
     name: Build binary (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -111,6 +111,9 @@ jobs:
           retention-days: 1
 
   # ── .deb per distro, and .tar.gz per arch ────────────────────────────────────
+  # Debian 12 is left out while the reeflow SDK needs glibc 2.38 (Debian 12 has
+  # 2.36). To bring it back, add `distro: debian12` here and in package-test;
+  # build-deb.sh and dist/debian/depends-debian12 still support it.
   package:
     name: Package (${{ matrix.distro }}/${{ matrix.arch }})
     runs-on: ubuntu-24.04
@@ -118,12 +121,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - distro: debian12
-            arch: amd64
-            tarball: true
           - distro: ubuntu24.04
             arch: amd64
-            tarball: false
+            tarball: true
     env:
       VERSION: ${{ needs.version.outputs.version }}
 
@@ -168,8 +168,8 @@ jobs:
           cat > "$STAGING/README.txt" <<EOF
           Reeframe VMS v${VERSION}
 
-          Built on Debian 12; runs on Debian 12, Ubuntu 24.04 and newer, and
-          needs libdrm2. The daemon loads the reeflow SDK library, with its
+          Runs on Linux with glibc 2.38 or newer (such as Ubuntu 24.04),
+          and needs libdrm2. The daemon loads the reeflow SDK library, with its
           LGPL FFmpeg, from /usr/lib/reeframe/reeflow.
 
           Install:
@@ -215,10 +215,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - distro: debian12
-            arch: amd64
-            runner: ubuntu-24.04
-            image: debian:12
           - distro: ubuntu24.04
             arch: amd64
             runner: ubuntu-24.04
@@ -489,12 +485,11 @@ jobs:
               echo '```'
               echo ""
             fi
-            echo "**Debian 12 / Ubuntu 24.04 (.deb, amd64)**"
+            echo "**Ubuntu 24.04 (.deb, amd64)**"
             echo '```bash'
             echo "sudo install -d -m 0755 /etc/reeframe"
             echo "sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=\$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=\$(openssl rand -base64 32); } > /etc/reeframe/env'"
-            echo "sudo apt install ./reeframe-backend_${VERSION}_debian12_amd64.deb      # Debian 12"
-            echo "sudo apt install ./reeframe-backend_${VERSION}_ubuntu24.04_amd64.deb   # Ubuntu 24.04"
+            echo "sudo apt install ./reeframe-backend_${VERSION}_ubuntu24.04_amd64.deb"
             echo '```'
             echo ""
             echo "Then create the first admin with \`POST /auth/setup\` on port 8080. Check downloads against \`SHA256SUMS\`."

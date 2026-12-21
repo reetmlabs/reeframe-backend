@@ -1,6 +1,7 @@
 # Depends of the Debian 12 package, one per line. The libraries are what
 # dpkg-shlibdeps reports for vms-daemon and the bundled reeflow libraries
-# on Debian 12.
+# on Debian 12. Not built while the reeflow SDK needs glibc 2.38; see the
+# package job in .github/workflows/release.yml.
 libc6 (>= 2.35)
 libgcc-s1 (>= 4.2)
 zlib1g (>= 1:1.1.4)

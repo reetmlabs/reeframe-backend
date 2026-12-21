@@ -1,8 +1,8 @@
 #!/bin/bash
 # Builds reeframe-backend_VERSION_DISTRO_ARCH.deb in the current directory.
-# DISTRO is debian12 or ubuntu24.04 and picks the Depends list. REEFLOW_ROOT
-# is the root/ folder that dist/sdk/package.sh wrote; the binary must be built
-# with REEFRAME_REEFLOW_RPATH=/usr/lib/reeframe/reeflow.
+# DISTRO is ubuntu24.04 (or debian12, not released for now) and picks the
+# Depends list. REEFLOW_ROOT is the root/ folder that dist/sdk/package.sh
+# wrote; the binary must be built with REEFRAME_REEFLOW_RPATH=/usr/lib/reeframe/reeflow.
 set -euo pipefail
 umask 022
 
