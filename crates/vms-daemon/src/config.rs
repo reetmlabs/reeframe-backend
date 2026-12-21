@@ -262,6 +262,22 @@ impl Default for WebRtcConfig {
     }
 }
 
+/// The activity log.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditConfig {
+    /// Days an entry is kept, 1 to Community's 90. VMS_AUDIT__RETENTION_DAYS.
+    pub retention_days: u32,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: vms_core::audit::DEFAULT_RETENTION_DAYS,
+        }
+    }
+}
+
 // -- Root config --
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -278,6 +294,8 @@ pub struct AppConfig {
     pub network: NetworkConfig,
     #[serde(default)]
     pub webrtc: WebRtcConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
     /// Base64-encoded 32-byte AES-256-GCM encryption key.
     /// Set via config file or VMS_ENCRYPTION_KEY env var.
     /// Generate with: openssl rand -base64 32
@@ -300,6 +318,7 @@ impl Default for AppConfig {
             identity: IdentityConfig::default(),
             network: NetworkConfig::default(),
             webrtc: WebRtcConfig::default(),
+            audit: AuditConfig::default(),
             encryption_key: String::new(),
             log_level: "info".into(),
         }
@@ -346,6 +365,7 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_WEBRTC__ANNOUNCE_IP` | `webrtc.announce_ip` |
 /// | `VMS_MEDIA__OPENH264_PATH` | `media.openh264_path` |
 /// | `VMS_MEDIA__REEFLOW_WORKER_THREADS` | `media.reeflow_worker_threads` |
+/// | `VMS_AUDIT__RETENTION_DAYS` | `audit.retention_days` |
 /// | `VMS_LOG_LEVEL`            | `log_level`                 |
 // `figment::Error` is large, but it is returned once, at startup.
 #[allow(clippy::result_large_err)]
@@ -377,6 +397,7 @@ pub fn get_setting_value(cfg: &AppConfig, key: &str) -> Option<serde_json::Value
         "recordings.retention_disk_threshold_percent" => {
             json!(cfg.recordings.retention_disk_threshold_percent)
         }
+        "audit.retention_days" => json!(cfg.audit.retention_days),
         "media.chunk_duration_secs" => json!(cfg.media.chunk_duration_secs),
         "media.thumbnail_interval_secs" => json!(cfg.media.thumbnail_interval_secs),
         "media.recording_dir" => json!(cfg.media.recording_dir.to_string_lossy()),
@@ -426,6 +447,7 @@ pub fn apply_setting_value(
         "recordings.retention_disk_threshold_percent" => {
             cfg.recordings.retention_disk_threshold_percent = as_f64(value, key)?
         }
+        "audit.retention_days" => cfg.audit.retention_days = as_u32(value, key)?,
         "media.chunk_duration_secs" => cfg.media.chunk_duration_secs = as_u64(value, key)?,
         "media.thumbnail_interval_secs" => cfg.media.thumbnail_interval_secs = as_u64(value, key)?,
         "media.recording_dir" => cfg.media.recording_dir = PathBuf::from(as_str(value, key)?),

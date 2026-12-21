@@ -126,6 +126,8 @@ fn talk_audit(event: &TalkEvent) -> Option<AuditEntry> {
         occurred_at: chrono::Utc::now(),
         actor_id: None,
         actor_name: session.clone(),
+        actor_role: None,
+        client_addr: None,
         action: action.into(),
         resource_type: "camera".into(),
         resource_id: Some(event.camera.clone()),

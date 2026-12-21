@@ -164,6 +164,19 @@ Settings come from `/etc/reeframe/config.toml`, then `./reeframe.toml`, then env
 
 Everything else has a default: the database (SQLite unless you point it at MySQL or PostgreSQL), recording directory, retention, ports and per-camera options. [docs/configuration.md](docs/configuration.md) lists every setting.
 
+## Users and roles
+
+`POST /auth/setup` creates the first Admin. Admins add users with `POST /users`, each with one of four fixed roles:
+
+| Role | May |
+|---|---|
+| Admin | everything, including users and system settings |
+| Auditor | read everything, including the activity log; change nothing |
+| Operator | live view, playback, export, acknowledge events and run pipelines; no user or system administration |
+| Viewer | live view and playback only |
+
+Every endpoint checks the role and answers `403` when it isn't allowed. The activity log records who did what, when and from where (sign-ins, user, camera, recording, pipeline and settings changes, exports and more) for 90 days; Admins and Auditors read it with `GET /audit/events`. `GET /auth/me` lists the caller's permissions, and [docs/openapi.yaml](docs/openapi.yaml) has the full table and the error shapes, including the `pro_required` error a Pro feature answers with on Community.
+
 ## Security
 
 The defaults assume a trusted local network. The API is plain HTTP. The RTSP restream on port 8554 needs the site's restream credentials and refuses viewers from outside the local network. To use Reeframe from outside your network, put the API behind a TLS reverse proxy or a VPN, and keep port 8554 local. [SECURITY.md](SECURITY.md) has the full list and explains how to report a vulnerability.

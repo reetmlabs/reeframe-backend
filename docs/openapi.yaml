@@ -1,0 +1,460 @@
+openapi: 3.1.0
+info:
+  title: Reeframe backend API
+  version: 0.3.0
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    The parts of the backend's REST API this spec covers so far: sign-in
+    identity, users and roles, the activity log, and the error shapes every
+    endpoint shares.
+
+    **Roles.** Every user has one of four fixed roles. A role grants a fixed
+    set of permissions (`GET /auth/me` lists them):
+
+    | Permission | Admin | Auditor | Operator | Viewer |
+    |---|---|---|---|---|
+    | cameras.read, live.view, recordings.read, events.read, layouts.read | yes | yes | yes | yes |
+    | recordings.export, events.acknowledge, pipelines.run | yes | no | yes | no |
+    | pipelines.read, sources.read, destinations.read, contacts.read | yes | yes | yes | no |
+    | settings.read, users.read, audit.read | yes | yes | no | no |
+    | cameras.write, pipelines.write, sources.write, destinations.write, contacts.write, layouts.write, settings.write, users.manage | yes | no | no | no |
+
+    Every endpoint checks the caller's role and answers `403` with the
+    `Forbidden` body when it lacks the permission. An endpoint not listed in
+    the backend's access table is Admin only.
+
+    **Pro features.** The desktop app always shows every feature; the
+    backend decides. A Pro feature on a Community backend answers `403` with
+    the `ProRequired` body: key on `code`, show `message` as it is. Every
+    Pro-gated endpoint uses this shape.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearer: []
+  - apiKey: []
+paths:
+  /auth/me:
+    get:
+      operationId: getMe
+      summary: The signed-in user and their permissions
+      responses:
+        '200':
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/logout:
+    post:
+      operationId: logout
+      summary: Sign out
+      description: |
+        Records the sign-out in the activity log. Tokens are stateless; the
+        app discards its own.
+      responses:
+        '204': { description: Signed out }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /audit/events:
+    get:
+      operationId: listAuditEvents
+      summary: The activity log, newest first
+      description: |
+        Needs `audit.read` (Admin, Auditor). Entries are kept for
+        `audit.retention_days` (default 90) and never changed through the API.
+      parameters:
+        - { name: from, in: query, description: 'Entries at or after this time (RFC 3339).', schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: 'Entries before this time (RFC 3339).', schema: { type: string, format: date-time } }
+        - { name: user, in: query, description: 'A user id, or a user name as the entry shows it.', schema: { type: string } }
+        - { name: action, in: query, description: 'One action name, or several separated by commas (see /audit/actions).', schema: { type: string } }
+        - { name: target_type, in: query, schema: { type: string } }
+        - { name: target_id, in: query, schema: { type: string } }
+        - { name: result, in: query, schema: { $ref: '#/components/schemas/AuditResult' } }
+        - { name: q, in: query, description: 'Text in the user name, action, target or client address, ignoring case; also matches actions whose label holds it.', schema: { type: string } }
+        - { name: cursor, in: query, description: 'The next_cursor of the previous page.', schema: { type: string } }
+        - { name: limit, in: query, description: 'Page size.', schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /audit/actions:
+    get:
+      operationId: listAuditActions
+      summary: The actions the activity log records, with display labels
+      description: Needs `audit.read`.
+      responses:
+        '200':
+          description: Every action, in display order
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AuditAction' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /audit/settings:
+    get:
+      operationId: getAuditSettings
+      summary: The activity log's retention and storage
+      description: Needs `audit.read`.
+      responses:
+        '200':
+          description: The settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditSettings' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    patch:
+      operationId: updateAuditSettings
+      summary: Change the activity log's retention
+      description: |
+        Needs `settings.write` (Admin). Past `max_retention_days` (90 on
+        Community) it answers `pro_required` with feature
+        `audit.long_retention`. `PATCH /system/settings` with
+        `audit.retention_days` follows the same rule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [retention_days]
+              properties:
+                retention_days: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: The settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditSettings' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403':
+          description: The role lacks `settings.write`, or the retention requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /audit/export:
+    post:
+      operationId: exportAudit
+      summary: Export the activity log (Pro)
+      description: Needs `audit.read`. Community answers `pro_required` with feature `audit.export`.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, description: Defined by the Pro build. }
+      responses:
+        '200': { description: The export (Pro build) }
+        '403':
+          description: The role lacks `audit.read`, or the feature requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /audit/reports:
+    get:
+      operationId: listAuditReports
+      summary: Compliance reports (Pro)
+      description: Needs `audit.read`. Community answers `pro_required` with feature `audit.compliance_reports`.
+      responses:
+        '200': { description: The reports (Pro build) }
+        '403':
+          description: The role lacks `audit.read`, or the feature requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /audit/redactions:
+    post:
+      operationId: redactAudit
+      summary: Redact activity log entries (Pro)
+      description: Needs `settings.write`. Community answers `pro_required` with feature `audit.redaction`.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, description: Defined by the Pro build. }
+      responses:
+        '200': { description: The redaction (Pro build) }
+        '403':
+          description: The role lacks `settings.write`, or the feature requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /users:
+    get:
+      operationId: listUsers
+      summary: List local users
+      description: Needs `users.read` (Admin, Auditor).
+      responses:
+        '200':
+          description: The users
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createUser
+      summary: Create a local user
+      description: Needs `users.manage` (Admin).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, role]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8, writeOnly: true }
+                role: { $ref: '#/components/schemas/Role' }
+      responses:
+        '201':
+          description: The new user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getUser
+      summary: One user
+      description: Needs `users.read`, or the caller's own account.
+      responses:
+        '200':
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateUser
+      summary: Edit a user
+      description: |
+        With `users.manage` any field. Without it, only `password` of the
+        caller's own account, with `current_password`. The last enabled
+        Admin can't be disabled or given another role (`409`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8, writeOnly: true }
+                current_password: { type: string, writeOnly: true }
+                role: { $ref: '#/components/schemas/Role' }
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: deleteUser
+      summary: Delete a user
+      description: Needs `users.manage`. Not one's own account, nor the last enabled Admin (`409`).
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    Role:
+      type: string
+      enum: [admin, auditor, operator, viewer]
+    Permission:
+      type: string
+      enum:
+        - cameras.read
+        - cameras.write
+        - live.view
+        - recordings.read
+        - recordings.export
+        - events.read
+        - events.acknowledge
+        - pipelines.read
+        - pipelines.write
+        - pipelines.run
+        - sources.read
+        - sources.write
+        - destinations.read
+        - destinations.write
+        - contacts.read
+        - contacts.write
+        - layouts.read
+        - layouts.write
+        - settings.read
+        - settings.write
+        - users.read
+        - users.manage
+        - audit.read
+    User:
+      type: object
+      required: [id, username, role, enabled, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Me:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          required: [permissions]
+          properties:
+            permissions:
+              type: array
+              items: { $ref: '#/components/schemas/Permission' }
+    AuditResult:
+      type: string
+      enum: [success, denied, failed]
+    AuditEvent:
+      type: object
+      required: [id, occurred_at, action, action_label, target_type, result, detail]
+      properties:
+        id: { type: string, format: uuid }
+        occurred_at: { type: string, format: date-time }
+        user_id: { type: [string, 'null'], format: uuid }
+        user_name:
+          type: [string, 'null']
+          description: For a failed sign-in, the name that was tried.
+        user_role: { type: [string, 'null'] }
+        action: { type: string, description: 'Stable name, such as camera.update.' }
+        action_label: { type: string, description: What to show. }
+        target_type: { type: string }
+        target_id: { type: [string, 'null'] }
+        result: { $ref: '#/components/schemas/AuditResult' }
+        client_addr: { type: [string, 'null'] }
+        detail:
+          type: object
+          description: |
+            `fields`: names of the fields a request sent; for users `role`,
+            `enabled` and `username`; `reason` for a refusal or failure.
+            Never passwords, tokens or secrets.
+    AuditPage:
+      type: object
+      required: [events, next_cursor]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEvent' }
+        next_cursor:
+          type: [string, 'null']
+          description: Pass as `cursor` for the next page; null on the last page.
+    AuditAction:
+      type: object
+      required: [name, label, target_type]
+      properties:
+        name: { type: string }
+        label: { type: string }
+        target_type: { type: string }
+    AuditSettings:
+      type: object
+      required: [retention_days, max_retention_days, tamper_proof]
+      properties:
+        retention_days: { type: integer }
+        max_retention_days: { type: integer, description: Longer answers pro_required. }
+        tamper_proof: { type: boolean }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Forbidden:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code: { type: string, const: forbidden }
+        permission:
+          description: The permission the caller's role lacks, when one does.
+          allOf: [{ $ref: '#/components/schemas/Permission' }]
+    ProRequired:
+      type: object
+      description: |
+        A Pro feature on a Community backend. Stable: the app keys on `code`
+        and shows `message` as it is.
+      required: [code, message, feature]
+      properties:
+        code: { type: string, const: pro_required }
+        message: { type: string, description: Human text to show as it is. }
+        feature:
+          type: string
+          description: The feature's stable id.
+          enum: [audit.export, audit.compliance_reports, audit.redaction, audit.long_retention]
+        learn_more_url: { type: string, format: uri }
+  responses:
+    BadRequest:
+      description: The request is invalid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: The caller's role lacks the permission
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Forbidden' }
+    ProRequired:
+      description: The feature requires Reeframe Pro
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ProRequired' }
+    NotFound:
+      description: No such resource
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: The change conflicts with the current state
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

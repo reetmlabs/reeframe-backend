@@ -1,4 +1,5 @@
 pub mod api_key;
+pub mod audit;
 pub mod camera;
 pub mod contact;
 pub mod contact_list;
@@ -16,6 +17,7 @@ pub mod tile_layout;
 pub mod user;
 
 pub use api_key::ApiKeyRepo;
+pub use audit::{AuditFilter, AuditPage, AuditRepo};
 pub use camera::CameraRepo;
 pub use contact::ContactRepo;
 pub use contact_list::ContactListRepo;

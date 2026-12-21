@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 pub enum UserRole {
     #[sea_orm(string_value = "admin")]
     Admin,
+    #[sea_orm(string_value = "auditor")]
+    Auditor,
+    #[sea_orm(string_value = "operator")]
+    Operator,
     #[sea_orm(string_value = "viewer")]
     Viewer,
 }
@@ -14,9 +18,29 @@ pub enum UserRole {
 impl UserRole {
     /// Canonical lowercase string form, used in JWT claims and permission checks.
     pub fn as_str(&self) -> &'static str {
+        self.role().as_str()
+    }
+
+    /// The role and its permissions.
+    pub fn role(&self) -> vms_core::rbac::Role {
+        use vms_core::rbac::Role;
         match self {
-            UserRole::Admin => "admin",
-            UserRole::Viewer => "viewer",
+            UserRole::Admin => Role::Admin,
+            UserRole::Auditor => Role::Auditor,
+            UserRole::Operator => Role::Operator,
+            UserRole::Viewer => Role::Viewer,
+        }
+    }
+}
+
+impl From<vms_core::rbac::Role> for UserRole {
+    fn from(role: vms_core::rbac::Role) -> Self {
+        use vms_core::rbac::Role;
+        match role {
+            Role::Admin => UserRole::Admin,
+            Role::Auditor => UserRole::Auditor,
+            Role::Operator => UserRole::Operator,
+            Role::Viewer => UserRole::Viewer,
         }
     }
 }

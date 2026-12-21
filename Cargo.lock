@@ -6088,6 +6088,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -6145,6 +6146,7 @@ name = "vms-db"
 version = "0.3.0"
 dependencies = [
  "aes-gcm",
+ "async-trait",
  "base64",
  "bcrypt",
  "chrono",

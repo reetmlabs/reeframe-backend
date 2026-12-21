@@ -46,6 +46,7 @@ Generate each with `openssl rand -base64 32`.
 | `media.openh264_path` | `/var/lib/reeframe/openh264/libopenh264.so` | Cisco's OpenH264 library, which turns on H.264 encoding. `/usr/lib/reeframe/fetch-openh264` downloads it there. `REEFLOW_OPENH264` wins when set. See [video-encoding.md](video-encoding.md). |
 | `media.reeflow_worker_threads` | `1` | Threads of the reeflow media engine, which runs every camera, the restream and WebRTC, 1 to 64. Any other value stops startup. |
 | `recordings.retention_days` | `30` | Delete recordings older than this. `0` keeps them. |
+| `audit.retention_days` | `90` | Days the activity log keeps an entry, 1 to 90. Longer needs Reeframe Pro: the API answers `pro_required`, and a longer value in the config file is capped at 90 with a warning. Takes effect without a restart. |
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
 | `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
 | `api.bind` | `0.0.0.0:8080` | REST API address |

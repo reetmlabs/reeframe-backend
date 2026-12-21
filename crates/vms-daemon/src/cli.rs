@@ -81,13 +81,69 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Token { action } => run_token(&cfg.database.url, action).await,
         Command::Enroll(args) => {
-            enroll::run(
+            let coordinator = args.coordinator.clone();
+            let result = enroll::run(
                 args,
                 Path::new(&cfg.identity.path),
                 &cfg.coordinator.ca_file,
             )
-            .await
+            .await;
+            let site = result
+                .is_ok()
+                .then(|| {
+                    crate::identity::load(Path::new(&cfg.identity.path))
+                        .ok()
+                        .flatten()
+                })
+                .flatten()
+                .map(|identity| identity.be_id.to_string());
+            record_pairing(&cfg.database.url, &coordinator, site, &result).await;
+            result
         }
+    }
+}
+
+/// Records the pairing in the activity log. Enrollment runs on the machine
+/// itself, so the actor is the local administrator. A database that can't be
+/// reached only costs the entry, not the enrollment.
+async fn record_pairing(
+    database_url: &str,
+    coordinator: &str,
+    site: Option<String>,
+    result: &anyhow::Result<()>,
+) {
+    use sea_orm_migration::MigratorTrait;
+    use vms_core::{AuditEntry, AuditOutcome, AuditSink};
+
+    let recorded = async {
+        let db = Database::connect(database_url).await?;
+        vms_db::Migrator::up(&db, None).await?;
+        let mut metadata = serde_json::json!({ "coordinator": coordinator });
+        if let Err(e) = result {
+            metadata["reason"] = e.to_string().into();
+        }
+        let entry = AuditEntry {
+            id: Uuid::new_v4(),
+            occurred_at: chrono::Utc::now(),
+            actor_id: None,
+            actor_name: Some("local administrator (vms-daemon enroll)".into()),
+            actor_role: None,
+            client_addr: Some("local".into()),
+            action: "site.pair".into(),
+            resource_type: "site".into(),
+            resource_id: site,
+            outcome: if result.is_ok() {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Failure
+            },
+            metadata,
+        };
+        vms_db::AuditRepo::new(db).record(entry).await?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = recorded.await {
+        eprintln!("Warning: the pairing could not be written to the activity log: {e}");
     }
 }
 

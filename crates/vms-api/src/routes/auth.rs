@@ -7,7 +7,7 @@
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use vms_core::AuthClaims;
+use vms_core::{AuditOutcome, AuthClaims};
 use vms_db::{
     entities::user::{self, UserRole},
     repos::user::{verify_password, CreateUser},
@@ -18,9 +18,12 @@ use crate::{
     state::AppState,
 };
 
+/// The most of an attempted user name the activity log keeps.
+const MAX_LOGGED_NAME: usize = 64;
+
 /// Passwords shorter than this are rejected at setup/creation time. This is a
 /// floor against trivially weak values, not a full password policy.
-const MIN_PASSWORD_LEN: usize = 8;
+pub(crate) const MIN_PASSWORD_LEN: usize = 8;
 
 /// Generic message for every login failure (unknown username, wrong password,
 /// disabled account), so a caller can't enumerate usernames or account state.
@@ -49,6 +52,15 @@ impl From<user::Model> for UserDto {
             updated_at: m.updated_at,
         }
     }
+}
+
+/// `GET /auth/me`: the user and what their role may do.
+#[derive(Serialize)]
+pub struct MeDto {
+    #[serde(flatten)]
+    pub user: UserDto,
+    /// Dotted permission names, such as `"cameras.write"`.
+    pub permissions: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +103,16 @@ pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
     let body: SetupBody = parse_body(req).await?;
 
     if state.user_repo.count().await? > 0 {
+        record_auth(
+            state,
+            req,
+            "auth.setup",
+            &body.username,
+            None,
+            AuditOutcome::Denied,
+            "setup has already been completed",
+        )
+        .await;
         return Err(ApiError::conflict("setup has already been completed"));
     }
     if body.password.len() < MIN_PASSWORD_LEN {
@@ -108,6 +130,16 @@ pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
         })
         .await?;
 
+    record_auth(
+        state,
+        req,
+        "auth.setup",
+        &user.username,
+        Some(&user),
+        AuditOutcome::Success,
+        "",
+    )
+    .await;
     issue_tokens(state, user)
 }
 
@@ -117,15 +149,81 @@ pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: LoginBody = parse_body(req).await?;
 
-    let user = state
-        .user_repo
-        .get_by_username(&body.username)
-        .await?
-        .filter(|u| u.enabled)
-        .filter(|u| verify_password(&body.password, &u.password_hash))
-        .ok_or_else(|| ApiError::unauthorized(INVALID_CREDENTIALS))?;
+    let found = state.user_repo.get_by_username(&body.username).await?;
+    let user = match found {
+        Some(u) if u.enabled && verify_password(&body.password, &u.password_hash) => u,
+        other => {
+            // The log says why; the caller only learns that sign-in failed.
+            let reason = match &other {
+                None => "unknown user",
+                Some(u) if !u.enabled => "account disabled",
+                Some(_) => "wrong password",
+            };
+            record_auth(
+                state,
+                req,
+                "auth.sign_in",
+                &body.username,
+                other.as_ref(),
+                AuditOutcome::Denied,
+                reason,
+            )
+            .await;
+            return Err(ApiError::unauthorized(INVALID_CREDENTIALS));
+        }
+    };
 
+    record_auth(
+        state,
+        req,
+        "auth.sign_in",
+        &user.username,
+        Some(&user),
+        AuditOutcome::Success,
+        "",
+    )
+    .await;
     issue_tokens(state, user)
+}
+
+/// POST /auth/logout
+///
+/// Tokens are stateless, so this only records the sign-out in the activity
+/// log (the audit middleware does) and the app discards its tokens.
+#[handler]
+pub async fn logout(res: &mut Response) {
+    res.status_code(StatusCode::NO_CONTENT);
+}
+
+/// Records a sign-in or setup attempt for `username`, which `user` is when it
+/// exists. Passwords are never logged.
+async fn record_auth(
+    state: &AppState,
+    req: &Request,
+    action: &str,
+    username: &str,
+    user: Option<&user::Model>,
+    outcome: AuditOutcome,
+    reason: &str,
+) {
+    let Some(action) = vms_core::audit::find_action(action) else {
+        return;
+    };
+    let mut entry = crate::audit::entry(
+        action,
+        None,
+        req,
+        user.map(|u| u.id.to_string()),
+        outcome,
+        serde_json::json!({}),
+    );
+    entry.actor_id = user.map(|u| u.id);
+    entry.actor_name = Some(username.trim().chars().take(MAX_LOGGED_NAME).collect());
+    entry.actor_role = user.map(|u| u.role.as_str().to_owned());
+    if !reason.is_empty() {
+        entry.metadata["reason"] = reason.into();
+    }
+    crate::audit::write(state.audit_sink.as_ref(), entry).await;
 }
 
 /// POST /auth/refresh
@@ -160,10 +258,11 @@ pub async fn refresh(
 
 /// GET /auth/me
 ///
-/// The caller's own identity, from the validated access token. Requires the
-/// auth middleware to have run, since it injects the [`AuthClaims`] read here.
+/// The caller's own identity, from the validated access token, with the
+/// permissions of their role. Requires the auth middleware to have run, since
+/// it injects the [`AuthClaims`] read here.
 #[handler]
-pub async fn me(depot: &mut Depot) -> Result<Json<UserDto>, ApiError> {
+pub async fn me(depot: &mut Depot) -> Result<Json<MeDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let claims = depot
         .obtain::<AuthClaims>()
@@ -175,7 +274,17 @@ pub async fn me(depot: &mut Depot) -> Result<Json<UserDto>, ApiError> {
         .await?
         .ok_or_else(|| ApiError::unauthorized("account no longer exists"))?;
 
-    Ok(Json(UserDto::from(user)))
+    let permissions = user
+        .role
+        .role()
+        .permissions()
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    Ok(Json(MeDto {
+        user: UserDto::from(user),
+        permissions,
+    }))
 }
 
 fn issue_tokens(state: &AppState, user: user::Model) -> Result<Json<AuthResponse>, ApiError> {

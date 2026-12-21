@@ -1,3 +1,4 @@
+mod audit;
 mod auth;
 mod cameras;
 mod contact_lists;
@@ -24,7 +25,10 @@ mod timezone;
 mod users;
 mod webhooks;
 
-pub use auth::{AccessTokenResponse, AuthResponse, LoginBody, RefreshBody, SetupBody, UserDto};
+pub use audit::{AuditActionDto, AuditEventDto, AuditPageDto, AuditSettingsDto};
+pub use auth::{
+    AccessTokenResponse, AuthResponse, LoginBody, MeDto, RefreshBody, SetupBody, UserDto,
+};
 pub use cameras::{
     live_view_quality, media_motion_mode, CameraDto, CreateCameraBody, UpdateCameraBody,
 };
@@ -49,11 +53,13 @@ pub use tile_profiles::{
     UpdateTileProfileBody,
 };
 pub use timezone::{CameraTimezoneDto, UpdateCameraTimezoneBody};
-pub use users::{ApiKeyDto, CreateApiKeyBody, CreatedApiKeyDto};
+pub use users::{ApiKeyDto, CreateApiKeyBody, CreateUserBody, CreatedApiKeyDto, UpdateUserBody};
 
 use salvo::prelude::*;
 
 use crate::{
+    access::AccessMiddleware,
+    audit::AuditMiddleware,
     middleware::{AuthMiddleware, MetricsMiddleware},
     state::AppState,
 };
@@ -83,18 +89,50 @@ fn public_routes() -> Router {
 
 /// Everything else, gated behind [`AuthMiddleware`].
 fn protected_routes() -> Router {
+    Router::new().hoop(AuthMiddleware).push(guarded_routes())
+}
+
+/// The protected routes, each checked against the caller's role by
+/// [`AccessMiddleware`] (see `crate::access::rule`). [`AuditMiddleware`]
+/// runs first, so the activity log also records refusals.
+fn guarded_routes() -> Router {
     Router::new()
-        .hoop(AuthMiddleware)
-        .push(Router::with_path("auth").push(Router::with_path("me").get(auth::me)))
+        .hoop(AuditMiddleware)
+        .hoop(AccessMiddleware)
         .push(
-            Router::with_path("users").push(
-                Router::with_path("{id}").push(
-                    Router::with_path("api-keys")
-                        .get(users::list_api_keys)
-                        .post(users::create_api_key)
-                        .push(Router::with_path("{key_id}").delete(users::delete_api_key)),
+            Router::with_path("auth")
+                .push(Router::with_path("me").get(auth::me))
+                .push(Router::with_path("logout").post(auth::logout)),
+        )
+        .push(
+            Router::with_path("audit")
+                .push(Router::with_path("events").get(audit::list_events))
+                .push(Router::with_path("actions").get(audit::list_actions))
+                .push(
+                    Router::with_path("settings")
+                        .get(audit::get_settings)
+                        .patch(audit::update_settings),
+                )
+                .push(Router::with_path("export").post(audit::export))
+                .push(Router::with_path("reports").get(audit::reports))
+                .push(Router::with_path("redactions").post(audit::redact)),
+        )
+        .push(
+            Router::with_path("users")
+                .get(users::list_users)
+                .post(users::create_user)
+                .push(
+                    Router::with_path("{id}")
+                        .get(users::get_user)
+                        .patch(users::update_user)
+                        .delete(users::delete_user)
+                        .push(
+                            Router::with_path("api-keys")
+                                .get(users::list_api_keys)
+                                .post(users::create_api_key)
+                                .push(Router::with_path("{key_id}").delete(users::delete_api_key)),
+                        ),
                 ),
-            ),
         )
         .push(
             Router::with_path("restream")
@@ -335,4 +373,385 @@ pub fn build_router(state: AppState) -> Router {
         .hoop(salvo::affix_state::inject(state))
         .push(public_routes())
         .push(protected_routes())
+}
+
+#[cfg(test)]
+mod tests {
+    use salvo::catch_panic::CatchPanic;
+    use salvo::test::TestClient;
+    use vms_core::rbac::{Permission, Role};
+    use vms_core::AuthClaims;
+
+    use super::*;
+
+    const ID: &str = "00000000-0000-0000-0000-000000000001";
+
+    /// Signs the request in with the role in the `x-test-role` header.
+    struct FakeAuth;
+
+    #[async_trait]
+    impl Handler for FakeAuth {
+        async fn handle(
+            &self,
+            req: &mut Request,
+            depot: &mut Depot,
+            _res: &mut Response,
+            _ctrl: &mut FlowCtrl,
+        ) {
+            let role = req.header::<String>("x-test-role").unwrap_or_default();
+            depot.inject(AuthClaims {
+                user_id: uuid::Uuid::new_v4(),
+                username: "tester".into(),
+                roles: vec![role],
+                expires_at: i64::MAX,
+            });
+        }
+    }
+
+    /// What a request needs: a permission, any signed-in user, or admin.
+    enum Needs {
+        P(Permission),
+        Anyone,
+    }
+
+    /// Every protected endpoint with what it needs, written out apart from
+    /// `crate::access::rule` so the two check each other.
+    fn endpoints() -> Vec<(&'static str, String, Needs)> {
+        use Needs::*;
+        use Permission::*;
+        let c = format!("cameras/{ID}");
+        let p = format!("pipelines/{ID}");
+        vec![
+            ("GET", "auth/me".into(), Anyone),
+            ("POST", "auth/logout".into(), Anyone),
+            ("GET", "audit/events".into(), P(AuditRead)),
+            ("GET", "audit/actions".into(), P(AuditRead)),
+            ("GET", "audit/settings".into(), P(AuditRead)),
+            ("PATCH", "audit/settings".into(), P(SettingsWrite)),
+            ("POST", "audit/export".into(), P(AuditRead)),
+            ("GET", "audit/reports".into(), P(AuditRead)),
+            ("POST", "audit/redactions".into(), P(SettingsWrite)),
+            ("GET", "users".into(), P(UsersRead)),
+            ("POST", "users".into(), P(UsersManage)),
+            ("GET", format!("users/{ID}"), Anyone),
+            ("PATCH", format!("users/{ID}"), Anyone),
+            ("DELETE", format!("users/{ID}"), P(UsersManage)),
+            ("GET", format!("users/{ID}/api-keys"), Anyone),
+            ("POST", format!("users/{ID}/api-keys"), Anyone),
+            ("DELETE", format!("users/{ID}/api-keys/{ID}"), Anyone),
+            ("GET", "restream/credentials".into(), P(LiveView)),
+            ("GET", "cameras".into(), P(CamerasRead)),
+            ("POST", "cameras".into(), P(CamerasWrite)),
+            ("GET", c.clone(), P(CamerasRead)),
+            ("PATCH", c.clone(), P(CamerasWrite)),
+            ("DELETE", c.clone(), P(CamerasWrite)),
+            ("POST", format!("{c}/recording/start"), P(CamerasWrite)),
+            ("POST", format!("{c}/recording/stop"), P(CamerasWrite)),
+            ("POST", format!("{c}/restream/start"), P(LiveView)),
+            ("POST", format!("{c}/restream/stop"), P(LiveView)),
+            ("GET", format!("{c}/recordings"), P(RecordingsRead)),
+            (
+                "GET",
+                format!("{c}/recordings/daily-summary"),
+                P(RecordingsRead),
+            ),
+            (
+                "GET",
+                format!("{c}/recordings/{ID}/thumbnails"),
+                P(RecordingsRead),
+            ),
+            ("GET", format!("{c}/playback"), P(RecordingsRead)),
+            ("GET", format!("{c}/events"), P(EventsRead)),
+            ("GET", format!("{c}/retention-policy"), P(CamerasRead)),
+            ("PATCH", format!("{c}/retention-policy"), P(CamerasWrite)),
+            ("GET", format!("{c}/timezone"), P(CamerasRead)),
+            ("PATCH", format!("{c}/timezone"), P(CamerasWrite)),
+            ("GET", format!("{c}/thumbnails/a.jpg"), P(RecordingsRead)),
+            ("GET", "sources".into(), P(SourcesRead)),
+            ("POST", "sources".into(), P(SourcesWrite)),
+            ("PATCH", format!("sources/{ID}"), P(SourcesWrite)),
+            ("DELETE", format!("sources/{ID}"), P(SourcesWrite)),
+            ("GET", "tile-profiles".into(), P(LayoutsRead)),
+            ("POST", "tile-profiles".into(), P(LayoutsWrite)),
+            (
+                "GET",
+                format!("tile-profiles/{ID}/tiles/{ID}"),
+                P(LayoutsRead),
+            ),
+            (
+                "PUT",
+                format!("tile-profiles/{ID}/tiles/{ID}/bindings/{ID}"),
+                P(LayoutsWrite),
+            ),
+            ("GET", "destinations".into(), P(DestinationsRead)),
+            ("POST", "destinations".into(), P(DestinationsWrite)),
+            ("GET", "contacts".into(), P(ContactsRead)),
+            ("DELETE", format!("contacts/{ID}"), P(ContactsWrite)),
+            (
+                "GET",
+                format!("contact-lists/{ID}/members"),
+                P(ContactsRead),
+            ),
+            (
+                "POST",
+                format!("contact-lists/{ID}/members/{ID}"),
+                P(ContactsWrite),
+            ),
+            ("GET", "pipelines".into(), P(PipelinesRead)),
+            ("POST", "pipelines".into(), P(PipelinesWrite)),
+            ("PATCH", p.clone(), P(PipelinesWrite)),
+            ("DELETE", p.clone(), P(PipelinesWrite)),
+            ("POST", format!("{p}/enable"), P(PipelinesWrite)),
+            ("POST", format!("{p}/trigger"), P(PipelinesRun)),
+            ("GET", format!("{p}/runs/{ID}"), P(PipelinesRead)),
+            ("PUT", format!("{p}/graph"), P(PipelinesWrite)),
+            ("POST", format!("{p}/nodes"), P(PipelinesWrite)),
+            ("PATCH", format!("{p}/edges/{ID}"), P(PipelinesWrite)),
+            ("DELETE", format!("{p}/triggers/{ID}"), P(PipelinesWrite)),
+            ("POST", "recordings/export".into(), P(RecordingsExport)),
+            ("GET", "recordings/daily-summary".into(), P(RecordingsRead)),
+            ("GET", format!("recordings/{ID}/stream"), P(RecordingsRead)),
+            ("GET", format!("export-jobs/{ID}"), P(RecordingsExport)),
+            (
+                "GET",
+                format!("export-jobs/{ID}/download"),
+                P(RecordingsExport),
+            ),
+            ("GET", "system/settings".into(), P(SettingsRead)),
+            ("PATCH", "system/settings".into(), P(SettingsWrite)),
+            ("POST", "system/config-file".into(), P(SettingsWrite)),
+            ("POST", "discovery/onvif/probe".into(), P(CamerasWrite)),
+            ("POST", "discovery/onvif/resolve".into(), P(CamerasWrite)),
+        ]
+    }
+
+    /// Requests that pass the role check reach a handler, which panics
+    /// without an `AppState` (500); refused ones get 403 first.
+    #[tokio::test]
+    async fn every_endpoint_refuses_exactly_the_roles_without_its_permission() {
+        let service = Service::new(
+            Router::new()
+                .hoop(CatchPanic::new())
+                .hoop(FakeAuth)
+                .push(guarded_routes()),
+        );
+        for role in Role::ALL {
+            for (method, path, needs) in endpoints() {
+                let allowed = match needs {
+                    Needs::P(p) => role.can(p),
+                    Needs::Anyone => true,
+                };
+                let url = format!("http://localhost/{path}");
+                let request = match method {
+                    "GET" => TestClient::get(&url),
+                    "POST" => TestClient::post(&url),
+                    "PUT" => TestClient::put(&url),
+                    "PATCH" => TestClient::patch(&url),
+                    "DELETE" => TestClient::delete(&url),
+                    _ => unreachable!(),
+                };
+                let res = request
+                    .add_header("x-test-role", role.as_str(), true)
+                    .send(&service)
+                    .await;
+                let status = res.status_code.unwrap_or(StatusCode::OK);
+                assert_ne!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path} isn't routed"
+                );
+                assert_eq!(
+                    status == StatusCode::FORBIDDEN,
+                    !allowed,
+                    "{role:?} {method} {path}: {status}"
+                );
+            }
+        }
+    }
+
+    /// Keeps the activity log entries it gets.
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<Vec<vms_core::AuditEntry>>);
+
+    #[async_trait]
+    impl vms_core::AuditSink for Memory {
+        async fn record(&self, entry: vms_core::AuditEntry) -> Result<(), vms_core::VmsError> {
+            self.0.lock().unwrap().push(entry);
+            Ok(())
+        }
+
+        fn sink_name(&self) -> &'static str {
+            "memory"
+        }
+    }
+
+    /// Puts the memory sink in the `Depot`.
+    struct WithSink(std::sync::Arc<Memory>);
+
+    #[async_trait]
+    impl Handler for WithSink {
+        async fn handle(
+            &self,
+            _req: &mut Request,
+            depot: &mut Depot,
+            _res: &mut Response,
+            _ctrl: &mut FlowCtrl,
+        ) {
+            depot.inject(crate::audit::Recorder(self.0.clone()));
+        }
+    }
+
+    #[handler]
+    async fn created(req: &mut Request, res: &mut Response) {
+        let _ = req.payload().await;
+        res.status_code(StatusCode::CREATED);
+        res.render(Json(serde_json::json!({"id": "new-id", "token": "t0k3n"})));
+    }
+
+    #[handler]
+    async fn ok(req: &mut Request) {
+        let _ = req.payload().await;
+    }
+
+    async fn send(
+        service: &Service,
+        method: &str,
+        path: &str,
+        role: &str,
+        body: Option<serde_json::Value>,
+        range: Option<&str>,
+    ) -> StatusCode {
+        let url = format!("http://localhost/{path}");
+        let mut request = match method {
+            "GET" => TestClient::get(&url),
+            "POST" => TestClient::post(&url),
+            "PATCH" => TestClient::patch(&url),
+            _ => unreachable!(),
+        }
+        .add_header("x-test-role", role, true);
+        if let Some(range) = range {
+            request = request.add_header("range", range, true);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        request
+            .send(service)
+            .await
+            .status_code
+            .unwrap_or(StatusCode::OK)
+    }
+
+    #[tokio::test]
+    async fn the_activity_log_records_refusals_sign_outs_and_changes_without_secrets() {
+        let memory = std::sync::Arc::new(Memory::default());
+        let real = Service::new(
+            Router::new()
+                .hoop(CatchPanic::new())
+                .hoop(FakeAuth)
+                .hoop(WithSink(memory.clone()))
+                .push(guarded_routes()),
+        );
+        // Stand-in handlers on real route patterns, behind the same hoops.
+        let stubs = Service::new(
+            Router::new()
+                .hoop(FakeAuth)
+                .hoop(WithSink(memory.clone()))
+                .hoop(crate::audit::AuditMiddleware)
+                .hoop(crate::access::AccessMiddleware)
+                .push(Router::with_path("cameras").post(created))
+                .push(Router::with_path("users/{id}").patch(ok))
+                .push(Router::with_path("recordings/{id}/stream").get(ok)),
+        );
+
+        let s = send(&real, "POST", "cameras", "viewer", None, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let s = send(&real, "POST", "auth/logout", "operator", None, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let s = send(
+            &stubs,
+            "POST",
+            "cameras",
+            "admin",
+            Some(serde_json::json!({"name": "Door", "password": "camera-secret"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let s = send(
+            &stubs,
+            "PATCH",
+            &format!("users/{ID}"),
+            "admin",
+            Some(serde_json::json!({"role": "operator", "password": "new-secret-1"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // Only a clip's first range counts as a download.
+        let clip = format!("recordings/{ID}/stream");
+        send(&stubs, "GET", &clip, "viewer", None, Some("bytes=0-")).await;
+        send(&stubs, "GET", &clip, "viewer", None, Some("bytes=5000-")).await;
+        // Reads aren't recorded.
+        send(&stubs, "GET", "cameras", "admin", None, None).await;
+
+        let entries = memory.0.lock().unwrap().clone();
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.action.as_str(),
+                    e.outcome.as_str(),
+                    e.actor_role.as_deref().unwrap_or(""),
+                    e.resource_id.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert_eq!(seen[0], ("camera.create", "denied", "viewer", None));
+        assert_eq!(seen[1].0, "auth.sign_out");
+        assert_eq!(seen[1].1, "success");
+        assert_eq!(seen[1].3, Some(entries[1].actor_id.unwrap().to_string()));
+        assert_eq!(
+            seen[2],
+            ("camera.create", "success", "admin", Some("new-id".into()))
+        );
+        assert_eq!(
+            seen[3],
+            ("user.update", "success", "admin", Some(ID.into()))
+        );
+        assert_eq!(
+            seen[4],
+            ("clip.download", "success", "viewer", Some(ID.into()))
+        );
+
+        assert_eq!(
+            entries[0].metadata["reason"],
+            "your role does not have the cameras.write permission"
+        );
+        assert_eq!(entries[3].metadata["role"], "operator");
+        assert_eq!(
+            entries[3].metadata["fields"],
+            serde_json::json!(["password", "role"])
+        );
+        let all = format!("{entries:?}");
+        for secret in ["camera-secret", "new-secret-1", "t0k3n"] {
+            assert!(!all.contains(secret), "{secret} was logged");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_role_is_refused_everything_but_its_own_account() {
+        let service = Service::new(
+            Router::new()
+                .hoop(CatchPanic::new())
+                .hoop(FakeAuth)
+                .push(guarded_routes()),
+        );
+        let res = TestClient::get("http://localhost/cameras")
+            .add_header("x-test-role", "owner", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::FORBIDDEN));
+    }
 }
