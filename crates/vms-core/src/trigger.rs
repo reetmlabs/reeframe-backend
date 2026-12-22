@@ -28,6 +28,7 @@ use uuid::Uuid;
 /// Stored on [`TriggerContext::trigger_type`] so downstream nodes can branch
 /// on how the pipeline was invoked.
 #[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerType {
     /// Fired by a cron or interval scheduler.
@@ -60,6 +61,7 @@ impl TriggerType {
 
 /// Defines the cadence for a [`TriggerConfig::Schedule`] trigger.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ScheduleMode {
     /// Fire according to a standard 5- or 6-field cron expression.
@@ -84,6 +86,7 @@ pub enum ScheduleMode {
 /// The recording engine emits these signals via the Event Bus whenever the
 /// corresponding state transition occurs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SystemSignal {
     /// A continuous recording chunk has been finalised and flushed to disk.
@@ -102,6 +105,7 @@ pub enum SystemSignal {
 
 /// The system metric observed by a [`TriggerConfig::Stat`] trigger.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StatMetric {
     /// Percentage of total disk space consumed (0-100).
@@ -119,6 +123,7 @@ pub enum StatMetric {
 /// Comparison operator used by [`TriggerConfig::Stat`] and condition node
 /// expressions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CompareOperator {
     /// `actual > threshold`
@@ -159,6 +164,7 @@ impl CompareOperator {
 /// Serialized with `trigger_type` as the serde tag so the correct variant is
 /// reconstructed when loading from the database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(tag = "trigger_type", rename_all = "snake_case")]
 pub enum TriggerConfig {
     /// Fires on a cron expression or fixed interval.
@@ -233,6 +239,7 @@ fn default_timezone() -> String {
 /// run?" record.  Nodes use it to look up the relevant camera, resolve
 /// templates, and scope their operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct TriggerContext {
     /// The `pipeline_runs` row ID assigned by the executor once a run record
     /// is persisted.  `None` during the brief window before the DB write.

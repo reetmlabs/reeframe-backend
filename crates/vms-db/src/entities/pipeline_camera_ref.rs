@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// The Resource Manager aggregates these rows on pipeline enable/disable to
 /// decide whether to start or stop a `RingBuffer` or `AnalyticsBranch` resource.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "pipeline_camera_refs")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]

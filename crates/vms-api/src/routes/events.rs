@@ -1,10 +1,13 @@
 //! Camera events: markers for the scrub timeline (`GET /cameras/{id}/events`),
 //! the Events inbox across cameras (`GET /events`), and acknowledging them.
+//! The inbox also holds the backend's system events
+//! (`vms_core::system_event`), such as a camera going offline.
 
 use chrono::{DateTime, FixedOffset};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vms_core::system_event::{Severity, SystemEventKind};
 use vms_core::AuthClaims;
 use vms_db::{Acknowledgement, EventCursor, EventFilter};
 
@@ -25,18 +28,41 @@ pub const MAX_BULK: usize = 500;
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct EventDto {
     pub id: Uuid,
-    pub camera_id: Uuid,
+    /// `null` for a system event about no camera, such as `disk_low`.
+    pub camera_id: Option<Uuid>,
+    /// A camera event such as `motion_started`, or a system event kind.
     pub event_type: String,
+    /// The system event kind; `null` for camera analytics events.
+    pub kind: Option<SystemEventKind>,
+    pub severity: Severity,
+    /// What the event is about; `null` for none.
+    pub subject: Option<SubjectDto>,
+    /// A line for people; set on system events.
+    pub message: Option<String>,
     pub occurred_at: DateTime<FixedOffset>,
+    /// Camera events: what the detector reported. System events: the kind's
+    /// fields, such as `error` for `camera_offline` and `pipeline_run_failed`,
+    /// `available_bytes` and `total_bytes` for `disk_low`, `valid_until`
+    /// for `licence_expiring`.
     pub payload: serde_json::Value,
     /// `null` until someone acknowledges the event.
     pub acknowledgement: Option<AcknowledgementDto>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct SubjectDto {
+    /// `camera` or `pipeline`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: Uuid,
+    /// Its name when the event was raised; `null` on camera analytics events.
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AcknowledgementDto {
     pub at: DateTime<FixedOffset>,
     pub user_id: Option<Uuid>,
@@ -52,9 +78,25 @@ impl From<vms_db::entities::event::Model> for EventDto {
             user_name: m.acknowledged_by_name,
             note: m.acknowledge_note,
         });
+        let subject = match (m.subject_type, m.subject_id) {
+            (Some(kind), Some(id)) => Some(SubjectDto {
+                kind,
+                id,
+                name: m.subject_name,
+            }),
+            _ => m.camera_id.map(|id| SubjectDto {
+                kind: "camera".into(),
+                id,
+                name: None,
+            }),
+        };
         Self {
             id: m.id,
             camera_id: m.camera_id,
+            kind: SystemEventKind::parse(&m.event_type),
+            severity: Severity::parse(&m.severity).unwrap_or_default(),
+            subject,
+            message: m.message,
             event_type: m.event_type,
             occurred_at: m.occurred_at,
             payload: m.payload,
@@ -63,7 +105,7 @@ impl From<vms_db::entities::event::Model> for EventDto {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct EventPageDto {
     /// Newest first.
     pub events: Vec<EventDto>,
@@ -71,18 +113,18 @@ pub struct EventPageDto {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, salvo::oapi::ToSchema)]
 pub struct AcknowledgeBody {
     pub note: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct AcknowledgeManyBody {
     pub event_ids: Vec<Uuid>,
     pub note: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AcknowledgeManyDto {
     /// The events that exist, acknowledged now or before.
     pub acknowledged: Vec<Uuid>,
@@ -95,7 +137,12 @@ pub struct AcknowledgeManyDto {
 /// GET /cameras/{id}/events?from=<rfc3339>&to=<rfc3339>&type=<event_type>&acknowledged=<bool>
 ///
 /// Markers for the scrub timeline, oldest first. `type` is optional and repeatable.
-#[handler]
+#[endpoint(parameters(
+    ("from" = String, Query, description = "Events at or after this time (RFC 3339)."),
+    ("to" = String, Query, description = "Events before this time (RFC 3339)."),
+    ("type" = Option<String>, Query, description = "One event type, or several, repeated or separated by commas."),
+    ("acknowledged" = Option<bool>, Query, description = "false for only unacknowledged events, true for only acknowledged ones."),
+))]
 pub async fn list_camera_events(
     req: &mut Request,
     depot: &mut Depot,
@@ -128,7 +175,16 @@ pub async fn list_camera_events(
 /// GET /events
 ///
 /// The Events inbox across cameras, newest first. See [`filter_from`].
-#[handler]
+#[endpoint(parameters(
+    ("camera_id" = Option<String>, Query, description = "One camera id, or several, repeated or separated by commas."),
+    ("type" = Option<String>, Query, description = "One event type, or several, repeated or separated by commas; system event kinds included."),
+    ("severity" = Option<String>, Query, description = "info, warning or error; several repeated or separated by commas."),
+    ("from" = Option<String>, Query, description = "Events at or after this time (RFC 3339)."),
+    ("to" = Option<String>, Query, description = "Events before this time (RFC 3339)."),
+    ("acknowledged" = Option<bool>, Query, description = "false for only unacknowledged events, true for only acknowledged ones."),
+    ("cursor" = Option<String>, Query, description = "The next_cursor of the previous page."),
+    ("limit" = Option<u32>, Query, description = "Page size, 1 to 200 (default 50)."),
+))]
 pub async fn list_events(
     req: &mut Request,
     depot: &mut Depot,
@@ -146,7 +202,7 @@ pub async fn list_events(
 ///
 /// An event keeps its first acknowledgement; acknowledging it again
 /// returns it unchanged.
-#[handler]
+#[endpoint(request_body = Option<AcknowledgeBody>)]
 pub async fn acknowledge_event(
     req: &mut Request,
     depot: &mut Depot,
@@ -167,7 +223,7 @@ pub async fn acknowledge_event(
 }
 
 /// POST /events/acknowledge, with `{"event_ids": [...], "note"?}`
-#[handler]
+#[endpoint(request_body = AcknowledgeManyBody)]
 pub async fn acknowledge_events(
     req: &mut Request,
     depot: &mut Depot,
@@ -262,7 +318,7 @@ fn acknowledged_query(req: &Request) -> Result<Option<bool>, ApiError> {
     }
 }
 
-/// The inbox filter: `camera_id` and `type` (repeated or comma lists),
+/// The inbox filter: `camera_id`, `type` and `severity` (repeated or comma lists),
 /// `from`/`to` (RFC 3339), `acknowledged`, `cursor` and `limit` (1 to 200).
 fn filter_from(req: &Request) -> Result<EventFilter, ApiError> {
     let time = |name: &str| -> Result<_, ApiError> {
@@ -282,6 +338,12 @@ fn filter_from(req: &Request) -> Result<EventFilter, ApiError> {
                 .map_err(|_| ApiError::bad_request("camera_id: expected UUIDs"))
         })
         .collect::<Result<_, _>>()?;
+    let severities = list_query(req, "severity");
+    if let Some(bad) = severities.iter().find(|s| Severity::parse(s).is_none()) {
+        return Err(ApiError::bad_request(format!(
+            "severity: expected info, warning or error, not {bad:?}"
+        )));
+    }
     let before = req
         .query::<String>("cursor")
         .filter(|c| !c.trim().is_empty())
@@ -307,6 +369,7 @@ fn filter_from(req: &Request) -> Result<EventFilter, ApiError> {
     Ok(EventFilter {
         camera_ids,
         event_types: list_query(req, "type"),
+        severities,
         from: time("from")?,
         to: time("to")?,
         acknowledged: acknowledged_query(req)?,
@@ -334,12 +397,13 @@ mod tests {
         };
         let f = filter_from(&request(&format!(
             "camera_id={cam}&type=motion_started,tamper_detected&acknowledged=false\
-             &from=2026-12-01T00:00:00Z&cursor={}&limit=10",
+             &severity=warning,error&from=2026-12-01T00:00:00Z&cursor={}&limit=10",
             cursor.encode()
         )))
         .unwrap();
         assert_eq!(f.camera_ids, [cam]);
         assert_eq!(f.event_types, ["motion_started", "tamper_detected"]);
+        assert_eq!(f.severities, ["warning", "error"]);
         assert_eq!(f.acknowledged, Some(false));
         assert_eq!(f.before, Some(cursor));
         assert_eq!(f.limit, 10);
@@ -356,6 +420,7 @@ mod tests {
             "limit=0",
             "limit=201",
             "to=yesterday",
+            "severity=urgent",
         ] {
             let e = filter_from(&request(q)).unwrap_err();
             assert_eq!(e.status, StatusCode::BAD_REQUEST, "{q}");

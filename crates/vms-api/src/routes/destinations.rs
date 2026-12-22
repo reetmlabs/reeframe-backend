@@ -9,11 +9,12 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::Created,
     state::AppState,
 };
 
 /// A node left with an unresolved reference by a destination delete/disable.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 struct AffectedNodeDto {
     node_id: Uuid,
     pipeline_id: Uuid,
@@ -43,7 +44,7 @@ fn mask_config(mut config: serde_json::Value) -> serde_json::Value {
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct DestinationDto {
     pub id: Uuid,
     pub name: String,
@@ -71,7 +72,7 @@ impl From<destination::Model> for DestinationDto {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateDestinationBody {
     pub name: String,
     pub description: Option<String>,
@@ -82,7 +83,7 @@ pub struct CreateDestinationBody {
 }
 
 /// All fields are optional; only supplied fields are updated.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateDestinationBody {
     pub name: Option<String>,
     pub description: Option<String>,
@@ -94,7 +95,7 @@ pub struct UpdateDestinationBody {
 // -- Handlers --
 
 /// GET /destinations
-#[handler]
+#[endpoint]
 pub async fn list_destinations(depot: &mut Depot) -> Result<Json<Vec<DestinationDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let dests = state.dest_repo.list().await?;
@@ -102,12 +103,11 @@ pub async fn list_destinations(depot: &mut Depot) -> Result<Json<Vec<Destination
 }
 
 /// POST /destinations
-#[handler]
+#[endpoint(request_body = CreateDestinationBody)]
 pub async fn create_destination(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<DestinationDto>, ApiError> {
+) -> Result<Created<DestinationDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateDestinationBody = parse_body(req).await?;
 
@@ -120,12 +120,11 @@ pub async fn create_destination(
     };
 
     let dest = state.dest_repo.create(input).await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(DestinationDto::from(dest)))
+    Ok(Created(DestinationDto::from(dest)))
 }
 
 /// GET /destinations/{id}
-#[handler]
+#[endpoint]
 pub async fn get_destination(
     req: &mut Request,
     depot: &mut Depot,
@@ -143,7 +142,7 @@ pub async fn get_destination(
 /// Response for `PATCH /destinations/{id}`: the updated destination, plus
 /// any nodes whose unresolved-reference status changed as a side effect of
 /// this update (only non-empty when `enabled` was flipped).
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 struct UpdateDestinationResponse {
     #[serde(flatten)]
     destination: DestinationDto,
@@ -151,7 +150,7 @@ struct UpdateDestinationResponse {
 }
 
 /// PATCH /destinations/{id}
-#[handler]
+#[endpoint(request_body = UpdateDestinationBody)]
 pub async fn update_destination(
     req: &mut Request,
     depot: &mut Depot,
@@ -202,7 +201,7 @@ pub async fn update_destination(
 }
 
 /// DELETE /destinations/{id}
-#[handler]
+#[endpoint]
 pub async fn delete_destination(
     req: &mut Request,
     depot: &mut Depot,

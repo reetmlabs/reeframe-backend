@@ -10,7 +10,7 @@ use crate::{
 
 /// Per-camera override of the global `[recordings]` retention settings.
 /// `null` means "no override, inherit the global default."
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct RetentionPolicyDto {
     pub retention_days: Option<i32>,
     pub retention_disk_threshold_percent: Option<f64>,
@@ -18,7 +18,7 @@ pub struct RetentionPolicyDto {
 
 /// `null` clears the override (falls back to the global default); omitting
 /// a field leaves its current override unchanged.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateRetentionPolicyBody {
     pub retention_days: Option<Option<i32>>,
     pub retention_disk_threshold_percent: Option<Option<f64>>,
@@ -32,7 +32,7 @@ fn to_dto(camera: vms_db::entities::camera::Model) -> RetentionPolicyDto {
 }
 
 /// GET /cameras/{id}/retention-policy
-#[handler]
+#[endpoint]
 pub async fn get_retention_policy(
     req: &mut Request,
     depot: &mut Depot,
@@ -48,7 +48,7 @@ pub async fn get_retention_policy(
 }
 
 /// PATCH /cameras/{id}/retention-policy
-#[handler]
+#[endpoint(request_body = UpdateRetentionPolicyBody)]
 pub async fn update_retention_policy(
     req: &mut Request,
     depot: &mut Depot,

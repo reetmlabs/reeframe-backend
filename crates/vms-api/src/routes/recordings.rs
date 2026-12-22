@@ -16,7 +16,7 @@ use crate::{
 
 /// A recording chunk as returned by the API. The on-disk `file_path` is not
 /// exposed; callers fetch the bytes through `GET /recordings/{id}/stream`.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct RecordingDto {
     pub id: Uuid,
     pub chunk_index: i32,
@@ -39,7 +39,7 @@ impl From<vms_db::entities::recording::Model> for RecordingDto {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct PlaybackDto {
     pub recording_id: Uuid,
     pub stream_url: String,
@@ -49,7 +49,7 @@ pub struct PlaybackDto {
 /// One precomputed daily-coverage row. See `vms_engine::coverage` for how
 /// `session_ranges`/`coverage_seconds` are derived (a port of the frontend's
 /// `RecordingModel::dailySummaries()` merge algorithm).
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct DailyCoverageDto {
     pub camera_id: Uuid,
     pub date: chrono::NaiveDate,
@@ -120,7 +120,10 @@ fn is_untrustworthy_open_chunk(
 /// GET /cameras/{id}/recordings?from=<rfc3339>&to=<rfc3339>
 ///
 /// Chunks overlapping `[from, to)`, oldest first.
-#[handler]
+#[endpoint(parameters(
+    ("from" = String, Query, description = "Start of the range (RFC 3339)."),
+    ("to" = String, Query, description = "End of the range (RFC 3339)."),
+))]
 pub async fn list_recordings(
     req: &mut Request,
     depot: &mut Depot,
@@ -156,7 +159,9 @@ pub async fn list_recordings(
 /// an open chunk from a camera that isn't recording), responds `404` with the
 /// nearest chunk boundaries on either side so the caller can jump to the
 /// nearest available footage.
-#[handler]
+#[endpoint(parameters(
+    ("at" = String, Query, description = "The instant to play from (RFC 3339)."),
+))]
 pub async fn get_playback(
     req: &mut Request,
     depot: &mut Depot,
@@ -206,7 +211,7 @@ pub async fn get_playback(
 /// (`salvo::fs::NamedFile` handles Range parsing, `206 Partial Content`,
 /// ETag/If-None-Match, etc.). A `<video>` element can seek without
 /// server-side work because chunks are written with `moov` before `mdat`.
-#[handler]
+#[endpoint]
 pub async fn stream_recording(
     req: &mut Request,
     depot: &mut Depot,
@@ -243,7 +248,10 @@ pub async fn stream_recording(
 /// Precomputed per-day coverage for one camera, `date` in `[from, to)`. Costs
 /// `O(days)` instead of `O(chunks)`, so a recordings panel should use it for a
 /// visible range instead of bucketing `GET /cameras/{id}/recordings` itself.
-#[handler]
+#[endpoint(parameters(
+    ("from" = String, Query, description = "First day, yyyy-mm-dd."),
+    ("to" = String, Query, description = "Day after the last, yyyy-mm-dd."),
+))]
 pub async fn list_daily_summary(
     req: &mut Request,
     depot: &mut Depot,
@@ -269,7 +277,11 @@ pub async fn list_daily_summary(
 ///
 /// Same as [`list_daily_summary`] for multiple cameras in one query, for fleet
 /// overviews that would otherwise need one request per camera.
-#[handler]
+#[endpoint(parameters(
+    ("camera_ids" = String, Query, description = "Camera ids separated by commas."),
+    ("from" = String, Query, description = "First day, yyyy-mm-dd."),
+    ("to" = String, Query, description = "Day after the last, yyyy-mm-dd."),
+))]
 pub async fn list_daily_summary_bulk(
     req: &mut Request,
     depot: &mut Depot,

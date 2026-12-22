@@ -8,6 +8,7 @@ mod fd_limit;
 mod identity;
 mod proxy;
 mod reconnect;
+mod system_events;
 #[cfg(test)]
 mod test_ca;
 
@@ -630,6 +631,21 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // -- System events --
+    let licence: Arc<dyn vms_core::licence::Licence> =
+        Arc::new(vms_core::licence::CommunityLicence);
+    let system_events = system_events::start(
+        cfg.events.settings(),
+        system_events::Sources {
+            media: media_manager.clone(),
+            cameras: camera_repo.clone(),
+            events: events_repo.clone(),
+            recording_dir: cfg.media.recording_dir.clone(),
+            licence: licence.clone(),
+        },
+    );
+    tracing::info!("System events ready");
+
     // -- Pipeline Executor --
     let pipeline_executor = PipelineExecutor::new(
         pipeline_run_repo.clone(),
@@ -643,6 +659,7 @@ async fn main() -> anyhow::Result<()> {
         Some(encryption_key),
         metrics.clone(),
     );
+    pipeline_executor.raise_system_events(system_events);
     tracing::info!("Pipeline executor ready");
 
     // -- Trigger Evaluator --
@@ -716,6 +733,8 @@ async fn main() -> anyhow::Result<()> {
         audit_compliance,
         custom_roles: Arc::new(vms_core::rbac::FixedRoles),
         trusted_proxies,
+        disk_low_percent: cfg.events.settings().disk_low_percent,
+        licence,
         auth_provider,
         coordinator_auth_provider,
         media_manager: media_manager.clone(),

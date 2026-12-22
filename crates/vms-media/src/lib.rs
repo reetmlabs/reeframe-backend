@@ -8,6 +8,7 @@
 //! never tears down live view.
 
 pub mod branch_drop;
+pub mod camera_status;
 pub mod engine;
 pub mod export;
 pub mod manager;
@@ -24,6 +25,7 @@ pub mod reeflow_restream;
 pub mod restream;
 pub mod ring_buffer;
 
+pub use camera_status::CameraStatus;
 pub use engine::running as reeflow_engine;
 pub use export::{export_range, has_video, video_info, ExportChunk, VideoInfo};
 pub use manager::{MediaConfig, MediaManager};

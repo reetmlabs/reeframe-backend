@@ -10,14 +10,14 @@ use crate::{
 
 /// Per-camera override of the global `[recordings] timezone`. `null` means
 /// "no override, inherit the global default."
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct CameraTimezoneDto {
     pub timezone: Option<String>,
 }
 
 /// `null` clears the override (falls back to the global default); omitting
 /// the field leaves the current override unchanged.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateCameraTimezoneBody {
     pub timezone: Option<Option<String>>,
 }
@@ -29,7 +29,7 @@ fn to_dto(camera: vms_db::entities::camera::Model) -> CameraTimezoneDto {
 }
 
 /// GET /cameras/{id}/timezone
-#[handler]
+#[endpoint]
 pub async fn get_camera_timezone(
     req: &mut Request,
     depot: &mut Depot,
@@ -45,7 +45,7 @@ pub async fn get_camera_timezone(
 }
 
 /// PATCH /cameras/{id}/timezone
-#[handler]
+#[endpoint(request_body = UpdateCameraTimezoneBody)]
 pub async fn update_camera_timezone(
     req: &mut Request,
     depot: &mut Depot,

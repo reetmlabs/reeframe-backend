@@ -175,7 +175,9 @@ Everything else has a default: the database (SQLite unless you point it at MySQL
 | Operator | live view, playback, export, acknowledge events, move PTZ cameras, run pipelines and read system health; no user or system administration |
 | Viewer | live view and playback only |
 
-Every endpoint checks the role and answers `403` when it isn't allowed. The activity log records who did what, when and from where (sign-ins, user, camera, recording, pipeline and settings changes, exports and more) for 90 days; Admins and Auditors read it with `GET /audit/events`. `GET /auth/me` lists the caller's permissions, and [docs/openapi.yaml](docs/openapi.yaml) has the full table and the error shapes, including the `pro_required` error a Pro feature answers with on Community.
+Every endpoint checks the role and answers `403` when it isn't allowed. The activity log records who did what, when and from where (sign-ins, user, camera, recording, pipeline and settings changes, exports and more) for 90 days; Admins and Auditors read it with `GET /audit/events`. `GET /auth/me` lists the caller's permissions.
+
+[docs/openapi.yaml](docs/openapi.yaml) describes the whole API: every endpoint with the permission it needs, its parameters, bodies and responses, the roles table, and the error shapes, including the `pro_required` error a Pro feature answers with on Community. It is generated from the code, and a test fails when it is out of date; after changing an endpoint, refresh it with `UPDATE_OPENAPI=1 cargo test -p vms-api --lib openapi`.
 
 ## Security
 

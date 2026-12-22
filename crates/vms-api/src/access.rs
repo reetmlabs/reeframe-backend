@@ -30,7 +30,7 @@ pub fn rule(method: &Method, path: &str) -> Rule {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let read_write = |read, write| Rule::Need(if get { read } else { write });
     match parts.as_slice() {
-        ["auth", "me" | "logout"] => Rule::SignedIn,
+        ["auth", "me" | "logout"] | ["system", "licence"] => Rule::SignedIn,
 
         ["users"] | ["roles", ..] => read_write(UsersRead, UsersManage),
         ["users", "{id}"] if *method == Method::DELETE => Rule::Need(UsersManage),
@@ -198,6 +198,7 @@ mod tests {
             (Method::GET, "system/settings", Rule::Need(SettingsRead)),
             (Method::GET, "system/health", Rule::Need(HealthRead)),
             (Method::GET, "system/logs", Rule::Need(HealthRead)),
+            (Method::GET, "system/licence", Rule::SignedIn),
             (Method::POST, "cameras/{id}/ptz", Rule::Need(PtzControl)),
             (
                 Method::POST,

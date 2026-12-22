@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Configuration for a `webhook`-typed source's `config` column.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, salvo::oapi::ToSchema)]
 struct WebhookSourceConfig {
     /// If set, inbound requests must send this value in the
     /// `X-Webhook-Secret` header. Omitted means no verification is applied.
@@ -65,7 +65,7 @@ mod tests {
 }
 
 /// POST /webhooks/{id}
-#[handler]
+#[endpoint]
 pub async fn receive_webhook(req: &mut Request, depot: &mut Depot) -> Result<(), ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let source_id = parse_id(req)?;

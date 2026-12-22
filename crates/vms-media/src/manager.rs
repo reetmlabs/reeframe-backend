@@ -515,6 +515,17 @@ impl MediaManager {
         self.reeflow.is_open(camera_id, StreamQuality::Main)
     }
 
+    /// How the camera's main stream is doing; the default when it was never
+    /// held.
+    pub fn camera_status(&self, camera_id: Uuid) -> crate::CameraStatus {
+        self.reeflow.statuses.get(camera_id)
+    }
+
+    /// The status of every camera whose main stream was ever held.
+    pub fn camera_statuses(&self) -> HashMap<Uuid, crate::CameraStatus> {
+        self.reeflow.statuses.all()
+    }
+
     /// Return the cameras whose main stream is open.
     pub fn running_cameras(&self) -> Vec<Uuid> {
         self.reeflow.main_cameras()

@@ -24,6 +24,7 @@ use crate::entities::destination::DestinationType;
 /// How serious a `ValidationIssue` is. `Error` should block a pipeline from
 /// being enabled; `Warning` should not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationSeverity {
     Error,
@@ -32,6 +33,7 @@ pub enum ValidationSeverity {
 
 /// What kind of problem a `ValidationIssue` describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationCategory {
     /// A required field for the node's type hasn't been set yet.
@@ -76,6 +78,7 @@ impl ValidationCategory {
 
 /// One problem found with a pipeline, naming which node (if any) it's about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct ValidationIssue {
     pub category: ValidationCategory,
     pub severity: ValidationSeverity,

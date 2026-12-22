@@ -13,6 +13,7 @@ use vms_db::repos::pipeline::{CreateNode, CreateTrigger, UpdateNode};
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
@@ -22,7 +23,7 @@ use crate::{
 /// `pipeline_triggers::CreateTriggerBody` because saving this node creates or
 /// updates the pipeline's single trigger row (see
 /// `PipelineRepo::upsert_node_trigger`).
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct NodeTriggerBody {
     pub config: TriggerConfig,
     pub source_id: Option<Uuid>,
@@ -35,7 +36,7 @@ fn default_trigger_enabled() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateNodeBody {
     pub node_type: NodeType,
     pub action_config: Option<ActionConfig>,
@@ -51,7 +52,7 @@ pub struct CreateNodeBody {
 
 /// All fields are optional; only supplied fields are updated. `node_type`
 /// cannot be changed after creation; see [`UpdateNode`]'s doc comment.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateNodeBody {
     pub action_config: Option<ActionConfig>,
     pub transport_config: Option<TransportConfig>,
@@ -67,12 +68,11 @@ pub struct UpdateNodeBody {
 // -- Handlers --
 
 /// POST /pipelines/{id}/nodes
-#[handler]
+#[endpoint(request_body = CreateNodeBody)]
 pub async fn create_node(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<PipelineNode>, ApiError> {
+) -> Result<Created<PipelineNode>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let pipeline_id = parse_id(req)?;
     let body: CreateNodeBody = parse_body(req).await?;
@@ -118,12 +118,11 @@ pub async fn create_node(
     }
 
     state.refresh_pipelines().await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(node))
+    Ok(Created(node))
 }
 
 /// GET /pipelines/{id}/nodes
-#[handler]
+#[endpoint]
 pub async fn list_nodes(
     req: &mut Request,
     depot: &mut Depot,
@@ -135,7 +134,7 @@ pub async fn list_nodes(
 }
 
 /// GET /pipelines/{id}/nodes/{node_id}
-#[handler]
+#[endpoint]
 pub async fn get_node(
     req: &mut Request,
     depot: &mut Depot,
@@ -154,7 +153,7 @@ pub async fn get_node(
 }
 
 /// PATCH /pipelines/{id}/nodes/{node_id}
-#[handler]
+#[endpoint(request_body = UpdateNodeBody)]
 pub async fn update_node(
     req: &mut Request,
     depot: &mut Depot,
@@ -214,12 +213,8 @@ pub async fn update_node(
 /// DELETE /pipelines/{id}/nodes/{node_id}
 ///
 /// Cascades to any edges referencing this node (see `PipelineRepo::delete_node`).
-#[handler]
-pub async fn delete_node(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_node(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (pipeline_id, node_id) = parse_pipeline_and_node_id(req)?;
 
@@ -234,8 +229,7 @@ pub async fn delete_node(
             .await?;
     }
     state.refresh_pipelines().await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Helpers --

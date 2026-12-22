@@ -21,7 +21,7 @@ use vms_core::{ResourceId, ResourceState};
 use crate::state::AppState;
 
 /// GET /metrics
-#[handler]
+#[endpoint(responses((status_code = 200, description = "Prometheus text exposition format")))]
 pub async fn scrape(depot: &mut Depot, res: &mut Response) {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
 

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// deleted camera cascades to remove just this row, never the formation
 /// itself or any other site's binding.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "tile_camera_bindings")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]

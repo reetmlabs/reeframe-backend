@@ -9,11 +9,12 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::Created,
     state::AppState,
 };
 
 /// A trigger left with an unresolved reference by a source delete/disable.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 struct AffectedTriggerDto {
     trigger_id: Uuid,
     pipeline_id: Uuid,
@@ -43,7 +44,7 @@ fn mask_config(mut config: serde_json::Value) -> serde_json::Value {
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct SourceDto {
     pub id: Uuid,
     pub name: String,
@@ -71,7 +72,7 @@ impl From<source::Model> for SourceDto {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateSourceBody {
     pub name: String,
     pub description: Option<String>,
@@ -82,7 +83,7 @@ pub struct CreateSourceBody {
 }
 
 /// All fields are optional; only supplied fields are updated.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateSourceBody {
     pub name: Option<String>,
     pub description: Option<String>,
@@ -94,7 +95,7 @@ pub struct UpdateSourceBody {
 // -- Handlers --
 
 /// GET /sources
-#[handler]
+#[endpoint]
 pub async fn list_sources(depot: &mut Depot) -> Result<Json<Vec<SourceDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let sources = state.source_repo.list().await?;
@@ -102,12 +103,11 @@ pub async fn list_sources(depot: &mut Depot) -> Result<Json<Vec<SourceDto>>, Api
 }
 
 /// POST /sources
-#[handler]
+#[endpoint(request_body = CreateSourceBody)]
 pub async fn create_source(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<SourceDto>, ApiError> {
+) -> Result<Created<SourceDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateSourceBody = parse_body(req).await?;
 
@@ -120,12 +120,11 @@ pub async fn create_source(
     };
 
     let source = state.source_repo.create(input).await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(SourceDto::from(source)))
+    Ok(Created(SourceDto::from(source)))
 }
 
 /// GET /sources/{id}
-#[handler]
+#[endpoint]
 pub async fn get_source(req: &mut Request, depot: &mut Depot) -> Result<Json<SourceDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
@@ -140,7 +139,7 @@ pub async fn get_source(req: &mut Request, depot: &mut Depot) -> Result<Json<Sou
 /// Response for `PATCH /sources/{id}`: the updated source, plus any
 /// triggers whose unresolved-reference status changed as a side effect of
 /// this update (only non-empty when `enabled` was flipped).
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 struct UpdateSourceResponse {
     #[serde(flatten)]
     source: SourceDto,
@@ -148,7 +147,7 @@ struct UpdateSourceResponse {
 }
 
 /// PATCH /sources/{id}
-#[handler]
+#[endpoint(request_body = UpdateSourceBody)]
 pub async fn update_source(
     req: &mut Request,
     depot: &mut Depot,
@@ -197,7 +196,7 @@ pub async fn update_source(
 }
 
 /// DELETE /sources/{id}
-#[handler]
+#[endpoint]
 pub async fn delete_source(
     req: &mut Request,
     depot: &mut Depot,

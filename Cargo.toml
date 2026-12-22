@@ -25,7 +25,7 @@ tokio-util = "0.7"
 futures    = "0.3"
 
 # Web framework (Salvo replaces axum)
-salvo = { version = "0.91", features = ["anyhow", "affix-state", "jwt-auth", "cors", "matched-path"] }
+salvo = { version = "0.91", features = ["anyhow", "affix-state", "jwt-auth", "cors", "matched-path", "oapi"] }
 
 # Database (SeaORM: SQLite, MySQL, PostgreSQL)
 sea-orm           = { version = "2.0.0-rc.37", features = [

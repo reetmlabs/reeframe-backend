@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 /// A named tile/grid layout, owned by one site and optionally shared to
 /// others via `profile_site_assignments`.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "tile_profiles")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]

@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 /// Where a camera's ring buffer keeps its frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub enum RingBufferMode {
     /// Frames are held in a `VecDeque` in process memory.
     Memory,
@@ -30,6 +31,7 @@ pub enum RingBufferMode {
 /// it belongs to, so the Resource Manager can fan-out correctly when a camera
 /// or source is referenced by multiple pipelines.
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub enum ResourceId {
     /// An external source adapter (MQTT, Home Assistant WebSocket, HTTP poller, etc.).
     Source(Uuid),
@@ -67,6 +69,7 @@ impl ResourceId {
 /// The Resource Manager will attempt a restart the next time a pipeline
 /// increments the reference count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub enum ResourceState {
     /// The resource is not running and holds no OS handles.
     Stopped,

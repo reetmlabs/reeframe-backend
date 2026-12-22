@@ -15,12 +15,13 @@ use vms_db::repos::pipeline::{CreateEdge, UpdateEdge};
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- Request bodies --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateEdgeBody {
     pub from_node_id: Uuid,
     pub to_node_id: Uuid,
@@ -29,7 +30,7 @@ pub struct CreateEdgeBody {
     pub edge_type: Option<EdgeType>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateEdgeBody {
     pub edge_type: EdgeType,
 }
@@ -37,12 +38,11 @@ pub struct UpdateEdgeBody {
 // -- Handlers --
 
 /// POST /pipelines/{id}/edges
-#[handler]
+#[endpoint(request_body = CreateEdgeBody)]
 pub async fn create_edge(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<PipelineEdge>, ApiError> {
+) -> Result<Created<PipelineEdge>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let pipeline_id = parse_id(req)?;
     let body: CreateEdgeBody = parse_body(req).await?;
@@ -60,12 +60,11 @@ pub async fn create_edge(
         .await?;
 
     state.refresh_pipelines().await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(edge))
+    Ok(Created(edge))
 }
 
 /// GET /pipelines/{id}/edges
-#[handler]
+#[endpoint]
 pub async fn list_edges(
     req: &mut Request,
     depot: &mut Depot,
@@ -77,7 +76,7 @@ pub async fn list_edges(
 }
 
 /// GET /pipelines/{id}/edges/{edge_id}
-#[handler]
+#[endpoint]
 pub async fn get_edge(
     req: &mut Request,
     depot: &mut Depot,
@@ -96,7 +95,7 @@ pub async fn get_edge(
 }
 
 /// PATCH /pipelines/{id}/edges/{edge_id}
-#[handler]
+#[endpoint(request_body = UpdateEdgeBody)]
 pub async fn update_edge(
     req: &mut Request,
     depot: &mut Depot,
@@ -122,20 +121,15 @@ pub async fn update_edge(
 }
 
 /// DELETE /pipelines/{id}/edges/{edge_id}
-#[handler]
-pub async fn delete_edge(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_edge(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (pipeline_id, edge_id) = parse_pipeline_and_edge_id(req)?;
 
     require_edge_in_pipeline(state, pipeline_id, edge_id).await?;
     state.pipeline_repo.delete_edge(edge_id).await?;
     state.refresh_pipelines().await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Helpers --

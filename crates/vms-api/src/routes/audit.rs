@@ -25,7 +25,7 @@ const DEFAULT_PAGE: u64 = 50;
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AuditEventDto {
     pub id: Uuid,
     pub occurred_at: chrono::DateTime<chrono::FixedOffset>,
@@ -70,7 +70,7 @@ impl From<audit_event::Model> for AuditEventDto {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AuditPageDto {
     /// Newest first.
     pub events: Vec<AuditEventDto>,
@@ -78,14 +78,14 @@ pub struct AuditPageDto {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AuditActionDto {
     pub name: &'static str,
     pub label: &'static str,
     pub target_type: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AuditSettingsDto {
     pub retention_days: u32,
     /// The longest retention this edition allows; longer answers
@@ -94,7 +94,7 @@ pub struct AuditSettingsDto {
     pub tamper_proof: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateAuditSettingsBody {
     pub retention_days: u64,
 }
@@ -102,7 +102,18 @@ pub struct UpdateAuditSettingsBody {
 // -- Handlers --
 
 /// GET /audit/events
-#[handler]
+#[endpoint(parameters(
+    ("from" = Option<String>, Query, description = "Entries at or after this time (RFC 3339)."),
+    ("to" = Option<String>, Query, description = "Entries before this time (RFC 3339)."),
+    ("user" = Option<String>, Query, description = "A user id, or a user name as the entry shows it."),
+    ("action" = Option<String>, Query, description = "One action name, or several separated by commas (see /audit/actions)."),
+    ("target_type" = Option<String>, Query, description = "Such as camera or user."),
+    ("target_id" = Option<String>, Query, description = "The target id."),
+    ("result" = Option<String>, Query, description = "success, denied or failed."),
+    ("q" = Option<String>, Query, description = "Text in the user name, action, target or client address, ignoring case; also matches action labels."),
+    ("cursor" = Option<String>, Query, description = "The next_cursor of the previous page."),
+    ("limit" = Option<u32>, Query, description = "Page size, 1 to 200 (default 50)."),
+))]
 pub async fn list_events(
     req: &mut Request,
     depot: &mut Depot,
@@ -117,7 +128,7 @@ pub async fn list_events(
 }
 
 /// GET /audit/actions
-#[handler]
+#[endpoint]
 pub async fn list_actions() -> Json<Vec<AuditActionDto>> {
     Json(
         ACTIONS
@@ -132,7 +143,7 @@ pub async fn list_actions() -> Json<Vec<AuditActionDto>> {
 }
 
 /// GET /audit/settings
-#[handler]
+#[endpoint]
 pub async fn get_settings(depot: &mut Depot) -> Result<Json<AuditSettingsDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     Ok(Json(settings(state).await?))
@@ -141,7 +152,7 @@ pub async fn get_settings(depot: &mut Depot) -> Result<Json<AuditSettingsDto>, A
 /// PATCH /audit/settings
 ///
 /// A retention past the edition's limit answers `pro_required`.
-#[handler]
+#[endpoint(request_body = UpdateAuditSettingsBody)]
 pub async fn update_settings(
     req: &mut Request,
     depot: &mut Depot,
@@ -158,26 +169,68 @@ pub async fn update_settings(
 }
 
 /// POST /audit/export (Pro), with an [`AuditExportRequest`]
-#[handler]
-pub async fn export(
-    req: &mut Request,
-    depot: &mut Depot,
-) -> Result<Json<serde_json::Value>, ApiError> {
+///
+/// The matching entries as a file download: CSV, or a JSON array of entries
+/// shaped like those of `GET /audit/events`. Community answers 403
+/// `pro_required` with feature `audit.export`.
+#[endpoint(request_body = AuditExportRequest)]
+pub async fn export(req: &mut Request, depot: &mut Depot) -> Result<ExportFile, ApiError> {
     let body: AuditExportRequest = parse_body(req).await?;
     body.check().map_err(config_or_pro_error)?;
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
-    Ok(Json(state.audit_compliance.export(&body).await?))
+    Ok(ExportFile(state.audit_compliance.export(&body).await?))
+}
+
+/// The export as a download.
+pub struct ExportFile(pub vms_core::audit::AuditExportFile);
+
+impl Scribe for ExportFile {
+    fn render(self, res: &mut Response) {
+        let file = self.0;
+        // The name comes from the Pro build, but keep it a plain header value.
+        let name: String = file
+            .file_name
+            .chars()
+            .filter(|c| c.is_ascii_graphic() && *c != '"' && *c != '\\')
+            .collect();
+        let _ = res.add_header(
+            salvo::http::header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+            true,
+        );
+        let _ = res.add_header(salvo::http::header::CONTENT_TYPE, file.content_type, true);
+        let _ = res.write_body(file.body);
+    }
+}
+
+impl salvo::oapi::EndpointOutRegister for ExportFile {
+    fn register(components: &mut salvo::oapi::Components, operation: &mut salvo::oapi::Operation) {
+        use salvo::oapi::{BasicType, Content, Object, Response, ToSchema};
+        let entries = Vec::<AuditEventDto>::to_schema(components);
+        let response = Response::new("The export file, as an attachment")
+            .add_content(
+                "text/csv",
+                Content::new(Object::with_type(BasicType::String)),
+            )
+            .add_content("application/json", Content::new(entries));
+        operation.responses.insert("200", response);
+    }
 }
 
 /// GET /audit/reports (Pro)
-#[handler]
-pub async fn reports(depot: &mut Depot) -> Result<Json<serde_json::Value>, ApiError> {
+///
+/// Community answers 403 `pro_required` with feature
+/// `audit.compliance_reports`.
+#[endpoint]
+pub async fn reports(
+    depot: &mut Depot,
+) -> Result<Json<vms_core::audit::ComplianceReports>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     Ok(Json(state.audit_compliance.reports().await?))
 }
 
 /// POST /audit/redactions (Pro), with a [`RedactionRequest`]
-#[handler]
+#[endpoint(request_body = RedactionRequest)]
 pub async fn redact(
     req: &mut Request,
     depot: &mut Depot,

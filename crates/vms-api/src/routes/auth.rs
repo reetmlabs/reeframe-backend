@@ -15,6 +15,7 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, ApiError},
+    reply::NoContent,
     state::AppState,
 };
 
@@ -31,7 +32,7 @@ const INVALID_CREDENTIALS: &str = "invalid username or password";
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct UserDto {
     pub id: Uuid,
     pub username: String,
@@ -55,7 +56,7 @@ impl From<user::Model> for UserDto {
 }
 
 /// `GET /auth/me`: the user and what their role may do.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct MeDto {
     #[serde(flatten)]
     pub user: UserDto,
@@ -63,31 +64,31 @@ pub struct MeDto {
     pub permissions: Vec<&'static str>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AuthResponse {
     pub access_token: String,
     pub refresh_token: String,
     pub user: UserDto,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct SetupBody {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct LoginBody {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct RefreshBody {
     pub refresh_token: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct AccessTokenResponse {
     pub access_token: String,
 }
@@ -97,7 +98,7 @@ pub struct AccessTokenResponse {
 /// POST /auth/setup
 ///
 /// Creates the first admin user. Returns `409` once any user exists.
-#[handler]
+#[endpoint(request_body = SetupBody)]
 pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResponse>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: SetupBody = parse_body(req).await?;
@@ -144,7 +145,7 @@ pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
 }
 
 /// POST /auth/login
-#[handler]
+#[endpoint(request_body = LoginBody)]
 pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResponse>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: LoginBody = parse_body(req).await?;
@@ -190,9 +191,9 @@ pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
 ///
 /// Tokens are stateless, so this only records the sign-out in the activity
 /// log (the audit middleware does) and the app discards its tokens.
-#[handler]
-pub async fn logout(res: &mut Response) {
-    res.status_code(StatusCode::NO_CONTENT);
+#[endpoint]
+pub async fn logout() -> NoContent {
+    NoContent
 }
 
 /// Records a sign-in or setup attempt for `username`, which `user` is when it
@@ -230,7 +231,7 @@ async fn record_auth(
 ///
 /// Exchanges a refresh token for a new access token. The refresh token itself
 /// is not rotated.
-#[handler]
+#[endpoint(request_body = RefreshBody)]
 pub async fn refresh(
     req: &mut Request,
     depot: &mut Depot,
@@ -261,7 +262,7 @@ pub async fn refresh(
 /// The caller's own identity, from the validated access token, with the
 /// permissions of their role. Requires the auth middleware to have run, since
 /// it injects the [`AuthClaims`] read here.
-#[handler]
+#[endpoint]
 pub async fn me(depot: &mut Depot) -> Result<Json<MeDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let claims = depot

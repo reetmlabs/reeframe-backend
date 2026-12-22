@@ -123,7 +123,10 @@ impl AuditRepo {
                 .map(|m| {
                     m.map(|(e, cam)| match cam {
                         Some(cam) => format!("{}: {}", cam.name, e.event_type),
-                        None => e.event_type,
+                        None => match e.subject_name {
+                            Some(name) => format!("{name}: {}", e.event_type),
+                            None => e.event_type,
+                        },
                     })
                 }),
             _ => return None,

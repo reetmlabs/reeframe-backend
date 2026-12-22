@@ -104,6 +104,7 @@ pub fn find_action(name: &str) -> Option<&'static AuditAction> {
 /// What `POST /audit/export` takes: the filters of `GET /audit/events`, all
 /// optional, and the file format.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AuditExportRequest {
     pub from: Option<chrono::DateTime<chrono::FixedOffset>>,
@@ -124,6 +125,7 @@ pub struct AuditExportRequest {
 
 /// The file an activity log export produces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ExportFormat {
     #[default]
@@ -133,6 +135,7 @@ pub enum ExportFormat {
 
 /// What `POST /audit/redactions` takes: the entries whose details to redact.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RedactionRequest {
     pub event_ids: Vec<uuid::Uuid>,
@@ -171,10 +174,41 @@ impl RedactionRequest {
     }
 }
 
+/// An activity log export, sent as a file download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditExportFile {
+    /// Such as `activity-log-2026-12-01.csv`.
+    pub file_name: String,
+    /// `text/csv`, or `application/json` for a JSON array of entries shaped
+    /// like those of `GET /audit/events`.
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// The compliance reports the Pro build generated.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
+pub struct ComplianceReports {
+    /// Newest first.
+    pub reports: Vec<ComplianceReport>,
+}
+
+/// One compliance report over a period of the activity log.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
+pub struct ComplianceReport {
+    pub id: String,
+    pub title: String,
+    pub from: chrono::DateTime<chrono::Utc>,
+    pub to: chrono::DateTime<chrono::Utc>,
+    pub generated_at: chrono::DateTime<chrono::Utc>,
+    /// Where to download it, relative to the API.
+    pub download_url: String,
+}
+
 /// The activity log features the Pro build provides. Community's
 /// [`CommunityAudit`] keeps the fixed retention and refuses the rest with
-/// the `pro_required` error. Request and response bodies are left to the
-/// implementation.
+/// the `pro_required` error.
 #[async_trait]
 pub trait AuditCompliance: Send + Sync {
     /// The longest retention allowed, in days.
@@ -183,9 +217,9 @@ pub trait AuditCompliance: Send + Sync {
     /// Whether entries are stored so they can't be changed unnoticed.
     fn tamper_proof(&self) -> bool;
 
-    async fn export(&self, request: &AuditExportRequest) -> Result<serde_json::Value, VmsError>;
+    async fn export(&self, request: &AuditExportRequest) -> Result<AuditExportFile, VmsError>;
 
-    async fn reports(&self) -> Result<serde_json::Value, VmsError>;
+    async fn reports(&self) -> Result<ComplianceReports, VmsError>;
 
     async fn redact(&self, request: &RedactionRequest) -> Result<serde_json::Value, VmsError>;
 }
@@ -203,11 +237,11 @@ impl AuditCompliance for CommunityAudit {
         false
     }
 
-    async fn export(&self, _request: &AuditExportRequest) -> Result<serde_json::Value, VmsError> {
+    async fn export(&self, _request: &AuditExportRequest) -> Result<AuditExportFile, VmsError> {
         Err(pro::AUDIT_EXPORT.error())
     }
 
-    async fn reports(&self) -> Result<serde_json::Value, VmsError> {
+    async fn reports(&self) -> Result<ComplianceReports, VmsError> {
         Err(pro::AUDIT_REPORTS.error())
     }
 
@@ -249,15 +283,16 @@ mod tests {
         let c = CommunityAudit;
         for (result, feature) in [
             (
-                c.export(&AuditExportRequest::default()).await,
+                c.export(&AuditExportRequest::default()).await.map(|_| ()),
                 "audit.export",
             ),
-            (c.reports().await, "audit.compliance_reports"),
+            (c.reports().await.map(|_| ()), "audit.compliance_reports"),
             (
                 c.redact(&RedactionRequest {
                     event_ids: vec![uuid::Uuid::new_v4()],
                 })
-                .await,
+                .await
+                .map(|_| ()),
                 "audit.redaction",
             ),
         ] {

@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use vms_core::VmsError;
 
+use crate::camera_status::CameraStatuses;
 use crate::motion::MotionMode;
 use crate::reeflow_recording::{Codecs, Disk};
 use crate::restream::{advertised_host_port, primary_ip, restream_path, StreamQuality};
@@ -37,6 +38,9 @@ pub(crate) enum Use {
 /// next keyframe, the same as the recorder's own per-camera bound.
 const RING_QUEUE_BYTES: u64 = 16 << 20;
 
+/// What the frame-rate meter's tap may have waiting.
+const METER_QUEUE_BYTES: u64 = 1 << 20;
+
 /// One open camera stream.
 struct Open {
     url: String,
@@ -45,6 +49,8 @@ struct Open {
     /// Keeps the camera connected while a use other than [`Use::Live`]
     /// needs it; live viewers keep it connected themselves.
     hold: Option<reeflow::Hold>,
+    /// Measures the main stream's frame rate and bitrate while it is held.
+    meter: Option<Tap>,
     /// The codec of the stream's video, once it sent some.
     codec: watch::Sender<Option<String>>,
     recorder: Option<Recording>,
@@ -94,6 +100,8 @@ pub(crate) struct ReeflowMedia {
     event_tx: mpsc::UnboundedSender<vms_core::event::Event>,
     /// Restream paths the RTSP server serves now.
     served: Arc<Mutex<HashSet<String>>>,
+    /// How each camera's main stream is doing.
+    pub(crate) statuses: Arc<CameraStatuses>,
 }
 
 impl ReeflowMedia {
@@ -168,6 +176,7 @@ impl ReeflowMedia {
             disk,
             event_tx,
             served,
+            statuses: Arc::default(),
         })
     }
 
@@ -194,6 +203,10 @@ impl ReeflowMedia {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::error!(camera_id = %camera_id, ?quality, error = %e, "reeflow can't open the stream");
+                        if quality == StreamQuality::Main {
+                            self.statuses
+                                .error(camera_id, &e.to_string(), chrono::Utc::now());
+                        }
                         return;
                     }
                 }
@@ -204,6 +217,7 @@ impl ReeflowMedia {
             stream: Arc::new(stream),
             uses: HashSet::from([what]),
             hold: None,
+            meter: None,
             codec: watch::Sender::new(None),
             recorder: None,
             ring: None,
@@ -221,7 +235,11 @@ impl ReeflowMedia {
     fn sync_hold(&self, camera_id: Uuid, quality: StreamQuality, o: &mut Open) {
         let wanted = o.uses.iter().any(|u| *u != Use::Live);
         if !wanted {
-            o.hold = None;
+            if o.hold.take().is_some() && quality == StreamQuality::Main {
+                o.meter = None;
+                self.statuses.drop_meter(camera_id);
+                self.statuses.closed(camera_id);
+            }
             return;
         }
         if o.hold.is_some() {
@@ -231,8 +249,12 @@ impl ReeflowMedia {
         let codecs = (quality == StreamQuality::Main).then(|| self.codecs.clone());
         let live_tx = (quality == StreamQuality::Main).then(|| self.live_tx.clone());
         let reported = AtomicBool::new(false);
+        let statuses = (quality == StreamQuality::Main).then(|| self.statuses.clone());
         let hold = o.stream.hold(self.stall_timeout, move |state| match state {
             HoldState::Live { codec: name } => {
+                if let Some(s) = &statuses {
+                    s.live(camera_id);
+                }
                 codec.send_replace(Some(name.clone()));
                 if let Some(codecs) = &codecs {
                     codecs.lock().unwrap().insert(camera_id, name);
@@ -245,16 +267,38 @@ impl ReeflowMedia {
                 }
             }
             HoldState::Down { reason } => {
+                if let Some(s) = &statuses {
+                    s.down(camera_id, &reason, chrono::Utc::now());
+                }
                 tracing::warn!(camera_id = %camera_id, ?quality, reason, "Camera stream not available");
             }
             HoldState::Connecting => {}
         });
+        if quality == StreamQuality::Main {
+            o.meter = self.meter(camera_id, &o.stream);
+        }
         match hold {
             Ok(h) => o.hold = Some(h),
             Err(e) => {
                 tracing::error!(camera_id = %camera_id, ?quality, error = %e, "reeflow can't hold the stream")
             }
         }
+    }
+
+    /// A tap that counts the stream's frames and bytes. Its queue is small:
+    /// counting is quick, and a dropped unit only lowers the measured rate.
+    fn meter(&self, camera_id: Uuid, stream: &Stream) -> Option<Tap> {
+        let meter = self.statuses.meter(camera_id);
+        stream
+            .tap(METER_QUEUE_BYTES, move |item| {
+                if let TapItem::Frame(frame) = item {
+                    meter.frame(frame.data.len());
+                }
+            })
+            .inspect_err(|e| {
+                tracing::warn!(camera_id = %camera_id, error = %e, "reeflow can't measure the stream")
+            })
+            .ok()
     }
 
     /// Removes `what` from the camera stream's uses, and closes the stream
@@ -291,8 +335,11 @@ impl ReeflowMedia {
         o.thumbnails = None;
         self.unpublish(camera_id, quality);
         o.hold = None;
+        o.meter = None;
         if quality == StreamQuality::Main {
+            self.statuses.drop_meter(camera_id);
             self.codecs.lock().unwrap().remove(&camera_id);
+            self.statuses.closed(camera_id);
         }
         drop(o);
         tracing::info!(camera_id = %camera_id, ?quality, "reeflow stream closed");

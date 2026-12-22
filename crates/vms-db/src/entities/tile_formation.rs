@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// assigned to. Which camera (if any) fills the slot for a given site lives in
 /// `tile_camera_bindings`, keyed separately per site.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "tile_formations")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]

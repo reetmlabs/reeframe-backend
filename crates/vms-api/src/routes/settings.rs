@@ -15,7 +15,7 @@ use crate::{
 
 // -- Response DTO --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct SettingDto {
     pub key: &'static str,
     /// `None` if the setting is sensitive and write-only (currently
@@ -48,7 +48,7 @@ fn to_dto(meta: &'static SettingMeta, row: Option<setting::Model>) -> SettingDto
 // -- Handlers --
 
 /// GET /system/settings
-#[handler]
+#[endpoint]
 pub async fn list_settings(depot: &mut Depot) -> Result<Json<Vec<SettingDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let mut out = Vec::with_capacity(KNOWN_SETTINGS.len());
@@ -66,7 +66,7 @@ pub async fn list_settings(depot: &mut Depot) -> Result<Json<Vec<SettingDto>>, A
 /// request before anything is written. Hot keys (currently the two
 /// `recordings.*` retention settings) take effect immediately; every other key
 /// is persisted with `pending_restart: true`.
-#[handler]
+#[endpoint(request_body = std::collections::HashMap<String, serde_json::Value>)]
 pub async fn update_settings(
     req: &mut Request,
     depot: &mut Depot,
@@ -120,7 +120,7 @@ pub async fn update_settings(
 /// existing file is backed up (`<path>.bak-<timestamp>`), the upload replaces
 /// it, and every known setting from the upload is synced into the `settings`
 /// table the same way `PATCH /system/settings` does it.
-#[handler]
+#[endpoint]
 pub async fn upload_config_file(
     req: &mut Request,
     depot: &mut Depot,

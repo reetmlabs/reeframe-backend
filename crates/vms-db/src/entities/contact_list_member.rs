@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Junction table linking contacts to contact lists.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "contact_list_members")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]

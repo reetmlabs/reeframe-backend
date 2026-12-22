@@ -37,6 +37,7 @@ pub type NodeId = Uuid;
 
 /// Discriminator that determines how the executor processes a pipeline node.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeType {
     /// The pipeline entry point, always the single parentless node.
@@ -80,6 +81,7 @@ impl NodeType {
 
 /// The label attached to an edge that determines routing for [`NodeType::Condition`] nodes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeType {
     /// Standard edge, used for all non-condition routing.
@@ -110,6 +112,7 @@ impl EdgeType {
 /// depends on [`node_type`](PipelineNode::node_type).  The compiler checks
 /// that required fields are present for each type via [`PipelineDag::compile`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct PipelineNode {
     /// Unique identifier for this node within the pipeline.
     pub id: NodeId,
@@ -140,6 +143,7 @@ pub struct PipelineNode {
 
 /// A raw pipeline edge row loaded from the database before compilation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct PipelineEdge {
     /// Unique identifier for this edge.
     pub id: Uuid,
@@ -155,6 +159,7 @@ pub struct PipelineEdge {
 
 /// A trigger definition belonging to a pipeline, loaded from `pipeline_triggers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct PipelineTrigger {
     /// Unique identifier for this trigger row.
     pub id: Uuid,
@@ -184,6 +189,7 @@ pub struct PipelineTrigger {
 
 /// Camera resource requirements for one pipeline, loaded from `pipeline_camera_refs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct PipelineCameraRef {
     pub camera_id: Uuid,
     /// Pipeline has an `extract_clip` node, so it needs the ring-buffer appsink branch.

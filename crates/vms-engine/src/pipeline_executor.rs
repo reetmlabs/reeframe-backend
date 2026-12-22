@@ -60,7 +60,11 @@ pub struct PipelineExecutor {
     /// report from the transport and removed when the transfer ends.
     progress_map: Arc<DashMap<ProgressKey, TransferProgress>>,
     metrics: Arc<Metrics>,
+    /// Gets a `pipeline_run_failed` event for each failed run.
+    system_events: Arc<std::sync::OnceLock<SystemEventSender>>,
 }
+
+type SystemEventSender = mpsc::UnboundedSender<vms_core::system_event::SystemEvent>;
 
 impl PipelineExecutor {
     pub fn new(
@@ -81,7 +85,13 @@ impl PipelineExecutor {
             encryption_key,
             progress_map: Arc::new(DashMap::new()),
             metrics,
+            system_events: Arc::default(),
         })
+    }
+
+    /// Sends a `pipeline_run_failed` event to `tx` for each failed run.
+    pub fn raise_system_events(&self, tx: SystemEventSender) {
+        let _ = self.system_events.set(tx);
     }
 
     /// Returns the shared progress map for use by the API layer.
@@ -159,6 +169,14 @@ impl PipelineExecutor {
                     .finish_run(run_id, RunStatus::Failed, Some(e.to_string()))
                     .await?;
                 self.metrics.record_pipeline_run("failed");
+                if let Some(tx) = self.system_events.get() {
+                    let _ = tx.send(crate::system_events::pipeline_run_failed(
+                        pipeline.id,
+                        &pipeline.name,
+                        run_id,
+                        &e.to_string(),
+                    ));
+                }
                 tracing::info!(
                     %run_id,
                     pipeline_id = %pipeline.id,
