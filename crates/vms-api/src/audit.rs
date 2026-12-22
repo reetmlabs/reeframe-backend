@@ -8,7 +8,9 @@
 //! of the fields a request sent, and for users the new role, enabled state
 //! and user name, which hold no secrets.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use salvo::http::{Method, ResBody};
 use salvo::prelude::*;
@@ -36,6 +38,10 @@ pub fn action_for(
         ["users", "{id}", "api-keys"] if post => ("api_key.create", None),
         ["users", "{id}", "api-keys", "{key_id}"] if delete => ("api_key.delete", Some("key_id")),
 
+        ["roles"] if post => ("role.create", None),
+        ["roles", "{id}"] if patch => ("role.update", Some("id")),
+        ["roles", "{id}"] if delete => ("role.delete", Some("id")),
+
         ["cameras"] if post => ("camera.create", None),
         ["cameras", "{id}"] if patch => ("camera.update", Some("id")),
         ["cameras", "{id}"] if delete => ("camera.delete", Some("id")),
@@ -43,6 +49,13 @@ pub fn action_for(
         ["cameras", "{id}", "recording", "start"] if post => ("recording.start", Some("id")),
         ["cameras", "{id}", "recording", "stop"] if post => ("recording.stop", Some("id")),
         ["cameras", "{id}", "retention-policy"] if patch => ("retention.update", Some("id")),
+        ["cameras", "{id}", "ptz"] if post => ("ptz.move", Some("id")),
+
+        ["events", "acknowledge"] if post => ("event.acknowledge", None),
+        ["events", "{id}", "acknowledge"] if post => ("event.acknowledge", Some("id")),
+
+        ["cameras", "{id}", "restream", "start"] if post => ("live.view", Some("id")),
+        ["cameras", "{id}", "playback"] if get => ("playback.view", Some("id")),
 
         ["recordings", "export"] if post => ("recording.export", None),
         ["export-jobs", "{id}", "download"] if get => ("export.download", Some("id")),
@@ -87,12 +100,51 @@ pub fn outcome(status: StatusCode) -> AuditOutcome {
     }
 }
 
-/// The client's IP address, as the connection gives it.
+/// The client's IP address: the one [`ClientAddrMiddleware`] found behind a
+/// trusted proxy, else the connection's peer.
 pub fn client_addr(req: &Request) -> Option<String> {
+    if let Some(ClientAddr(ip)) = req.extensions().get::<ClientAddr>() {
+        return Some(ip.to_string());
+    }
+    peer_ip(req).map(|ip| ip.to_string())
+}
+
+fn peer_ip(req: &Request) -> Option<std::net::IpAddr> {
     req.remote_addr()
         .clone()
         .into_std()
-        .map(|a| a.ip().to_canonical().to_string())
+        .map(|a| a.ip().to_canonical())
+}
+
+/// The client's address behind a trusted proxy, in the request's extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientAddr(pub std::net::IpAddr);
+
+/// Takes the client's address from `Forwarded` or `X-Forwarded-For` when
+/// the peer is one of the trusted proxies, for everything that logs or
+/// checks where a request came from.
+pub struct ClientAddrMiddleware(pub Arc<vms_core::net::TrustedProxies>);
+
+#[async_trait]
+impl Handler for ClientAddrMiddleware {
+    async fn handle(
+        &self,
+        req: &mut Request,
+        _depot: &mut Depot,
+        _res: &mut Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        if self.0.is_empty() {
+            return;
+        }
+        let Some(peer) = peer_ip(req) else {
+            return;
+        };
+        let forwarded = req.header::<String>("forwarded");
+        let xff = req.header::<String>("x-forwarded-for");
+        let client = self.0.client_ip(peer, forwarded.as_deref(), xff.as_deref());
+        req.extensions_mut().insert(ClientAddr(client));
+    }
 }
 
 /// An entry for `action` by `claims` from `req`.
@@ -114,6 +166,7 @@ pub fn entry(
         action: action.name.to_owned(),
         resource_type: action.target_type.to_owned(),
         resource_id: target_id,
+        resource_name: None,
         outcome,
         metadata: detail,
     }
@@ -132,8 +185,56 @@ pub async fn write(sink: &dyn AuditSink, entry: AuditEntry) {
 #[derive(Clone)]
 pub struct Recorder(pub Arc<dyn AuditSink>);
 
+/// How long a viewing session lasts without a request: within it, more
+/// live or playback requests of one user and camera make no new entry.
+pub const VIEWING_IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// Live and playback viewing sessions over HTTP, so the activity log has one
+/// entry per session instead of one per request or segment.
+#[derive(Default)]
+pub struct ViewingSessions {
+    last: Mutex<HashMap<(uuid::Uuid, &'static str, String), Instant>>,
+}
+
+impl ViewingSessions {
+    /// Notes a request; true when it starts a new session.
+    pub fn begin(&self, user: uuid::Uuid, action: &'static str, target: &str) -> bool {
+        self.begin_at(user, action, target, Instant::now())
+    }
+
+    fn begin_at(&self, user: uuid::Uuid, action: &'static str, target: &str, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.len() > 10_000 {
+            last.retain(|_, t| now.duration_since(*t) < VIEWING_IDLE);
+        }
+        let previous = last.insert((user, action, target.to_owned()), now);
+        previous.is_none_or(|t| now.duration_since(t) >= VIEWING_IDLE)
+    }
+
+    /// Whether `user` has a session of `action` going, which this request
+    /// then keeps going.
+    pub fn continues(&self, user: uuid::Uuid, action: &'static str) -> bool {
+        self.continues_at(user, action, Instant::now())
+    }
+
+    fn continues_at(&self, user: uuid::Uuid, action: &'static str, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut going = false;
+        for ((u, a, _), t) in last.iter_mut() {
+            if *u == user && *a == action && now.duration_since(*t) < VIEWING_IDLE {
+                *t = now;
+                going = true;
+            }
+        }
+        going
+    }
+}
+
 /// Records the requests [`action_for`] names, after they ran.
-pub struct AuditMiddleware;
+#[derive(Default)]
+pub struct AuditMiddleware {
+    viewing: ViewingSessions,
+}
 
 #[async_trait]
 impl Handler for AuditMiddleware {
@@ -145,12 +246,25 @@ impl Handler for AuditMiddleware {
         ctrl: &mut FlowCtrl,
     ) {
         let found = action_for(req.method(), req.matched_path());
+        // A deleted target can't be looked up afterwards, so its name is
+        // taken before the request runs.
+        let name_before = match (&found, depot.obtain::<crate::state::AppState>()) {
+            (Some((action, Some(param))), Ok(state)) if *req.method() == Method::DELETE => {
+                match req.param::<String>(param) {
+                    Some(id) => state.audit_repo.target_name(action.target_type, &id).await,
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         ctrl.call_next(req, depot, res).await;
         let Some((action, param)) = found else {
             return;
         };
-        if action.name == "clip.download" && !from_start(req) {
-            // Players fetch a clip in ranges; only the first counts.
+        let claims = depot.obtain::<AuthClaims>().ok().cloned();
+        let status = res.status_code.unwrap_or(StatusCode::OK);
+        let outcome = outcome(status);
+        if outcome == AuditOutcome::Success && !self.new_viewing(action.name, &claims, req) {
             return;
         }
         let sink = match depot.obtain::<Recorder>() {
@@ -160,9 +274,6 @@ impl Handler for AuditMiddleware {
                 Err(_) => return,
             },
         };
-        let claims = depot.obtain::<AuthClaims>().ok().cloned();
-        let status = res.status_code.unwrap_or(StatusCode::OK);
-        let outcome = outcome(status);
         let response = response_json(res);
         let target_id = match param {
             Some(p) => req.param::<String>(p),
@@ -187,8 +298,30 @@ impl Handler for AuditMiddleware {
                 detail["reason"] = reason.into();
             }
         }
-        let entry = entry(action, claims.as_ref(), req, target_id, outcome, detail);
+        let mut entry = entry(action, claims.as_ref(), req, target_id, outcome, detail);
+        entry.resource_name = response_name(response.as_ref()).or(name_before);
         write(sink.as_ref(), entry).await;
+    }
+}
+
+impl AuditMiddleware {
+    /// Whether a successful request is worth an entry: always, except live
+    /// and playback within a viewing session, and clip ranges past the first
+    /// or during playback.
+    fn new_viewing(&self, action: &str, claims: &Option<AuthClaims>, req: &Request) -> bool {
+        let user = claims.as_ref().map(|c| c.user_id);
+        let target = req.param::<String>("id").unwrap_or_default();
+        match (action, user) {
+            ("clip.download", _) if !from_start(req) => false,
+            ("clip.download", Some(u)) => !self.viewing.continues(u, "playback.view"),
+            ("live.view", Some(u)) => {
+                let quality = req.query::<String>("quality").unwrap_or_default();
+                self.viewing
+                    .begin(u, "live.view", &format!("{target}/{quality}"))
+            }
+            ("playback.view", Some(u)) => self.viewing.begin(u, "playback.view", &target),
+            _ => true,
+        }
     }
 }
 
@@ -198,6 +331,15 @@ fn from_start(req: &Request) -> bool {
         None => true,
         Some(range) => range.trim().starts_with("bytes=0-"),
     }
+}
+
+/// The name a response gives its object, such as a created camera's.
+fn response_name(response: Option<&serde_json::Value>) -> Option<String> {
+    let r = response?;
+    r.get("name")
+        .or_else(|| r.get("username"))
+        .and_then(|n| n.as_str())
+        .map(str::to_owned)
 }
 
 /// The response's JSON body, when it has one.
@@ -210,11 +352,24 @@ fn response_json(res: &Response) -> Option<serde_json::Value> {
 
 /// What a request changed, without values that could be secret: the names
 /// of the fields or settings it sent, and only whitelisted values (a user's
-/// role, enabled state and name, the activity log's retention).
+/// role, enabled state and name, the activity log's retention, the events
+/// an acknowledgement names).
 async fn request_detail(action: &str, req: &mut Request) -> serde_json::Value {
     let mut detail = serde_json::json!({});
     if action == "settings.import" {
         return detail;
+    }
+    // Viewing entries say what was watched: the quality asked for, or where
+    // playback started.
+    for key in ["quality", "at"] {
+        if let Some(v) = req.query::<String>(key) {
+            if matches!(
+                (action, key),
+                ("live.view", "quality") | ("playback.view", "at")
+            ) {
+                detail[key] = v.into();
+            }
+        }
     }
     let Ok(bytes) = req.payload().await else {
         return detail;
@@ -226,6 +381,11 @@ async fn request_detail(action: &str, req: &mut Request) -> serde_json::Value {
     let mut fields: Vec<&String> = body.keys().collect();
     fields.sort();
     detail["fields"] = serde_json::json!(fields);
+    if action == "event.acknowledge" {
+        if let Some(ids) = body.get("event_ids") {
+            detail["event_ids"] = ids.clone();
+        }
+    }
     if action.starts_with("user.") || action == "audit.settings_update" {
         for key in ["role", "enabled", "username", "retention_days"] {
             if let Some(v) = body.get(key) {
@@ -255,6 +415,17 @@ mod tests {
                 Some(("api_key.delete", Some("key_id"))),
             ),
             (Method::POST, "cameras", Some(("camera.create", None))),
+            (
+                Method::POST,
+                "events/{id}/acknowledge",
+                Some(("event.acknowledge", Some("id"))),
+            ),
+            (
+                Method::POST,
+                "events/acknowledge",
+                Some(("event.acknowledge", None)),
+            ),
+            (Method::GET, "events", None),
             (
                 Method::POST,
                 "cameras/{id}/recording/stop",
@@ -298,6 +469,64 @@ mod tests {
             let found = action_for(&method, path).map(|(a, p)| (a.name, p));
             assert_eq!(found, expected, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn viewing_makes_one_entry_per_session() {
+        let v = ViewingSessions::default();
+        let (alice, bob) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let t0 = Instant::now();
+        let later = |secs| t0 + Duration::from_secs(secs);
+        assert!(v.begin_at(alice, "playback.view", "cam1", t0));
+        assert!(!v.begin_at(alice, "playback.view", "cam1", later(60)));
+        assert!(v.begin_at(alice, "playback.view", "cam2", later(60)));
+        assert!(v.begin_at(bob, "playback.view", "cam1", later(60)));
+        assert!(v.begin_at(alice, "live.view", "cam1", later(60)));
+        // Clip segments during playback keep it going without entries.
+        assert!(v.continues_at(alice, "playback.view", later(500)));
+        assert!(!v.begin_at(alice, "playback.view", "cam1", later(1000)));
+        // Idle long enough, it's a new session.
+        assert!(v.begin_at(alice, "playback.view", "cam1", later(1000 + 601)));
+        assert!(!v.continues_at(bob, "playback.view", later(5000)));
+    }
+
+    #[tokio::test]
+    async fn the_client_is_taken_from_forwarding_headers_of_trusted_proxies_only() {
+        use salvo::test::{ResponseExt, TestClient};
+
+        #[handler]
+        async fn echo(req: &mut Request, res: &mut Response) {
+            res.render(client_addr(req).unwrap_or_default());
+        }
+        /// The test client has no peer; this one connects from loopback.
+        #[handler]
+        async fn from_loopback(req: &mut Request) {
+            let peer: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+            *req.remote_addr_mut() = peer.into();
+        }
+        let proxies = vms_core::net::TrustedProxies::parse(&["127.0.0.1"]).unwrap();
+        let trusting = Service::new(
+            Router::new()
+                .hoop(from_loopback)
+                .hoop(ClientAddrMiddleware(Arc::new(proxies)))
+                .get(echo),
+        );
+        let trusting_none = Service::new(
+            Router::new()
+                .hoop(from_loopback)
+                .hoop(ClientAddrMiddleware(Arc::default()))
+                .get(echo),
+        );
+        let mut res = TestClient::get("http://127.0.0.1/")
+            .add_header("x-forwarded-for", "203.0.113.9", true)
+            .send(&trusting)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "203.0.113.9");
+        let mut res = TestClient::get("http://127.0.0.1/")
+            .add_header("x-forwarded-for", "203.0.113.9", true)
+            .send(&trusting_none)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "127.0.0.1");
     }
 
     #[test]

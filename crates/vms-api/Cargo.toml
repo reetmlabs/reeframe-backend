@@ -20,6 +20,8 @@ chrono            = { workspace = true }
 thiserror         = { workspace = true }
 anyhow            = { workspace = true }
 tracing           = { workspace = true }
+tracing-subscriber = { workspace = true }
+sysinfo           = { workspace = true }
 async-trait       = { workspace = true }
 jsonwebtoken      = { workspace = true }
 reqwest           = { workspace = true }

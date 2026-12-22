@@ -197,6 +197,9 @@ pub struct AuditEntry {
     pub resource_type: String,
     /// The string-encoded ID of the resource that was acted on, if applicable.
     pub resource_id: Option<String>,
+    /// The resource's name at the time, such as a camera's name. The
+    /// database sink fills it in from the id when it is `None`.
+    pub resource_name: Option<String>,
     /// Whether the action succeeded, failed, or was denied by policy.
     pub outcome: AuditOutcome,
     /// Additional context as a JSON object (request parameters, error details, etc.).

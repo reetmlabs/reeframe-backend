@@ -50,12 +50,19 @@ pub const AUDIT_LONG_RETENTION: ProFeature = ProFeature {
     message: "Keeping the activity log longer than 90 days requires Reeframe Pro.",
 };
 
+/// Roles beyond the four fixed ones: creating, editing and deleting them.
+pub const ROLES_CUSTOM: ProFeature = ProFeature {
+    id: "roles.custom",
+    message: "Custom roles require Reeframe Pro.",
+};
+
 /// Every Pro feature the backend gates, for documentation and tests.
 pub const ALL: &[ProFeature] = &[
     AUDIT_EXPORT,
     AUDIT_REPORTS,
     AUDIT_REDACTION,
     AUDIT_LONG_RETENTION,
+    ROLES_CUSTOM,
 ];
 
 #[cfg(test)]

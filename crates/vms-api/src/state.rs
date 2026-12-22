@@ -68,6 +68,12 @@ pub struct AppState {
     /// The activity log features beyond the plain history: Community's
     /// `CommunityAudit` answers them with `pro_required`.
     pub audit_compliance: Arc<dyn vms_core::audit::AuditCompliance>,
+    /// Custom roles: Community's `FixedRoles` answers changes with
+    /// `pro_required`.
+    pub custom_roles: Arc<dyn vms_core::rbac::CustomRoles>,
+    /// Reverse proxies whose `Forwarded` and `X-Forwarded-For` headers name
+    /// the client; empty unless `api.trusted_proxies` is set.
+    pub trusted_proxies: Arc<vms_core::net::TrustedProxies>,
     pub api_key_repo: ApiKeyRepo,
     pub auth_provider: LocalJwtAuthProvider,
     /// `None` unless `[auth] mode = "oidc"`; set once at boot. `AuthMiddleware`

@@ -22,6 +22,7 @@ pub mod action;
 pub mod audit;
 pub mod error;
 pub mod event;
+pub mod net;
 pub mod node;
 pub mod pipeline;
 pub mod plugin;

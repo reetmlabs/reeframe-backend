@@ -54,7 +54,16 @@ impl AuditRepo {
         Self { db }
     }
 
+    /// Appends `entry`, filling in the target's name from its id when the
+    /// entry has none.
     pub async fn append(&self, entry: &AuditEntry) -> Result<audit_event::Model, VmsError> {
+        let target_name = match &entry.resource_name {
+            Some(name) => Some(name.clone()),
+            None => match &entry.resource_id {
+                Some(id) => self.target_name(&entry.resource_type, id).await,
+                None => None,
+            },
+        };
         ActiveModel {
             seq: NotSet,
             id: Set(entry.id),
@@ -65,6 +74,7 @@ impl AuditRepo {
             action: Set(entry.action.clone()),
             target_type: Set(entry.resource_type.clone()),
             target_id: Set(entry.resource_id.clone()),
+            target_name: Set(target_name),
             result: Set(entry.outcome.as_str().to_owned()),
             client_addr: Set(entry.client_addr.clone()),
             detail: Set(entry.metadata.clone()),
@@ -72,6 +82,53 @@ impl AuditRepo {
         .insert(&self.db)
         .await
         .map_err(db_err)
+    }
+
+    /// The current name of a target, for the kinds of target that have one:
+    /// a camera, user, pipeline, source, destination or API key by name, and
+    /// an event as its camera's name and the event type. `None` when unknown.
+    pub async fn target_name(&self, target_type: &str, id: &str) -> Option<String> {
+        use crate::entities::{api_key, camera, destination, event, pipeline, source, user};
+        let id = id.parse::<Uuid>().ok()?;
+        let db = &self.db;
+        let found = match target_type {
+            "camera" => camera::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .map(|m| m.map(|m| m.name)),
+            "user" => user::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .map(|m| m.map(|m| m.username)),
+            "pipeline" => pipeline::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .map(|m| m.map(|m| m.name)),
+            "source" => source::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .map(|m| m.map(|m| m.name)),
+            "destination" => destination::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .map(|m| m.map(|m| m.name)),
+            "api_key" => api_key::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .map(|m| m.map(|m| m.name)),
+            "event" => event::Entity::find_by_id(id)
+                .find_also_related(camera::Entity)
+                .one(db)
+                .await
+                .map(|m| {
+                    m.map(|(e, cam)| match cam {
+                        Some(cam) => format!("{}: {}", cam.name, e.event_type),
+                        None => e.event_type,
+                    })
+                }),
+            _ => return None,
+        };
+        found.ok().flatten()
     }
 
     pub async fn list(&self, filter: &AuditFilter) -> Result<AuditPage, VmsError> {
@@ -154,6 +211,7 @@ fn search(text: &str) -> Condition {
         Column::Action,
         Column::TargetType,
         Column::TargetId,
+        Column::TargetName,
         Column::ClientAddr,
     ] {
         any = any.add(Expr::expr(Func::lower(Expr::col(col))).like(pattern.clone()));
@@ -207,6 +265,7 @@ mod tests {
             action: action.into(),
             resource_type: "camera".into(),
             resource_id: Some("cam-1".into()),
+            resource_name: None,
             outcome,
             metadata: serde_json::json!({}),
         }
@@ -217,6 +276,62 @@ mod tests {
             limit: 50,
             ..AuditFilter::default()
         }
+    }
+
+    #[tokio::test]
+    async fn entries_keep_the_target_name_they_were_written_with() {
+        use crate::entities::camera::{LiveViewStream, MotionDetectionMode, RingBufferStorage};
+        use crate::repos::camera::{CameraRepo, CreateCamera};
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let cameras = CameraRepo::new(db.clone(), crate::Crypto::from_key([0u8; 32]));
+        let camera = cameras
+            .create(CreateCamera {
+                name: "Front door".into(),
+                description: None,
+                rtsp_url: "rtsp://example.invalid/stream".into(),
+                sub_rtsp_url: None,
+                manufacturer: None,
+                model: None,
+                username: None,
+                password: None,
+                extra_config: serde_json::json!({}),
+                ring_buffer_duration_secs: 300,
+                ring_buffer_storage: RingBufferStorage::Memory,
+                enabled: true,
+                motion_detection_enabled: false,
+                thumbnails_enabled: false,
+                live_view_stream: LiveViewStream::Sub,
+                motion_detection_mode: MotionDetectionMode::Keyframes,
+            })
+            .await
+            .unwrap();
+        let repo = AuditRepo::new(db.clone());
+        let mut e = entry("camera.update", "alice", AuditOutcome::Success, 0);
+        e.resource_type = "camera".into();
+        e.resource_id = Some(camera.id.to_string());
+        let looked_up = repo.append(&e).await.unwrap();
+        assert_eq!(looked_up.target_name.as_deref(), Some("Front door"));
+
+        e.id = Uuid::new_v4();
+        e.resource_name = Some("Old name".into());
+        let given = repo.append(&e).await.unwrap();
+        assert_eq!(given.target_name.as_deref(), Some("Old name"));
+
+        e.id = Uuid::new_v4();
+        e.resource_name = None;
+        e.resource_id = Some(Uuid::new_v4().to_string());
+        let gone = repo.append(&e).await.unwrap();
+        assert_eq!(gone.target_name, None);
+
+        let found = repo
+            .list(&AuditFilter {
+                search: Some("front DOOR".into()),
+                ..filter()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.events.len(), 1);
     }
 
     #[tokio::test]

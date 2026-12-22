@@ -32,7 +32,7 @@ pub fn rule(method: &Method, path: &str) -> Rule {
     match parts.as_slice() {
         ["auth", "me" | "logout"] => Rule::SignedIn,
 
-        ["users"] => read_write(UsersRead, UsersManage),
+        ["users"] | ["roles", ..] => read_write(UsersRead, UsersManage),
         ["users", "{id}"] if *method == Method::DELETE => Rule::Need(UsersManage),
         ["users", "{id}"] => Rule::SignedIn,
         ["users", "{id}", "api-keys", ..] => Rule::SignedIn,
@@ -44,6 +44,11 @@ pub fn rule(method: &Method, path: &str) -> Rule {
         | ["cameras", "{id}", "playback"]
         | ["cameras", "{id}", "thumbnails", ..] => Rule::Need(RecordingsRead),
         ["cameras", "{id}", "events"] => Rule::Need(EventsRead),
+        ["cameras", "{id}", "ptz", ..] => Rule::Need(PtzControl),
+        ["events"] => Rule::Need(EventsRead),
+        ["events", "acknowledge"] | ["events", "{id}", "acknowledge"] => {
+            Rule::Need(EventsAcknowledge)
+        }
         ["cameras", ..] => read_write(CamerasRead, CamerasWrite),
         ["discovery", ..] => Rule::Need(CamerasWrite),
 
@@ -57,6 +62,7 @@ pub fn rule(method: &Method, path: &str) -> Rule {
         ["destinations", ..] => read_write(DestinationsRead, DestinationsWrite),
         ["contacts" | "contact-lists", ..] => read_write(ContactsRead, ContactsWrite),
         ["tile-profiles", ..] => read_write(LayoutsRead, LayoutsWrite),
+        ["system", "health" | "logs"] => Rule::Need(HealthRead),
         ["system", ..] => read_write(SettingsRead, SettingsWrite),
 
         ["audit", "settings" | "redactions"] if !get => Rule::Need(SettingsWrite),
@@ -178,7 +184,21 @@ mod tests {
                 "pipelines/{id}/graph",
                 Rule::Need(PipelinesWrite),
             ),
+            (Method::GET, "events", Rule::Need(EventsRead)),
+            (
+                Method::POST,
+                "events/{id}/acknowledge",
+                Rule::Need(EventsAcknowledge),
+            ),
+            (
+                Method::POST,
+                "events/acknowledge",
+                Rule::Need(EventsAcknowledge),
+            ),
             (Method::GET, "system/settings", Rule::Need(SettingsRead)),
+            (Method::GET, "system/health", Rule::Need(HealthRead)),
+            (Method::GET, "system/logs", Rule::Need(HealthRead)),
+            (Method::POST, "cameras/{id}/ptz", Rule::Need(PtzControl)),
             (
                 Method::POST,
                 "system/config-file",
@@ -190,6 +210,9 @@ mod tests {
                 Rule::Need(CamerasWrite),
             ),
             (Method::GET, "users", Rule::Need(UsersRead)),
+            (Method::GET, "roles", Rule::Need(UsersRead)),
+            (Method::POST, "roles", Rule::Need(UsersManage)),
+            (Method::DELETE, "roles/{id}", Rule::Need(UsersManage)),
             (Method::DELETE, "users/{id}", Rule::Need(UsersManage)),
             (Method::PATCH, "users/{id}", Rule::SignedIn),
             (Method::GET, "auth/me", Rule::SignedIn),

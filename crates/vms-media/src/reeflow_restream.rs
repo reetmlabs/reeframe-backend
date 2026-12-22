@@ -23,14 +23,21 @@ impl std::fmt::Debug for RestreamCredentials {
 }
 
 /// The server's rules: viewers from the LAN only, the paths in `served`
-/// only, with Digest and `credentials` when given.
+/// only, with Digest and `credentials` when given. A trusted HTTP proxy is
+/// refused too: RTSP can't say who is behind it, and it may relay viewers
+/// from outside.
 pub(crate) fn hosts(
     credentials: Option<RestreamCredentials>,
     served: Arc<Mutex<HashSet<String>>>,
+    proxies: Arc<vms_core::net::TrustedProxies>,
 ) -> RtspHosts {
     let users = credentials.clone();
     RtspHosts {
-        accept: Some(Box::new(|peer: SocketAddr| {
+        accept: Some(Box::new(move |peer: SocketAddr| {
+            if proxies.contains(peer.ip()) {
+                tracing::warn!(peer = %peer, "Refused an RTSP viewer through a trusted proxy, which can't name the viewer");
+                return false;
+            }
             let lan = is_lan(peer.ip());
             if !lan {
                 tracing::warn!(peer = %peer, "Refused an RTSP viewer from outside the LAN");
@@ -116,7 +123,8 @@ mod tests {
             password: "secret".into(),
         };
         let served = Arc::new(Mutex::new(HashSet::from(["cam1".to_string()])));
-        let h = hosts(Some(c.clone()), served.clone());
+        let proxies = Arc::new(vms_core::net::TrustedProxies::parse(&["192.168.1.9"]).unwrap());
+        let h = hosts(Some(c.clone()), served.clone(), proxies.clone());
         let (path, password, accept) = (h.path.unwrap(), h.password.unwrap(), h.accept.unwrap());
         assert_eq!(path("cam2", PEER), PathAccess::NotServed);
         assert_eq!(path("cam1", PEER), PathAccess::Digest);
@@ -126,9 +134,10 @@ mod tests {
         assert_eq!(path("cam1", PEER), PathAccess::NotServed);
         assert!(accept(PEER));
         assert!(!accept("8.8.8.8:554".parse().unwrap()));
+        assert!(!accept("192.168.1.9:40000".parse().unwrap()));
 
         served.lock().unwrap().insert("cam1".into());
-        let open = hosts(None, served).path.unwrap();
+        let open = hosts(None, served, proxies).path.unwrap();
         assert_eq!(open("cam1", PEER), PathAccess::Open);
         assert!(!format!("{c:?}").contains("secret"));
     }

@@ -110,18 +110,31 @@ impl SessionManager {
         ice_servers: Vec<IceServer>,
         site_token: String,
     ) {
-        if let Err(e) = self.inner.verifier.verify_token(&site_token).await {
-            tracing::warn!(session_id, error = %e, "Refusing a session with an invalid site token");
-            return self.send_error(
-                session_id,
-                session_error::INVALID_TOKEN,
-                "invalid site token",
-            );
-        }
+        let claims = match self.inner.verifier.verify_token(&site_token).await {
+            Ok(claims) => claims,
+            Err(e) => {
+                tracing::warn!(session_id, error = %e, "Refusing a session with an invalid site token");
+                return self.send_error(
+                    session_id,
+                    session_error::INVALID_TOKEN,
+                    "invalid site token",
+                );
+            }
+        };
+        let viewer = vms_media::Viewer {
+            user_id: Some(claims.user_id),
+            name: claims.username,
+            role: claims.roles.into_iter().next(),
+        };
         match self
             .inner
             .live
-            .offer(&session_id, sdp, reeflow::ice_servers(&ice_servers))
+            .offer(
+                &session_id,
+                sdp,
+                reeflow::ice_servers(&ice_servers),
+                Some(viewer),
+            )
             .await
         {
             vms_media::Offered::Answer(sdp) => {

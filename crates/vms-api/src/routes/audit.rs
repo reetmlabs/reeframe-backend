@@ -5,7 +5,10 @@
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use vms_core::audit::{check_retention, find_action, ACTIONS, DEFAULT_RETENTION_DAYS};
+use vms_core::audit::{
+    check_retention, find_action, AuditExportRequest, RedactionRequest, ACTIONS,
+    DEFAULT_RETENTION_DAYS,
+};
 use vms_db::entities::audit_event;
 use vms_db::AuditFilter;
 
@@ -34,6 +37,8 @@ pub struct AuditEventDto {
     pub action_label: String,
     pub target_type: String,
     pub target_id: Option<String>,
+    /// The target's name when the entry was written, such as a camera's name.
+    pub target_name: Option<String>,
     /// `"success"`, `"denied"` or `"failed"`.
     pub result: String,
     pub client_addr: Option<String>,
@@ -57,6 +62,7 @@ impl From<audit_event::Model> for AuditEventDto {
             action_label,
             target_type: m.target_type,
             target_id: m.target_id,
+            target_name: m.target_name,
             result: m.result,
             client_addr: m.client_addr,
             detail: m.detail,
@@ -143,7 +149,7 @@ pub async fn update_settings(
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: UpdateAuditSettingsBody = parse_body(req).await?;
     let days = check_retention(state.audit_compliance.as_ref(), body.retention_days)
-        .map_err(retention_error)?;
+        .map_err(config_or_pro_error)?;
     state
         .settings_repo
         .upsert(RETENTION_SETTING, days.into(), false)
@@ -151,18 +157,16 @@ pub async fn update_settings(
     Ok(Json(settings(state).await?))
 }
 
-/// POST /audit/export (Pro)
+/// POST /audit/export (Pro), with an [`AuditExportRequest`]
 #[handler]
 pub async fn export(
     req: &mut Request,
     depot: &mut Depot,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let body: AuditExportRequest = parse_body(req).await?;
+    body.check().map_err(config_or_pro_error)?;
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
-    let body = req
-        .parse_json::<serde_json::Value>()
-        .await
-        .unwrap_or_default();
-    Ok(Json(state.audit_compliance.export(body).await?))
+    Ok(Json(state.audit_compliance.export(&body).await?))
 }
 
 /// GET /audit/reports (Pro)
@@ -172,18 +176,16 @@ pub async fn reports(depot: &mut Depot) -> Result<Json<serde_json::Value>, ApiEr
     Ok(Json(state.audit_compliance.reports().await?))
 }
 
-/// POST /audit/redactions (Pro)
+/// POST /audit/redactions (Pro), with a [`RedactionRequest`]
 #[handler]
 pub async fn redact(
     req: &mut Request,
     depot: &mut Depot,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let body: RedactionRequest = parse_body(req).await?;
+    body.check().map_err(config_or_pro_error)?;
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
-    let body = req
-        .parse_json::<serde_json::Value>()
-        .await
-        .unwrap_or_default();
-    Ok(Json(state.audit_compliance.redact(body).await?))
+    Ok(Json(state.audit_compliance.redact(&body).await?))
 }
 
 // -- Helpers --
@@ -206,8 +208,8 @@ async fn settings(state: &AppState) -> Result<AuditSettingsDto, ApiError> {
     })
 }
 
-/// A rejected retention: `pro_required` past the limit, else 400.
-pub fn retention_error(e: vms_core::VmsError) -> ApiError {
+/// A rejected retention or Pro request: `pro_required` past the limit, else 400.
+pub fn config_or_pro_error(e: vms_core::VmsError) -> ApiError {
     match e {
         vms_core::VmsError::Config(message) => ApiError::bad_request(message),
         other => ApiError::from(other),

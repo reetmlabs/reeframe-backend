@@ -42,6 +42,8 @@ mod m20260101_000039_add_camera_live_view_stream;
 mod m20260101_000040_add_camera_motion_detection_mode;
 mod m20260101_000041_four_user_roles;
 mod m20260101_000042_create_audit_events;
+mod m20260101_000043_add_event_acknowledgement;
+mod m20260101_000044_add_audit_target_name;
 
 pub struct Migrator;
 
@@ -91,6 +93,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260101_000040_add_camera_motion_detection_mode::Migration),
             Box::new(m20260101_000041_four_user_roles::Migration),
             Box::new(m20260101_000042_create_audit_events::Migration),
+            Box::new(m20260101_000043_add_event_acknowledgement::Migration),
+            Box::new(m20260101_000044_add_audit_target_name::Migration),
         ]
     }
 }

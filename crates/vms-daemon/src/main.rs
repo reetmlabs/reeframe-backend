@@ -294,6 +294,12 @@ async fn main() -> anyhow::Result<()> {
     // vms-engine. `chunk_event_tx` carries recording-chunk lifecycle events;
     // `vms-media` has no DB access, so a consumer task turns them into
     // `RecordingRepo` calls.
+    let trusted_proxies = Arc::new(
+        vms_core::net::TrustedProxies::parse(&cfg.api.trusted_proxies).map_err(|e| {
+            tracing::error!(error = %e, "Invalid api.trusted_proxies");
+            anyhow::anyhow!(e)
+        })?,
+    );
     tracing::info!(bind = %cfg.rtsp.bind, "Starting RTSP restream server");
     let (media_event_tx, mut media_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chunk_event_tx, mut chunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -310,6 +316,7 @@ async fn main() -> anyhow::Result<()> {
                 thumbnail_interval_secs: cfg.media.thumbnail_interval_secs,
                 reeflow_worker_threads: cfg.media.reeflow_worker_threads,
                 restream_credentials: Some(restream_credentials),
+                trusted_proxies: trusted_proxies.clone(),
                 ..Default::default()
             },
             media_event_tx.clone(),
@@ -707,6 +714,8 @@ async fn main() -> anyhow::Result<()> {
         audit_repo,
         audit_sink,
         audit_compliance,
+        custom_roles: Arc::new(vms_core::rbac::FixedRoles),
+        trusted_proxies,
         auth_provider,
         coordinator_auth_provider,
         media_manager: media_manager.clone(),
@@ -978,6 +987,7 @@ fn init_tracing() -> (OtelGuard, LogFilterHandle) {
         tracing_subscriber::registry()
             .with(log_filter)
             .with(fmt_layer)
+            .with(vms_api::logs::layer())
             .init();
         return (OtelGuard::Disabled, log_filter_handle);
     }
@@ -1021,6 +1031,7 @@ fn init_tracing() -> (OtelGuard, LogFilterHandle) {
     tracing_subscriber::registry()
         .with(log_filter)
         .with(fmt_layer)
+        .with(vms_api::logs::layer())
         .with(otel_trace_layer)
         .with(otel_log_layer)
         .init();

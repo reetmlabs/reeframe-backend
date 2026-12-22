@@ -23,7 +23,7 @@ pub use contact::ContactRepo;
 pub use contact_list::ContactListRepo;
 pub use daily_recording_coverage::DailyRecordingCoverageRepo;
 pub use destination::DestinationRepo;
-pub use event::EventsRepo;
+pub use event::{Acknowledgement, EventCursor, EventFilter, EventPage, EventsRepo};
 pub use export_job::ExportJobRepo;
 pub use pipeline::PipelineRepo;
 pub use pipeline_run::PipelineRunRepo;

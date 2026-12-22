@@ -80,6 +80,7 @@ mod tests {
             action: "camera.update".into(),
             resource_type: "camera".into(),
             resource_id: None,
+            resource_name: None,
             outcome: AuditOutcome::Success,
             metadata: serde_json::json!({}),
         }

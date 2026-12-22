@@ -5,6 +5,7 @@ pub mod audit;
 pub mod auth;
 pub mod coordinator_auth;
 pub mod error;
+pub mod logs;
 pub mod middleware;
 pub mod routes;
 pub mod state;

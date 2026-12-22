@@ -189,7 +189,7 @@ fn check_audit_retention(state: &AppState, value: &Value) -> Result<(), ApiError
     })?;
     vms_core::audit::check_retention(state.audit_compliance.as_ref(), days)
         .map(|_| ())
-        .map_err(super::audit::retention_error)
+        .map_err(super::audit::config_or_pro_error)
 }
 
 // -- Hot-apply --

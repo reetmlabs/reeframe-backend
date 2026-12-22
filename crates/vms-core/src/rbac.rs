@@ -75,6 +75,12 @@ pub enum Permission {
     /// The activity log.
     #[serde(rename = "audit.read")]
     AuditRead,
+    /// System health and the daemon's recent log.
+    #[serde(rename = "health.read")]
+    HealthRead,
+    /// Moving PTZ cameras.
+    #[serde(rename = "ptz.control")]
+    PtzControl,
 }
 
 use Permission::*;
@@ -100,6 +106,8 @@ const OPERATOR: &[Permission] = &[
     SourcesRead,
     DestinationsRead,
     ContactsRead,
+    HealthRead,
+    PtzControl,
 ];
 
 const AUDITOR: &[Permission] = &[
@@ -115,6 +123,7 @@ const AUDITOR: &[Permission] = &[
     SettingsRead,
     UsersRead,
     AuditRead,
+    HealthRead,
 ];
 
 const ADMIN: &[Permission] = &[
@@ -141,6 +150,8 @@ const ADMIN: &[Permission] = &[
     UsersRead,
     UsersManage,
     AuditRead,
+    HealthRead,
+    PtzControl,
 ];
 
 impl Role {
@@ -204,7 +215,96 @@ impl Permission {
             UsersRead => "users.read",
             UsersManage => "users.manage",
             AuditRead => "audit.read",
+            HealthRead => "health.read",
+            PtzControl => "ptz.control",
         }
+    }
+}
+
+/// A role as the role editor shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    /// `admin`, `auditor`, `operator`, `viewer`, or a custom role's id.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// The four fixed roles can't be changed.
+    pub built_in: bool,
+    pub permissions: Vec<Permission>,
+}
+
+impl Role {
+    /// The display name, such as `"Admin"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Admin => "Admin",
+            Role::Auditor => "Auditor",
+            Role::Operator => "Operator",
+            Role::Viewer => "Viewer",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Role::Admin => "Everything, including users and system settings.",
+            Role::Auditor => "Reads everything, including the activity log; changes nothing.",
+            Role::Operator => {
+                "Live view, playback, export, acknowledging events, PTZ and running pipelines."
+            }
+            Role::Viewer => "Live view and playback only.",
+        }
+    }
+
+    pub fn info(self) -> RoleInfo {
+        RoleInfo {
+            id: self.as_str().to_owned(),
+            name: self.name().to_owned(),
+            description: self.description().to_owned(),
+            built_in: true,
+            permissions: self.permissions().to_vec(),
+        }
+    }
+}
+
+/// A custom role to create, or the changes to one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub permissions: Vec<Permission>,
+}
+
+/// Custom roles, which the Pro build provides; Community's [`FixedRoles`]
+/// answers every change with the `pro_required` error.
+#[async_trait::async_trait]
+pub trait CustomRoles: Send + Sync {
+    /// The custom roles, after the four fixed ones in listings.
+    async fn list(&self) -> Result<Vec<RoleInfo>, crate::VmsError>;
+    async fn create(&self, request: RoleRequest) -> Result<RoleInfo, crate::VmsError>;
+    async fn update(&self, id: &str, request: RoleRequest) -> Result<RoleInfo, crate::VmsError>;
+    async fn delete(&self, id: &str) -> Result<(), crate::VmsError>;
+}
+
+/// Community: the four fixed roles only.
+pub struct FixedRoles;
+
+#[async_trait::async_trait]
+impl CustomRoles for FixedRoles {
+    async fn list(&self) -> Result<Vec<RoleInfo>, crate::VmsError> {
+        Ok(Vec::new())
+    }
+
+    async fn create(&self, _: RoleRequest) -> Result<RoleInfo, crate::VmsError> {
+        Err(crate::pro::ROLES_CUSTOM.error())
+    }
+
+    async fn update(&self, _: &str, _: RoleRequest) -> Result<RoleInfo, crate::VmsError> {
+        Err(crate::pro::ROLES_CUSTOM.error())
+    }
+
+    async fn delete(&self, _: &str) -> Result<(), crate::VmsError> {
+        Err(crate::pro::ROLES_CUSTOM.error())
     }
 }
 
@@ -220,6 +320,28 @@ pub fn roles_can<S: AsRef<str>>(roles: &[S], permission: Permission) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn community_refuses_custom_roles_with_pro_required() {
+        let request = RoleRequest {
+            name: "Night shift".into(),
+            description: None,
+            permissions: vec![LiveView],
+        };
+        for result in [
+            FixedRoles.create(request.clone()).await.map(|_| ()),
+            FixedRoles.update("x", request).await.map(|_| ()),
+            FixedRoles.delete("x").await,
+        ] {
+            match result {
+                Err(crate::VmsError::ProRequired { feature, .. }) => {
+                    assert_eq!(feature, "roles.custom")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(FixedRoles.list().await.unwrap().is_empty());
+    }
 
     #[test]
     fn every_permission_serializes_to_its_dotted_name() {
@@ -253,6 +375,7 @@ mod tests {
             UsersManage,
             RecordingsExport,
             EventsAcknowledge,
+            PtzControl,
         ] {
             assert!(!a.can(p), "auditor has {p:?}");
         }
@@ -267,6 +390,8 @@ mod tests {
             RecordingsExport,
             EventsAcknowledge,
             PipelinesRun,
+            HealthRead,
+            PtzControl,
         ] {
             assert!(o.can(p), "operator lacks {p:?}");
         }

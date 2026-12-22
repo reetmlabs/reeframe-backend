@@ -50,6 +50,7 @@ Generate each with `openssl rand -base64 32`.
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
 | `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
 | `api.bind` | `0.0.0.0:8080` | REST API address |
+| `api.trusted_proxies` | empty | Reverse proxies in front of the API, as addresses or CIDR networks, for example `["127.0.0.1", "10.0.0.0/24"]` (`VMS_API__TRUSTED_PROXIES='["127.0.0.1"]'`). Only for requests from these, the client address in the activity log comes from `Forwarded` or `X-Forwarded-For`; anyone else's headers are ignored. RTSP has no such header, so the restream refuses viewers that connect through one of these addresses, since they may be relaying viewers from outside the LAN. That includes RTSP players running on the proxy's own machine: listing `127.0.0.1` refuses players on the backend's host. A bad entry stops startup. |
 | `rtsp.bind` | `0.0.0.0:8554` | RTSP restream address |
 | `rtsp.public_host` | unset | Host put in `restream_url`. Unset, a `0.0.0.0` bind advertises the machine's outbound IP, which in Docker is the container's address. Set it to the host's LAN address or name. |
 | `rtsp.public_port` | unset | Port put in `restream_url`, when the published port differs from the bind port |

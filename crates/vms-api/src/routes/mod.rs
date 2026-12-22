@@ -17,8 +17,10 @@ mod pipelines;
 mod recordings;
 mod restream;
 mod retention;
+mod roles;
 mod settings;
 mod sources;
+mod system;
 mod thumbnails;
 mod tile_profiles;
 mod timezone;
@@ -36,7 +38,10 @@ pub use contact_lists::{ContactListDto, CreateContactListBody, UpdateContactList
 pub use contacts::{ContactDto, CreateContactBody, UpdateContactBody};
 pub use destinations::{CreateDestinationBody, DestinationDto, UpdateDestinationBody};
 pub use discovery::{DiscoveredDeviceDto, ResolvedStreamsDto};
-pub use events::EventDto;
+pub use events::{
+    AcknowledgeBody, AcknowledgeManyBody, AcknowledgeManyDto, AcknowledgementDto, EventDto,
+    EventPageDto,
+};
 pub use export_jobs::{CreateExportBody, ExportJobDto};
 pub use pipeline_edges::{CreateEdgeBody, UpdateEdgeBody};
 pub use pipeline_nodes::{CreateNodeBody, UpdateNodeBody};
@@ -46,6 +51,7 @@ pub use recordings::{DailyCoverageDto, PlaybackDto, RecordingDto};
 pub use retention::{RetentionPolicyDto, UpdateRetentionPolicyBody};
 pub use settings::SettingDto;
 pub use sources::{CreateSourceBody, SourceDto, UpdateSourceBody};
+pub use system::{CameraHealthDto, ComponentDto, LogPageDto, StorageDto, SystemHealthDto};
 pub use thumbnails::ThumbnailDto;
 pub use tile_profiles::{
     AssignSiteBody, CreateTileFormationBody, CreateTileProfileBody, SetBindingBody,
@@ -97,7 +103,7 @@ fn protected_routes() -> Router {
 /// runs first, so the activity log also records refusals.
 fn guarded_routes() -> Router {
     Router::new()
-        .hoop(AuditMiddleware)
+        .hoop(AuditMiddleware::default())
         .hoop(AccessMiddleware)
         .push(
             Router::with_path("auth")
@@ -116,6 +122,26 @@ fn guarded_routes() -> Router {
                 .push(Router::with_path("export").post(audit::export))
                 .push(Router::with_path("reports").get(audit::reports))
                 .push(Router::with_path("redactions").post(audit::redact)),
+        )
+        .push(
+            Router::with_path("roles")
+                .get(roles::list_roles)
+                .post(roles::create_role)
+                .push(
+                    Router::with_path("{id}")
+                        .get(roles::get_role)
+                        .patch(roles::update_role)
+                        .delete(roles::delete_role),
+                ),
+        )
+        .push(
+            Router::with_path("events")
+                .get(events::list_events)
+                .push(Router::with_path("acknowledge").post(events::acknowledge_events))
+                .push(
+                    Router::with_path("{id}")
+                        .push(Router::with_path("acknowledge").post(events::acknowledge_event)),
+                ),
         )
         .push(
             Router::with_path("users")
@@ -172,7 +198,8 @@ fn guarded_routes() -> Router {
                                 ),
                         )
                         .push(Router::with_path("playback").get(recordings::get_playback))
-                        .push(Router::with_path("events").get(events::list_events))
+                        .push(Router::with_path("ptz").post(system::ptz))
+                        .push(Router::with_path("events").get(events::list_camera_events))
                         .push(
                             Router::with_path("retention-policy")
                                 .get(retention::get_retention_policy)
@@ -356,7 +383,9 @@ fn guarded_routes() -> Router {
                         .get(settings::list_settings)
                         .patch(settings::update_settings),
                 )
-                .push(Router::with_path("config-file").post(settings::upload_config_file)),
+                .push(Router::with_path("config-file").post(settings::upload_config_file))
+                .push(Router::with_path("health").get(system::health))
+                .push(Router::with_path("logs").get(system::logs)),
         )
         .push(
             Router::with_path("discovery").push(
@@ -368,7 +397,11 @@ fn guarded_routes() -> Router {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    system::mark_started();
     Router::new()
+        .hoop(crate::audit::ClientAddrMiddleware(
+            state.trusted_proxies.clone(),
+        ))
         .hoop(MetricsMiddleware::new(state.metrics.clone()))
         .hoop(salvo::affix_state::inject(state))
         .push(public_routes())
@@ -431,6 +464,11 @@ mod tests {
             ("POST", "audit/export".into(), P(AuditRead)),
             ("GET", "audit/reports".into(), P(AuditRead)),
             ("POST", "audit/redactions".into(), P(SettingsWrite)),
+            ("GET", "roles".into(), P(UsersRead)),
+            ("POST", "roles".into(), P(UsersManage)),
+            ("GET", "roles/night".into(), P(UsersRead)),
+            ("PATCH", "roles/night".into(), P(UsersManage)),
+            ("DELETE", "roles/night".into(), P(UsersManage)),
             ("GET", "users".into(), P(UsersRead)),
             ("POST", "users".into(), P(UsersManage)),
             ("GET", format!("users/{ID}"), Anyone),
@@ -462,6 +500,13 @@ mod tests {
             ),
             ("GET", format!("{c}/playback"), P(RecordingsRead)),
             ("GET", format!("{c}/events"), P(EventsRead)),
+            ("GET", "events".into(), P(EventsRead)),
+            ("POST", "events/acknowledge".into(), P(EventsAcknowledge)),
+            (
+                "POST",
+                format!("events/{ID}/acknowledge"),
+                P(EventsAcknowledge),
+            ),
             ("GET", format!("{c}/retention-policy"), P(CamerasRead)),
             ("PATCH", format!("{c}/retention-policy"), P(CamerasWrite)),
             ("GET", format!("{c}/timezone"), P(CamerasRead)),
@@ -520,6 +565,9 @@ mod tests {
             ("GET", "system/settings".into(), P(SettingsRead)),
             ("PATCH", "system/settings".into(), P(SettingsWrite)),
             ("POST", "system/config-file".into(), P(SettingsWrite)),
+            ("GET", "system/health".into(), P(HealthRead)),
+            ("GET", "system/logs".into(), P(HealthRead)),
+            ("POST", format!("{c}/ptz"), P(PtzControl)),
             ("POST", "discovery/onvif/probe".into(), P(CamerasWrite)),
             ("POST", "discovery/onvif/resolve".into(), P(CamerasWrite)),
         ]
@@ -657,7 +705,7 @@ mod tests {
             Router::new()
                 .hoop(FakeAuth)
                 .hoop(WithSink(memory.clone()))
-                .hoop(crate::audit::AuditMiddleware)
+                .hoop(crate::audit::AuditMiddleware::default())
                 .hoop(crate::access::AccessMiddleware)
                 .push(Router::with_path("cameras").post(created))
                 .push(Router::with_path("users/{id}").patch(ok))
@@ -738,6 +786,60 @@ mod tests {
         for secret in ["camera-secret", "new-secret-1", "t0k3n"] {
             assert!(!all.contains(secret), "{secret} was logged");
         }
+    }
+
+    #[tokio::test]
+    async fn acknowledgements_are_logged_with_their_events() {
+        let memory = std::sync::Arc::new(Memory::default());
+        let stubs = Service::new(
+            Router::new()
+                .hoop(FakeAuth)
+                .hoop(WithSink(memory.clone()))
+                .hoop(crate::audit::AuditMiddleware::default())
+                .hoop(crate::access::AccessMiddleware)
+                .push(Router::with_path("events/acknowledge").post(ok))
+                .push(Router::with_path("events/{id}/acknowledge").post(ok)),
+        );
+        let body = serde_json::json!({"event_ids": [ID], "note": "seen"});
+        let s = send(
+            &stubs,
+            "POST",
+            "events/acknowledge",
+            "viewer",
+            Some(body.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let s = send(
+            &stubs,
+            "POST",
+            "events/acknowledge",
+            "operator",
+            Some(body),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let one = format!("events/{ID}/acknowledge");
+        let s = send(&stubs, "POST", &one, "admin", None, None).await;
+        assert_eq!(s, StatusCode::OK);
+
+        let entries = memory.0.lock().unwrap().clone();
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| (e.action.as_str(), e.outcome.as_str(), e.resource_id.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("event.acknowledge", "denied", None),
+                ("event.acknowledge", "success", None),
+                ("event.acknowledge", "success", Some(ID.into())),
+            ]
+        );
+        assert_eq!(entries[1].metadata["event_ids"], serde_json::json!([ID]));
+        assert_eq!(entries[1].resource_type, "event");
     }
 
     #[tokio::test]

@@ -17,6 +17,8 @@ pub struct Model {
     pub action: String,
     pub target_type: String,
     pub target_id: Option<String>,
+    /// The target's name when the entry was written.
+    pub target_name: Option<String>,
     /// `"success"`, `"denied"` or `"failed"`.
     pub result: String,
     pub client_addr: Option<String>,

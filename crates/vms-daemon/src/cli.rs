@@ -132,6 +132,7 @@ async fn record_pairing(
             action: "site.pair".into(),
             resource_type: "site".into(),
             resource_id: site,
+            resource_name: None,
             outcome: if result.is_ok() {
                 AuditOutcome::Success
             } else {

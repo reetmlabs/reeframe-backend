@@ -108,12 +108,18 @@ impl Default for RecordingsConfig {
 pub struct ApiConfig {
     /// Address and port the HTTP server binds to.
     pub bind: String,
+    /// Reverse proxies, as addresses or CIDR networks, whose `Forwarded` and
+    /// `X-Forwarded-For` headers name the client. Empty: the TCP peer is the
+    /// client. Set via VMS_API__TRUSTED_PROXIES='["10.0.0.5"]'.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             bind: "0.0.0.0:8080".into(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
