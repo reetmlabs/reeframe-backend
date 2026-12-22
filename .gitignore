@@ -128,3 +128,6 @@ CLAUDE.local.md
 
 # Per-developer camera credentials, copied from Makefile.local.example
 /Makefile.local
+
+# The reeflow SDK release, from dist/sdk/fetch-sdk.sh
+/.reeflow-sdk/

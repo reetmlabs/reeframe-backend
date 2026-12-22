@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use gstreamer::prelude::*;
 use uuid::Uuid;
 use vms_core::{RingBufferMode, VmsError};
 
 /// A single encoded video frame with its presentation timestamp.
 #[derive(Clone)]
 pub struct TimestampedFrame {
-    /// Presentation timestamp from the GStreamer pipeline clock.
+    /// Presentation timestamp from the camera stream.
     pub pts: Duration,
-    /// Encoded frame bytes (H.264 / H.265 NAL units as delivered by the appsink).
+    /// The encoded access unit in Annex B form, with the parameter sets
+    /// before a keyframe.
     pub data: Arc<[u8]>,
     /// True when this frame carries no delta dependency (IDR / key frame).
     pub is_keyframe: bool,
@@ -199,8 +199,8 @@ impl RingBufferManager {
     /// first keyframe in that widened window. The clip ends at
     /// `event_pts + post_secs`.
     ///
-    /// The GStreamer muxer runs in `spawn_blocking`, so this is safe to
-    /// `.await` from async code.
+    /// The muxer runs in `spawn_blocking`, so this is safe to `.await` from
+    /// async code.
     pub async fn extract_clip(
         &self,
         camera_id: Uuid,
@@ -280,132 +280,43 @@ fn align_to_keyframe(mut frames: Vec<TimestampedFrame>) -> Vec<TimestampedFrame>
     }
 }
 
-/// Mux raw encoded frames into an MP4 file at `output`.
+/// Write Annex B access units into an MP4 file at `output` with reeflow's
+/// clip writer. The clip starts at the first keyframe carrying the parameter
+/// sets; times start from zero. Blocking.
 ///
-/// Pipeline: `appsrc -> <parser> -> mp4mux -> filesink`.
-/// PTS values are normalised to start from zero. Blocks until EOS or error.
-///
-/// Supported `codec` values (case-insensitive): `"H264"`, `"H265"`, `"HEVC"`, `"JPEG"`.
+/// Supported `codec` values (case-insensitive): `"H264"`, `"H265"`, `"HEVC"`.
 fn mux_to_mp4(frames: Vec<TimestampedFrame>, output: &Path, codec: &str) -> Result<(), VmsError> {
-    let (caps_mime, parser_name) = match codec.to_uppercase().as_str() {
-        "H264" => ("video/x-h264", "h264parse"),
-        "H265" | "HEVC" => ("video/x-h265", "h265parse"),
-        "JPEG" => ("image/jpeg", "jpegparse"),
+    let codec = match codec.to_uppercase().as_str() {
+        "H264" => reeflow::Codec::H264,
+        "H265" | "HEVC" => reeflow::Codec::H265,
         other => {
             return Err(VmsError::Media(format!(
                 "mux_to_mp4: unsupported codec '{other}'"
             )))
         }
     };
-
-    gstreamer::init().ok();
-
-    let location = output
-        .to_str()
-        .ok_or_else(|| VmsError::Media("clip output path is not valid UTF-8".into()))?;
-
-    let pipeline = gstreamer::Pipeline::new();
-
-    let appsrc = gstreamer_app::AppSrc::builder()
-        .name("clip_src")
-        .format(gstreamer::Format::Time)
-        .build();
-
-    let caps = if caps_mime == "image/jpeg" {
-        gstreamer::Caps::builder(caps_mime).build()
-    } else {
-        gstreamer::Caps::builder(caps_mime)
-            .field("stream-format", "byte-stream")
-            .field("alignment", "au")
-            .build()
-    };
-    appsrc.set_caps(Some(&caps));
-
-    let parse = gstreamer::ElementFactory::make(parser_name)
-        .build()
-        .map_err(|e| VmsError::Media(format!("{parser_name}: {e}")))?;
-
-    let mux = gstreamer::ElementFactory::make("mp4mux")
-        .build()
-        .map_err(|e| VmsError::Media(format!("mp4mux: {e}")))?;
-
-    let sink = gstreamer::ElementFactory::make("filesink")
-        .property("location", location)
-        .build()
-        .map_err(|e| VmsError::Media(format!("filesink: {e}")))?;
-
-    pipeline
-        .add(&appsrc)
-        .map_err(|e| VmsError::Media(format!("add appsrc: {e}")))?;
-    pipeline
-        .add(&parse)
-        .map_err(|e| VmsError::Media(format!("add {parser_name}: {e}")))?;
-    pipeline
-        .add(&mux)
-        .map_err(|e| VmsError::Media(format!("add mp4mux: {e}")))?;
-    pipeline
-        .add(&sink)
-        .map_err(|e| VmsError::Media(format!("add filesink: {e}")))?;
-
-    appsrc
-        .link(&parse)
-        .map_err(|e| VmsError::Media(format!("link appsrc->{parser_name}: {e}")))?;
-    parse
-        .link(&mux)
-        .map_err(|e| VmsError::Media(format!("link {parser_name}->mp4mux: {e}")))?;
-    mux.link(&sink)
-        .map_err(|e| VmsError::Media(format!("link mp4mux->filesink: {e}")))?;
-
-    pipeline
-        .set_state(gstreamer::State::Playing)
-        .map_err(|e| VmsError::Media(format!("play clip pipeline: {e}")))?;
-
-    let base_pts = frames.first().map(|f| f.pts).unwrap_or(Duration::ZERO);
-
-    for frame in &frames {
-        let normalized = frame.pts.saturating_sub(base_pts);
-        let mut buf = gstreamer::Buffer::from_slice(Arc::clone(&frame.data));
-        {
-            let b = buf.get_mut().expect("unique buffer ownership");
-            b.set_pts(gstreamer::ClockTime::from_nseconds(
-                normalized.as_nanos() as u64
-            ));
-            if !frame.is_keyframe {
-                b.set_flags(gstreamer::BufferFlags::DELTA_UNIT);
-            }
-        }
-        appsrc
-            .push_buffer(buf)
-            .map_err(|e| VmsError::Media(format!("push frame: {e}")))?;
+    let fail = |why: String| VmsError::Media(format!("clip {}: {why}", output.display()));
+    if frames.is_empty() {
+        return Err(fail("no frames".into()));
     }
-
-    appsrc
-        .end_of_stream()
-        .map_err(|e| VmsError::Media(format!("clip EOS: {e}")))?;
-
-    let bus = pipeline.bus().expect("pipeline has a bus");
-    let per_msg = gstreamer::ClockTime::from_seconds(10);
-    loop {
-        match bus.timed_pop(per_msg) {
-            Some(msg) => match msg.view() {
-                gstreamer::MessageView::Eos(_) => break,
-                gstreamer::MessageView::Error(err) => {
-                    pipeline.set_state(gstreamer::State::Null).ok();
-                    return Err(VmsError::Media(format!("clip mux error: {}", err.error())));
-                }
-                _ => {}
-            },
-            None => {
-                pipeline.set_state(gstreamer::State::Null).ok();
-                return Err(VmsError::Media(
-                    "clip mux pipeline produced no EOS, aborting".into(),
-                ));
-            }
-        }
+    let clip: Vec<reeflow::ClipFrame> = frames
+        .iter()
+        .map(|f| reeflow::ClipFrame {
+            data: &f.data,
+            pts_us: i64::try_from(f.pts.as_micros()).unwrap_or(i64::MAX),
+            keyframe: f.is_keyframe,
+        })
+        .collect();
+    match std::fs::remove_file(output) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(fail(e.to_string())),
+        _ => {}
     }
-
-    pipeline.set_state(gstreamer::State::Null).ok();
-    Ok(())
+    reeflow::mp4_write_clip(output, codec, &clip)
+        .map(|_| ())
+        .map_err(|e| match e.error.kind {
+            reeflow::ErrorKind::NotFound => fail("no keyframe carries the parameter sets".into()),
+            _ => fail(e.to_string()),
+        })
 }
 
 // -- Tests --
@@ -555,5 +466,61 @@ mod tests {
         let frames = vec![frame(0), frame(1), frame(2)];
         let aligned = align_to_keyframe(frames);
         assert!(aligned.is_empty());
+    }
+
+    /// The SPS and PPS in the avcC box of an H.264 MP4.
+    fn avcc_parameter_sets(mp4: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let at = mp4.windows(4).position(|w| w == b"avcC").unwrap() + 4;
+        let len = |i: usize| usize::from(u16::from_be_bytes([mp4[i], mp4[i + 1]]));
+        let sps_len = len(at + 6);
+        let sps = mp4[at + 8..at + 8 + sps_len].to_vec();
+        let pps_at = at + 8 + sps_len + 1;
+        let pps = mp4[pps_at + 2..pps_at + 2 + len(pps_at)].to_vec();
+        (sps, pps)
+    }
+
+    #[test]
+    fn annex_b_frames_become_a_playable_mp4() {
+        let au = |nals: &[&[u8]]| -> Arc<[u8]> {
+            nals.iter()
+                .flat_map(|n| [&[0u8, 0, 0, 1][..], n].concat())
+                .collect::<Vec<u8>>()
+                .into()
+        };
+        // Real parameter sets, so the writer can read the picture size.
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/h264_64x64_2s.mp4"
+        );
+        let (sps, pps) = avcc_parameter_sets(&std::fs::read(fixture).unwrap());
+        let frames = vec![
+            TimestampedFrame {
+                pts: Duration::from_millis(1000),
+                data: au(&[&[0x09, 0xf0], &sps, &pps, &[0x65, 1, 2, 3]]),
+                is_keyframe: true,
+            },
+            TimestampedFrame {
+                pts: Duration::from_millis(1100),
+                data: au(&[&[0x41, 4, 5]]),
+                is_keyframe: false,
+            },
+        ];
+        let out = std::env::temp_dir().join(format!("ring_clip_{}.mp4", uuid::Uuid::new_v4()));
+        mux_to_mp4(frames, &out, "H264").unwrap();
+        let mp4 = reeflow::mp4_inspect(&out).unwrap();
+        assert_eq!(mp4.codec, Some(reeflow::Codec::H264));
+        assert_eq!((mp4.width, mp4.height), (64, 64));
+        assert_eq!(mp4.frames, 2);
+        assert!(mp4.starts_with_keyframe);
+        std::fs::remove_file(&out).ok();
+    }
+
+    #[test]
+    fn a_clip_without_parameter_sets_fails() {
+        let frames = vec![keyframe(1)];
+        let out = std::env::temp_dir().join(format!("ring_clip_{}.mp4", uuid::Uuid::new_v4()));
+        let err = mux_to_mp4(frames, &out, "H264").unwrap_err();
+        assert!(err.to_string().contains("parameter sets"), "{err}");
+        assert!(!out.exists());
     }
 }

@@ -90,7 +90,8 @@ mod tests {
         let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let config = MediaConfig {
-            recording_dir: std::env::temp_dir(),
+            recording_dir: std::env::temp_dir()
+                .join(format!("extract-clip-{}", uuid::Uuid::new_v4())),
             rtsp_bind: "127.0.0.1:0".into(),
             ..Default::default()
         };

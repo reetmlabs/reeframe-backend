@@ -35,7 +35,7 @@ Measured on an Intel i7-10750H with cameras streaming 1080p H.264 at 4 Mbps plus
 
 Enabling thumbnails or motion detection loads the video decoders once, which is most of the jump for the first camera. The test streams are video noise, the hardest content to decode, so motion detection usually costs less on real footage. [docs/benchmark.md](docs/benchmark.md) describes the setup and has the scripts to reproduce it.
 
-The release binary is 32 MB and links GStreamer from the system.
+The release binary links the reeflow SDK library, with its LGPL FFmpeg, which the packages install in `/usr/lib/reeframe/reeflow`.
 
 ## Pipelines
 
@@ -53,7 +53,7 @@ flowchart LR
 
 Triggers can be a schedule (cron or interval), an event from a camera or an external source, a system signal such as a camera disconnecting or a recording starting, a manual run, or a CPU, RAM or disk threshold.
 
-The actions are `extract_clip`, `snapshot`, `start_recording`, `stop_recording`, `transcode`, `watermark`, `merge_clips`, `compress`, `encrypt`, `render_notification` and `delay`. `transcode`, `watermark` and `merge_clips` encode H.264 with OpenH264, and VP9 or AV1 on request; see [docs/video-encoding.md](docs/video-encoding.md). Results can go to local disk, S3, SFTP, an SMB share mounted on the host, email, Slack, Telegram or a webhook.
+The actions are `extract_clip`, `snapshot`, `start_recording`, `stop_recording`, `transcode`, `watermark`, `merge_clips`, `compress`, `encrypt`, `render_notification` and `delay`. `transcode`, `watermark` and `merge_clips` encode H.264 on a GPU (VA-API or NVENC) or with OpenH264, or AV1 on request, to MP4; see [docs/video-encoding.md](docs/video-encoding.md). Results can go to local disk, S3, SFTP, an SMB share mounted on the host, email, Slack, Telegram or a webhook.
 
 Pipelines reload without a restart, and each camera only runs what its enabled pipelines need.
 
@@ -86,6 +86,7 @@ cd reeframe-backend
 export VMS_ENCRYPTION_KEY=$(openssl rand -base64 32)
 export VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32)
 docker compose up -d --build
+docker compose exec vms /usr/lib/reeframe/fetch-openh264   # optional, for H.264 encoding
 ```
 
 Keep both keys. The encryption key protects stored camera credentials, and changing it makes them unreadable.
@@ -111,6 +112,8 @@ curl -X POST localhost:8080/cameras/$CAM/restream/start -H "authorization: Beare
 # {"quality":"sub","restream_url":"rtsp://<host>:8554/<camera>/sub"}
 ```
 
+With `media.engine = "reeflow"` the restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
+
 In Docker, set `VMS_RTSP__PUBLIC_HOST` to the Docker host's address so `restream_url` is playable from another machine. Otherwise it contains the container's address.
 
 For scripts and other services, mint a long-lived API key with `vms-daemon token generate`.
@@ -119,55 +122,36 @@ To connect the backend to a Reeframe Coordinator, create an enrollment code for 
 
 ## Installing a package
 
-Each release has a `.deb` for Debian 12 and one for Ubuntu 24.04 (amd64), a `.deb` for Debian 12 on arm64, `.tar.gz` archives, and `SHA256SUMS` covering all of them. The service reads its secrets from `/etc/reeframe/env`, so write that file first:
+Each release has a `.deb` for Ubuntu 24.04 (amd64), a `.tar.gz` archive, and `SHA256SUMS` covering them. Both need glibc 2.38 or newer, which the reeflow SDK libraries require, so Debian 12 (glibc 2.36) isn't supported for now. The service reads its secrets from `/etc/reeframe/env`, so write that file first:
 
 ```bash
 sudo install -d -m 0755 /etc/reeframe
 sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32); } > /etc/reeframe/env'
-sudo apt install ./reeframe-backend_0.3.0_ubuntu24.04_amd64.deb   # or _debian12_amd64.deb
+sudo apt install ./reeframe-backend_0.3.0_ubuntu24.04_amd64.deb
 ```
 
 The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe.service`, creates the `reeframe` user and `/var/lib/reeframe`, starts the service, and keeps an existing `/etc/reeframe/env` as it is. If the secrets are missing it installs anyway, skips the start and says what to set. Then create the first admin with `POST /auth/setup` as shown above.
 
 The `.tar.gz` archives are for manual installs. Their `README.txt` puts the binary in `/usr/local/bin` and the unit in `/etc/systemd/system`, and the unit in the archive runs the binary from there.
 
-Both packages decode video with their own FFmpeg 6.1, built under the LGPL 2.1 or later without GPL or nonfree parts and with only the H.264, H.265, MJPEG, AAC and G.711 decoders, in `/usr/lib/reeframe/ffmpeg`, and gst-libav built against it in `/usr/lib/reeframe/gstreamer-1.0` (1.22.12 on Debian 12, 1.24.2 on Ubuntu 24.04). The license, the build options and how to rebuild it are in `/usr/share/doc/reeframe-backend/ffmpeg`, and each release has the exact source tarballs.
+Both packages run cameras on the reeflow SDK, which decodes and encodes video with its own FFmpeg, built under the LGPL 2.1 or later without GPL or nonfree parts, with Opus, SVT-AV1 (AV1 encoding) and libva (H.264 encoding on Intel and AMD GPUs), in `/usr/lib/reeframe/reeflow`. The licences and notices are in `/usr/share/doc/reeframe-backend/reeflow`, and each release has the sources of the LGPL libraries as built. The packages need no GStreamer, and are built for amd64 only, like the SDK. The Docker image is based on Ubuntu 24.04 for the same glibc reason.
 
-The service loads GStreamer plugins only from `/usr/lib/reeframe/plugins`, which the package rebuilds whenever system plugins are installed or removed. It has the bundled gst-libav and every system plugin except the system gst-libav and the plugins that link a GPL library or another FFmpeg. gstreamer1.0-plugins-bad, which the package needs for parsing, OpenH264 and WebRTC, still installs GPL libraries on the system for some of its plugins (x265, dtsdec, faad, fluidsynthmidi, ladspa, mpeg2enc, mplex, resindvd, and chromaprint on Debian 12, which brings in the distro FFmpeg with x264 and x265). The service does not load those plugins or libraries, and the distro gstreamer1.0-libav can stay installed. To run `vms-daemon` or `gst-inspect-1.0` by hand with the same plugins, set the variable the unit sets:
-
-```bash
-GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/reeframe/plugins gst-inspect-1.0 libav | grep -E 'Filename|Version'
-```
+H.264 encoding (`transcode`, and `watermark` and `merge_clips` when available) runs on the GPU when one has an H.264 encoder: VA-API through the host's libva driver (such as `intel-media-va-driver` or `mesa-va-drivers`), then NVENC with NVIDIA's driver 530.41 or newer. Otherwise it uses Cisco's OpenH264, which Reeframe never ships: the `.deb` downloads it from Cisco while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256. Run that script again any time; without a GPU encoder or OpenH264, `watermark` and `merge_clips` write AV1. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
 A Docker image on GHCR is published from 0.4.0 on, once it is built against an FFmpeg without GPL libraries. Until then, run the backend in Docker by building it from source with `docker compose up -d --build` as in [Quick start](#quick-start).
 
 ## Building from source
 
-Requires stable Rust and GStreamer 1.20 or newer, with gst-libav 1.24.2 or newer if your GStreamer is 1.24 (see below). On Debian or Ubuntu:
+Requires stable Rust on Linux x86_64 with glibc 2.38 or newer to run (such as Ubuntu 24.04), and the reeflow SDK release, which `dist/sdk/fetch-sdk.sh` downloads into `.reeflow-sdk` and checks against the hash it pins. The build checks the SDK's minisign signature and checksum again before it links it. On Debian or Ubuntu:
 
 ```bash
-sudo apt install pkg-config libssl-dev \
-  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-  libgstreamer-plugins-bad1.0-dev libgstrtspserver-1.0-dev \
-  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-libav gstreamer1.0-nice
-
+sudo apt install pkg-config libssl-dev xz-utils libdrm2
+dist/sdk/fetch-sdk.sh
 cargo build --release
 VMS_ENCRYPTION_KEY=... VMS_AUTH__JWT_SECRET=... ./target/release/vms-daemon
 ```
 
-### gst-libav 1.24.2 or newer
-
-gst-libav 1.24.0 and 1.24.1 leak memory on every decoded video frame, so the daemon refuses to start with them. Debian bookworm (1.22) is fine. Ubuntu 24.04 ships 1.24.1 with GStreamer core 1.24.2. To decode with the same LGPL FFmpeg and gst-libav as the packages, build them with the script the packages use, which checks the source checksums and installs its own build dependencies, and point GStreamer at a plugin folder next to them:
-
-```bash
-sudo dist/libav/build.sh ubuntu24.04 /opt/reeframe-libav   # or debian12
-sudo dist/libav/plugin-dir.sh /opt/reeframe-libav/root/usr/lib/reeframe
-export GST_PLUGIN_SYSTEM_PATH_1_0=/opt/reeframe-libav/root/usr/lib/reeframe/plugins
-gst-inspect-1.0 libav | grep -E 'Filename|Version'   # 1.24.2 from that folder
-```
-
-Run `plugin-dir.sh` again after installing or removing GStreamer plugins.
+The binary finds libreeflow, and the FFmpeg beside it, through an rpath to the SDK's `lib/`. Package builds set `REEFRAME_REEFLOW_RPATH=/usr/lib/reeframe/reeflow` instead.
 
 ## Configuration
 
@@ -182,7 +166,7 @@ Everything else has a default: the database (SQLite unless you point it at MySQL
 
 ## Security
 
-The defaults assume a trusted local network. The API is plain HTTP, and the RTSP restream on port 8554 has no authentication, so anyone who can reach it and knows a camera's ID can watch that camera. To use Reeframe from outside your network, put the API behind a TLS reverse proxy or a VPN, and keep port 8554 local. [SECURITY.md](SECURITY.md) has the full list and explains how to report a vulnerability.
+The defaults assume a trusted local network. The API is plain HTTP. The RTSP restream on port 8554 needs the site's restream credentials and refuses viewers from outside the local network. To use Reeframe from outside your network, put the API behind a TLS reverse proxy or a VPN, and keep port 8554 local. [SECURITY.md](SECURITY.md) has the full list and explains how to report a vulnerability.
 
 ## Architecture
 
@@ -191,7 +175,7 @@ The defaults assume a trusted local network. The API is plain HTTP, and the RTSP
 | `vms-daemon` | The binary: configuration, startup, token CLI |
 | `vms-api` | REST API (Salvo) and authentication |
 | `vms-engine` | Pipeline executor, trigger evaluation, resource manager, monitoring |
-| `vms-media` | GStreamer pipelines: ingest, recording, restream, pre-event buffer, analytics, export |
+| `vms-media` | Cameras on the reeflow media engine: ingest, recording, restream, WebRTC, pre-event buffer, analytics, encoding, export |
 | `vms-actions` | Pipeline action handlers |
 | `vms-transports` | Delivery adapters |
 | `vms-sources` | External event sources |

@@ -2,7 +2,7 @@
 //! actions encode. They are checked when a pipeline is validated and again
 //! when a job runs.
 
-use crate::action::TranscodeConfig;
+use crate::action::{MergeClipsConfig, TranscodeConfig};
 
 /// Largest frame, in pixels, that the H.264 encoder (OpenH264) accepts, with
 /// both sides rounded up to a multiple of 16. It is 4096x2304, the H.264 level
@@ -50,25 +50,24 @@ pub fn check_encode_bitrate(bitrate_kbps: Option<u32>) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscodeCodec {
     H264,
-    Vp9,
     Av1,
 }
 
 impl TranscodeCodec {
-    /// Parses a `transcode` codec setting. H.265 and any unknown value are
-    /// rejected rather than replaced by another codec.
+    /// Parses a `transcode` codec setting. H.265, VP9 and any unknown value
+    /// are rejected rather than replaced by another codec.
     pub fn parse(codec: &str) -> Result<Self, String> {
         match codec {
             "h264" => Ok(Self::H264),
-            "vp9" => Ok(Self::Vp9),
             "av1" => Ok(Self::Av1),
             "h265" | "hevc" => Err(format!(
                 "codec '{codec}' is not supported: H.265 output is not available, \
-                 use h264, vp9 or av1"
+                 use h264 or av1"
             )),
-            other => Err(format!(
-                "unknown codec '{other}', expected h264, vp9 or av1"
-            )),
+            "vp9" => Err("codec 'vp9' is not supported: VP9 output was removed, \
+                 use h264 or av1"
+                .into()),
+            other => Err(format!("unknown codec '{other}', expected h264 or av1")),
         }
     }
 }
@@ -118,29 +117,29 @@ pub fn parse_resolution(res: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-/// The size an H.264 frame of `width`x`height` is scaled to so that the
-/// encoder accepts it (see [`fits_h264`]), keeping the aspect ratio with even
-/// dimensions. `None` if it already fits.
-pub fn fit_h264_frame(width: u32, height: u32) -> Option<(u32, u32)> {
-    if fits_h264(width, height) {
-        return None;
-    }
-    let pixels = f64::from(width) * f64::from(height);
-    let scale = (MAX_H264_FRAME_PIXELS as f64 / pixels).sqrt();
-    let mut w = ((f64::from(width) * scale) as u32 & !1).max(2);
-    loop {
-        let h = ((f64::from(w) * f64::from(height) / f64::from(width)).round() as u32 & !1).max(2);
-        if fits_h264(w, h) || w == 2 {
-            return Some((w, h));
-        }
-        w -= 2;
+/// Checks the `output_format` of a `transcode` or `merge_clips` job: only
+/// MP4 is written.
+pub fn check_output_format(format: &str) -> Result<(), String> {
+    match format {
+        "mp4" => Ok(()),
+        other => Err(format!(
+            "output_format '{other}' is not supported: only mp4 output is available"
+        )),
     }
 }
 
-/// Checks a `transcode` configuration: the codec, for H.264 the preset, and
-/// the resolution, which for H.264 must fit in [`MAX_H264_FRAME_PIXELS`].
+/// Checks a `merge_clips` configuration: the output format and bitrate.
+pub fn check_merge_clips(cfg: &MergeClipsConfig) -> Result<(), String> {
+    check_output_format(&cfg.output_format)?;
+    check_encode_bitrate(cfg.bitrate_kbps)
+}
+
+/// Checks a `transcode` configuration: the codec, the output format, for
+/// H.264 the preset, and the resolution, which for H.264 must fit in
+/// [`MAX_H264_FRAME_PIXELS`].
 pub fn check_transcode(cfg: &TranscodeConfig) -> Result<(), String> {
     let codec = TranscodeCodec::parse(&cfg.codec)?;
+    check_output_format(&cfg.output_format)?;
     if codec == TranscodeCodec::H264 {
         H264Complexity::from_preset(&cfg.preset)?;
     }
@@ -172,8 +171,8 @@ mod tests {
     }
 
     #[test]
-    fn h264_vp9_and_av1_are_accepted() {
-        for codec in ["h264", "vp9", "av1"] {
+    fn h264_and_av1_are_accepted() {
+        for codec in ["h264", "av1"] {
             assert_eq!(check_transcode(&transcode(codec, "fast", None)), Ok(()));
         }
     }
@@ -183,6 +182,31 @@ mod tests {
         for codec in ["h265", "hevc"] {
             let err = check_transcode(&transcode(codec, "fast", None)).unwrap_err();
             assert!(err.contains("H.265 output is not available"), "{err}");
+        }
+    }
+
+    #[test]
+    fn vp9_output_is_rejected() {
+        let err = check_transcode(&transcode("vp9", "", None)).unwrap_err();
+        assert!(err.contains("VP9 output was removed"), "{err}");
+    }
+
+    #[test]
+    fn only_mp4_output_is_accepted() {
+        for format in ["mkv", "webm", "avi", "ts", ""] {
+            let cfg = TranscodeConfig {
+                output_format: format.into(),
+                ..transcode("h264", "fast", None)
+            };
+            let err = check_transcode(&cfg).unwrap_err();
+            assert!(err.contains("only mp4 output is available"), "{err}");
+            let merge = MergeClipsConfig {
+                order: crate::action::ClipOrder::Chronological,
+                gap_fill: crate::action::GapFill::Skip,
+                output_format: format.into(),
+                bitrate_kbps: None,
+            };
+            assert_eq!(check_merge_clips(&merge), Err(err));
         }
     }
 
@@ -210,7 +234,7 @@ mod tests {
     fn an_unknown_h264_preset_is_rejected() {
         let err = check_transcode(&transcode("h264", "turbo", None)).unwrap_err();
         assert!(err.contains("unknown preset 'turbo'"), "{err}");
-        assert_eq!(check_transcode(&transcode("vp9", "turbo", None)), Ok(()));
+        assert_eq!(check_transcode(&transcode("av1", "turbo", None)), Ok(()));
     }
 
     #[test]
@@ -233,20 +257,6 @@ mod tests {
             assert!(parse_resolution(res).is_err(), "{res}");
         }
         assert_eq!(parse_resolution("1280 x 720"), Ok((1280, 720)));
-    }
-
-    #[test]
-    fn large_frames_are_scaled_to_fit_with_even_sizes() {
-        assert_eq!(fit_h264_frame(3840, 2160), None);
-        assert_eq!(fit_h264_frame(4096, 2304), None);
-        for (w, h) in [(4000, 3000), (7680, 4320), (8192, 4320), (5001, 3001)] {
-            let (fw, fh) = fit_h264_frame(w, h).unwrap();
-            assert!(fits_h264(fw, fh), "{fw}x{fh}");
-            assert_eq!((fw % 2, fh % 2), (0, 0));
-            let ratio = f64::from(w) / f64::from(h);
-            assert!((f64::from(fw) / f64::from(fh) - ratio).abs() < 0.01);
-        }
-        assert_eq!(fit_h264_frame(7680, 4320), Some((4096, 2304)));
     }
 
     #[test]

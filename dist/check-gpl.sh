@@ -3,16 +3,14 @@
 # another library, or an FFmpeg built with GPL or nonfree parts.
 #
 #   check-gpl.sh package   on a system with reeframe-backend installed: checks
-#                          the package's files and the plugin folder the
-#                          service uses, and lists the GPL libraries that other
-#                          installed packages bring along.
+#                          the package's files, and lists the GPL libraries
+#                          that other installed packages bring along.
 #   check-gpl.sh image     inside the Docker image: checks every file, and
 #                          fails if any GPL library is present at all.
 set -uo pipefail
 
 MODE=${1:?usage: check-gpl.sh package|image}
 PRIVATE=/usr/lib/reeframe
-PLUGINS=$PRIVATE/plugins
 LIST="$(dirname "$(readlink -f "$0")")/gpl-libraries"
 GPL=$(grep -Ev '^\s*(#|$)' "$LIST" | paste -sd'|' -)
 GPL_RE="^lib($GPL)(-[0-9.]+)?\.so(\.|$)"
@@ -27,13 +25,13 @@ is_elf() {
     [ "$magic" = $'\x7fELF' ]
 }
 
-# An FFmpeg library is allowed only from the private build, built LGPL.
+# An FFmpeg library is allowed only from the reeflow SDK's build, built LGPL.
 check_ffmpeg() { # PATH
     local real
     real=$(readlink -f "$1")
     case "$real" in
-        "$PRIVATE"/ffmpeg/*) ;;
-        *) fail "$real is an FFmpeg library outside $PRIVATE/ffmpeg"; return ;;
+        "$PRIVATE"/reeflow/*) ;;
+        *) fail "$real is an FFmpeg library outside $PRIVATE/reeflow"; return ;;
     esac
     if grep -aq -e '--enable-gpl' -e '--enable-nonfree' "$real"; then
         fail "$real was built with --enable-gpl or --enable-nonfree"
@@ -61,18 +59,6 @@ package)
         [ -f "$f" ] && [ ! -L "$f" ] && is_elf "$f" && { echo "  $f"; check_elf "$f"; }
     done < <(dpkg -L reeframe-backend)
 
-    echo "== plugins in $PLUGINS"
-    [ -d "$PLUGINS" ] || fail "$PLUGINS is missing"
-    [ "$(readlink -f "$PLUGINS/libgstlibav.so")" = "$PRIVATE/gstreamer-1.0/libgstlibav.so" ] \
-        || fail "$PLUGINS/libgstlibav.so is not the private gst-libav"
-    count=0
-    for p in "$PLUGINS"/*.so; do
-        [ -e "$p" ] || continue
-        check_elf "$(readlink -f "$p")"
-        count=$((count + 1))
-    done
-    echo "  $count plugins checked"
-
     echo "== GPL libraries other installed packages bring along (not loaded by the service)"
     for lib in /usr/lib/*-linux-gnu/lib*.so.*; do
         name=$(basename "$lib")
@@ -81,10 +67,6 @@ package)
             pkg=$(dpkg -S "$lib" 2>/dev/null | cut -d: -f1 | head -1)
             echo "  $name (${pkg:-unowned}), needed by: $(apt-cache rdepends --installed "${pkg:-none}" 2>/dev/null | tail -n +3 | tr -d ' ' | sort -u | paste -sd' ' -)"
         fi
-    done
-    for p in /usr/lib/*-linux-gnu/gstreamer-1.0/libgst*.so; do
-        [ -e "$PLUGINS/$(basename "$p")" ] && [ "$(readlink -f "$PLUGINS/$(basename "$p")")" = "$p" ] && continue
-        echo "  plugin not in $PLUGINS: $(basename "$p")"
     done
     ;;
 image)

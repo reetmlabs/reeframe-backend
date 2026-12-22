@@ -377,8 +377,8 @@ pub fn check_contact_list_destinations(
         .collect()
 }
 
-/// An action whose settings can't be used at run time: the `transcode`
-/// settings and the `watermark` and `merge_clips` bitrate (see
+/// An action whose settings can't be used at run time: the `transcode` and
+/// `merge_clips` settings and the `watermark` bitrate (see
 /// `vms_core::video_encoding`).
 pub fn check_action_settings(nodes: &[PipelineNode]) -> Vec<ValidationIssue> {
     nodes
@@ -393,11 +393,9 @@ pub fn check_action_settings(nodes: &[PipelineNode]) -> Vec<ValidationIssue> {
                         .err()
                         .map(|e| ("watermark", e))
                 }
-                ActionConfig::MergeClips(cfg) => {
-                    vms_core::video_encoding::check_encode_bitrate(cfg.bitrate_kbps)
-                        .err()
-                        .map(|e| ("merge_clips", e))
-                }
+                ActionConfig::MergeClips(cfg) => vms_core::video_encoding::check_merge_clips(cfg)
+                    .err()
+                    .map(|e| ("merge_clips", e)),
                 _ => None,
             }
             .map(|(action, err)| {

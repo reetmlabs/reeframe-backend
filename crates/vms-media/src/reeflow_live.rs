@@ -1,0 +1,325 @@
+//! WebRTC sessions on the reeflow engine: one UDP socket for every session,
+//! a video transceiver per camera chosen over the `ctl` DataChannel, each
+//! following its quality ladder from the sub stream up.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use reeflow::{Lowest, Quality, WebRtc, WebRtcConfig, WebRtcHosts};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+use vms_core::VmsError;
+
+use crate::reeflow_access::{ChunkCatalog, LiveHosts, TalkGate};
+use crate::reeflow_media::ReeflowMedia;
+use crate::restream::{primary_ip, StreamQuality};
+
+/// How often streams opened for WebRTC are checked for viewers.
+const SWEEP_EVERY: Duration = Duration::from_secs(5);
+/// A stream opened for a session stays open at least this long, while the
+/// session joins it.
+const LIVE_GRACE: Duration = Duration::from_secs(10);
+
+/// Settings of the reeflow WebRTC server.
+#[derive(Debug, Clone)]
+pub struct LiveConfig {
+    /// UDP address for the media of every session.
+    pub bind: SocketAddr,
+    /// Address offered to clients as the host candidate. When `None`, the
+    /// bound address, or the primary LAN address if that is unspecified.
+    pub announce: Option<IpAddr>,
+    pub max_sessions: usize,
+    /// How long an answer waits for ICE gathering.
+    pub gathering_limit: Duration,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([0, 0, 0, 0], 8556)),
+            announce: None,
+            max_sessions: 16,
+            gathering_limit: Duration::from_secs(2),
+        }
+    }
+}
+
+/// A STUN or TURN server of one session, as the Coordinator gives it.
+#[derive(Debug, Clone, Default)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
+/// How an offer ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Offered {
+    /// The answer SDP.
+    Answer(String),
+    /// Refused with this `session_error` code and message.
+    Refused(String, String),
+    /// Closed before it was answered (empty), or failed for this reason.
+    Gone(String),
+}
+
+/// The running WebRTC server and the sessions answered on it, by the
+/// Coordinator's session id.
+pub struct LiveSessions {
+    server: Arc<WebRtc>,
+    ids: Arc<Mutex<HashSet<String>>>,
+    ended: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
+}
+
+impl LiveSessions {
+    /// A server with no cameras, bound to `bind`; sessions that don't connect
+    /// within `ice_timeout` end. For tests of the signaling.
+    pub async fn without_cameras(bind: SocketAddr, ice_timeout: Duration) -> std::io::Result<Self> {
+        let engine = crate::engine::running().map_err(std::io::Error::other)?;
+        let config = WebRtcConfig {
+            bind: bind.to_string(),
+            ice_timeout,
+            ..WebRtcConfig::default()
+        };
+        Self::start(engine, config, WebRtcHosts::default()).map_err(std::io::Error::other)
+    }
+
+    fn start(
+        engine: &reeflow::Engine,
+        config: WebRtcConfig,
+        mut hosts: WebRtcHosts,
+    ) -> Result<Self, reeflow::Error> {
+        let ids: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let known = ids.clone();
+        hosts.ended = Some(Box::new(move |session: &str, reason: &str| {
+            if known.lock().unwrap().remove(session) {
+                let _ = tx.send((session.to_owned(), reason.to_owned()));
+            }
+        }));
+        let server = WebRtc::start(engine, config, hosts)?;
+        Ok(Self {
+            server: Arc::new(server),
+            ids,
+            ended: Mutex::new(Some(rx)),
+        })
+    }
+
+    /// Answers an offer, or restarts ICE when the session is live already.
+    pub async fn offer(
+        &self,
+        session_id: &str,
+        sdp: String,
+        ice_servers: Vec<IceServer>,
+    ) -> Offered {
+        let ice: Vec<reeflow::IceServer> = ice_servers
+            .into_iter()
+            .map(|s| reeflow::IceServer {
+                urls: s.urls,
+                username: s.username,
+                credential: s.credential,
+            })
+            .collect();
+        // Known before the answer, so a session ending meanwhile is reported.
+        self.ids.lock().unwrap().insert(session_id.to_owned());
+        let answered = match self.server.offer(session_id, &sdp, &ice, Lowest::Any) {
+            Ok(pending) => pending.await,
+            Err(e) => Some(Err(reeflow::OfferError {
+                error: e,
+                code: None,
+            })),
+        };
+        let offered = match answered {
+            Some(Ok(sdp)) => return Offered::Answer(sdp),
+            Some(Err(e)) => match e.code {
+                Some(code) => Offered::Refused(code, e.error.message),
+                None if e.error.kind == reeflow::ErrorKind::Closed => Offered::Gone(String::new()),
+                None => Offered::Gone(e.error.to_string()),
+            },
+            None => Offered::Gone(String::new()),
+        };
+        self.ids.lock().unwrap().remove(session_id);
+        offered
+    }
+
+    /// Adds a trickled candidate to the session.
+    pub fn candidate(&self, session_id: &str, candidate: String) {
+        if let Err(e) = self.server.candidate(session_id, &candidate) {
+            tracing::debug!(session_id, error = %e, "Candidate not used");
+        }
+    }
+
+    /// Closes the session; false if it wasn't answered here.
+    pub async fn close(&self, session_id: &str) -> bool {
+        let known = self.ids.lock().unwrap().remove(session_id);
+        if let Err(e) = self.server.close(session_id) {
+            tracing::debug!(session_id, error = %e, "Session close failed");
+        }
+        known
+    }
+
+    /// Sessions on the server, including those being set up.
+    pub fn sessions(&self) -> usize {
+        self.server.sessions().unwrap_or(0) as usize
+    }
+
+    /// The ids of the answered sessions.
+    pub fn answered(&self) -> Vec<String> {
+        self.ids.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Sessions the server ended, as `(session id, reason)`, for
+    /// `session_close`. Only the first call gets them.
+    pub fn ended(&self) -> Option<mpsc::UnboundedReceiver<(String, String)>> {
+        self.ended.lock().unwrap().take()
+    }
+}
+
+/// Starts the WebRTC server, and the task that closes streams no session
+/// plays any more. Sessions play the Chunks in `catalog` and talk to
+/// cameras as `hosts` allows.
+pub(crate) async fn start(
+    media: &Arc<ReeflowMedia>,
+    config: LiveConfig,
+    hosts: LiveHosts,
+    catalog: Arc<ChunkCatalog>,
+) -> Result<LiveSessions, VmsError> {
+    let announce = announce_addr(config.bind, config.announce);
+    let webrtc = WebRtcConfig {
+        bind: config.bind.to_string(),
+        announce: announce.map(|a| a.to_string()),
+        max_sessions: u32::try_from(config.max_sessions).unwrap_or(u32::MAX),
+        gathering_limit: config.gathering_limit,
+        stills: true,
+        ..WebRtcConfig::default()
+    };
+    let resolver = Arc::downgrade(media);
+    let (play, talk) = (
+        hosts.access.clone(),
+        Arc::new(TalkGate::new(hosts.access, hosts.audit)),
+    );
+    let talk_events = talk.clone();
+    let callbacks = WebRtcHosts {
+        resolve: Some(Box::new(move |camera: &str, quality: Quality| {
+            resolve(&resolver, camera, quality)
+        })),
+        play_permit: Some(Box::new(move |who, request| {
+            crate::reeflow_access::play_permit(play.as_ref(), who, &request.camera)
+        })),
+        play_event: Some(Box::new(crate::reeflow_access::play_event)),
+        catalog: Some(Box::new(move |camera: &str, from_us, to_us| {
+            catalog.chunks(camera, from_us, to_us)
+        })),
+        talk_permit: Some(Box::new(move |who, camera: &str| talk.permit(who, camera))),
+        talk_event: Some(Box::new(move |event| talk_events.event(event))),
+        ended: None,
+    };
+    let live = LiveSessions::start(media.engine(), webrtc, callbacks).map_err(|e| {
+        VmsError::Media(format!(
+            "cannot bind the WebRTC server to {}: {e}",
+            config.bind
+        ))
+    })?;
+    let port = live.server.port().unwrap_or(0);
+    tracing::info!(bind = %config.bind, port, announce = ?announce, "reeflow WebRTC server listening");
+    tokio::spawn(sweep(Arc::downgrade(media), Arc::downgrade(&live.server)));
+    Ok(live)
+}
+
+/// The stream of a camera, named by its id, at a quality.
+fn resolve(
+    media: &Weak<ReeflowMedia>,
+    camera: &str,
+    quality: Quality,
+) -> Option<Arc<reeflow::Stream>> {
+    let camera_id = camera.parse::<Uuid>().ok()?;
+    let quality = match quality {
+        Quality::Main => StreamQuality::Main,
+        Quality::Sub => StreamQuality::Sub,
+    };
+    media.upgrade()?.live_stream(camera_id, quality)
+}
+
+async fn sweep(media: Weak<ReeflowMedia>, server: Weak<WebRtc>) {
+    let mut every = tokio::time::interval(SWEEP_EVERY);
+    loop {
+        every.tick().await;
+        let (Some(media), Some(server)) = (media.upgrade(), server.upgrade()) else {
+            return;
+        };
+        let sessions = server.sessions().unwrap_or(1);
+        drop(server);
+        media.sweep_live(LIVE_GRACE, sessions).await;
+    }
+}
+
+/// The host candidate's address: `ip` if given, else the primary LAN
+/// address when `bind` is unspecified. `None` announces the bound address.
+fn announce_addr(bind: SocketAddr, ip: Option<IpAddr>) -> Option<SocketAddr> {
+    let ip = ip.or_else(|| {
+        bind.ip()
+            .is_unspecified()
+            .then(|| primary_ip()?.parse().ok())
+            .flatten()
+    })?;
+    Some(SocketAddr::new(ip, bind.port()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A browser's offer: one H.264 video transceiver to receive and the
+    /// `ctl` DataChannel. No DTLS runs here, so any fingerprint does.
+    fn browser_offer() -> String {
+        let fingerprint = (0..32)
+            .map(|i| format!("{i:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let media = |mid: u8, lines: &str| {
+            format!(
+                "c=IN IP4 0.0.0.0\r\na=ice-ufrag:vmst\r\na=ice-pwd:0123456789abcdefghijklmn\r\n\
+                 a=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=mid:{mid}\r\n{lines}"
+            )
+        };
+        format!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 102\r\n{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n{}",
+            media(
+                0,
+                "a=recvonly\r\na=rtcp-mux\r\na=rtpmap:102 H264/90000\r\n\
+                 a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n"
+            ),
+            media(1, "a=sctp-port:5000\r\n"),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_announced_address_is_the_host_candidate_of_answers() {
+        let engine = crate::engine::running().unwrap();
+        let config = WebRtcConfig {
+            bind: "127.0.0.1:0".into(),
+            announce: Some("10.9.8.7:40000".into()),
+            ..WebRtcConfig::default()
+        };
+        let live = LiveSessions::start(engine, config, WebRtcHosts::default()).unwrap();
+        let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new()).await else {
+            panic!("the offer was not answered");
+        };
+        assert!(sdp.contains("10.9.8.7 40000"), "{sdp}");
+        assert!(live.close("s1").await);
+    }
+
+    #[test]
+    fn the_host_candidate_is_the_given_address_or_the_bound_one() {
+        let bound: SocketAddr = "192.168.1.5:8556".parse().unwrap();
+        assert_eq!(announce_addr(bound, None), None);
+        let given: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(
+            announce_addr(bound, Some(given)),
+            Some("10.0.0.2:8556".parse().unwrap())
+        );
+    }
+}

@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod coordinator;
 mod enroll;
+mod fd_limit;
 mod identity;
 mod proxy;
 mod reconnect;
@@ -56,6 +57,17 @@ async fn main() -> anyhow::Result<()> {
 
     // -- Observability --
     let (_otel_guard, log_filter_handle) = init_tracing();
+    match fd_limit::raise() {
+        Ok((old, new)) if new != old => tracing::info!(old, new, "Raised the open-file soft limit"),
+        Ok((old, _)) if old < fd_limit::WANTED => {
+            tracing::warn!(
+                limit = old,
+                "Open-file limit is low; many cameras and viewers may hit it"
+            )
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "Could not raise the open-file soft limit"),
+    }
 
     // -- Config --
     // `mut` because dynamic settings resolution patches in DB-stored
@@ -219,45 +231,13 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    // -- WebRTC sessions --
-    // Started with the control channel, which carries their signaling.
-    let webrtc_shutdown = tokio_util::sync::CancellationToken::new();
-    let (control_client, webrtc_task) = match (control_client, &identity) {
-        (Some(client), Some(identity)) => {
-            let verifier: Arc<dyn vms_core::AuthProvider> = match &coordinator_auth_provider {
-                Some(provider) => provider.clone(),
-                None => site_token_verifier(identity, &cfg.auth, coordinator_roots)?,
-            };
-            let (to_sessions, inbound) = tokio::sync::mpsc::unbounded_channel();
-            let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();
-            let manager = vms_webrtc::SessionManager::new(
-                vms_webrtc::Config {
-                    max_sessions: cfg.webrtc.max_sessions,
-                    ..vms_webrtc::Config::default()
-                },
-                verifier,
-                outbound,
-            )?;
-            tracing::info!(
-                max_sessions = cfg.webrtc.max_sessions,
-                "WebRTC sessions enabled"
-            );
-            let task = tokio::spawn(manager.run(inbound, webrtc_shutdown.clone()));
-            let client = client.with_sessions(control::SessionLink {
-                to_sessions,
-                from_sessions,
-            });
-            (Some(client), Some(task))
-        }
-        (client, _) => (client, None),
-    };
-
     // -- Crypto --
     let crypto = Crypto::from_b64(&cfg.encryption_key).map_err(|e| {
         tracing::error!(error = %e, "Invalid encryption key");
         anyhow::anyhow!(e)
     })?;
     tracing::info!("Encryption key loaded");
+    let restream_credentials = restream_credentials(&settings_repo, &crypto).await?;
 
     // -- Repositories --
     let encryption_key = crypto.key_bytes();
@@ -289,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
     let (media_event_tx, mut media_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chunk_event_tx, mut chunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (pipeline_live_tx, mut pipeline_live_rx) = tokio::sync::mpsc::unbounded_channel();
+    openh264(&cfg.media.openh264_path);
     let media_manager = Arc::new(
         MediaManager::new(
             MediaConfig {
@@ -297,8 +278,9 @@ async fn main() -> anyhow::Result<()> {
                 rtsp_bind: cfg.rtsp.bind.clone(),
                 rtsp_public_host: cfg.rtsp.public_host.clone(),
                 rtsp_public_port: cfg.rtsp.public_port,
-                rtsp_client_threads: cfg.rtsp.client_threads,
                 thumbnail_interval_secs: cfg.media.thumbnail_interval_secs,
+                reeflow_worker_threads: cfg.media.reeflow_worker_threads,
+                restream_credentials: Some(restream_credentials),
                 ..Default::default()
             },
             media_event_tx.clone(),
@@ -312,11 +294,41 @@ async fn main() -> anyhow::Result<()> {
     );
     tracing::info!("Media manager and RTSP restream server ready");
 
+    // -- WebRTC sessions --
+    // Started with the control channel, which carries their signaling, on
+    // reeflow's WebRTC server.
+    let webrtc_shutdown = tokio_util::sync::CancellationToken::new();
+    let (control_client, webrtc_task) = match (control_client, &identity) {
+        (Some(client), Some(identity)) => {
+            let verifier: Arc<dyn vms_core::AuthProvider> = match &coordinator_auth_provider {
+                Some(provider) => provider.clone(),
+                None => site_token_verifier(identity, &cfg.auth, coordinator_roots)?,
+            };
+            let (to_sessions, inbound) = tokio::sync::mpsc::unbounded_channel();
+            let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();
+            let live = live_sessions(&media_manager, &cfg.webrtc).await?;
+            let manager = vms_webrtc::SessionManager::new(verifier, outbound, live);
+            tracing::info!(
+                max_sessions = cfg.webrtc.max_sessions,
+                "WebRTC sessions enabled"
+            );
+            let task = tokio::spawn(manager.run(inbound, webrtc_shutdown.clone()));
+            let client = client.with_sessions(control::SessionLink {
+                to_sessions,
+                from_sessions,
+            });
+            (Some(client), Some(task))
+        }
+        (client, _) => (client, None),
+    };
+
     // -- Recording-chunk indexing bridge --
     // Turns each `RecordingChunkEvent` into a `recordings` row: insert on
-    // open, fill in end_time and size_bytes on close.
+    // open, fill in end_time and size_bytes on close. The playback catalog
+    // follows the same events.
     {
         let recording_repo = recording_repo.clone();
+        let catalog = media_manager.playback_catalog();
         tokio::spawn(async move {
             use vms_core::RecordingChunkEvent;
 
@@ -329,6 +341,7 @@ async fn main() -> anyhow::Result<()> {
                         start_time,
                         codec,
                     } => {
+                        catalog.insert(camera_id, &file_path, start_time.into());
                         if let Err(e) = recording_repo
                             .open_chunk(vms_db::OpenChunk {
                                 camera_id,
@@ -364,6 +377,7 @@ async fn main() -> anyhow::Result<()> {
                         camera_id,
                         file_path,
                     } => {
+                        catalog.remove(camera_id, &file_path);
                         if let Err(e) = recording_repo
                             .discard_open_chunk(camera_id, &file_path)
                             .await
@@ -553,6 +567,7 @@ async fn main() -> anyhow::Result<()> {
     // Must run before the resume loop below opens new chunks, so every
     // `end_time IS NULL` row found here is a leftover from a previous run.
     vms_engine::reconcile_orphaned_chunks(&recording_repo, &cfg.media.recording_dir).await;
+    load_playback_catalog(&media_manager, &camera_repo, &recording_repo).await;
 
     // -- Resume recordings the operator started manually --
     // Kept out of `resource_manager.recover()`, which only covers cameras
@@ -726,6 +741,111 @@ async fn main() -> anyhow::Result<()> {
 }
 
 // -- Helpers --
+
+/// Settings key of the site's restream credentials, kept out of the
+/// settings API.
+const RESTREAM_CREDENTIALS_KEY: &str = "restream.credentials";
+
+/// The site's credentials for RTSP restream viewers, created on the first
+/// start and stored encrypted.
+async fn restream_credentials(
+    settings: &SettingsRepo,
+    crypto: &Crypto,
+) -> anyhow::Result<vms_media::RestreamCredentials> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Stored {
+        username: String,
+        password: String,
+    }
+    if let Some(row) = settings.get(RESTREAM_CREDENTIALS_KEY).await? {
+        let sealed: String = serde_json::from_str(&row.value)?;
+        let stored: Stored = serde_json::from_str(&crypto.decrypt(&sealed)?)?;
+        return Ok(vms_media::RestreamCredentials {
+            username: stored.username,
+            password: stored.password,
+        });
+    }
+    let stored = Stored {
+        username: "restream".into(),
+        password: uuid::Uuid::new_v4().simple().to_string(),
+    };
+    let sealed = crypto.encrypt(&serde_json::to_string(&stored)?)?;
+    settings
+        .upsert(
+            RESTREAM_CREDENTIALS_KEY,
+            serde_json::Value::String(sealed),
+            false,
+        )
+        .await?;
+    tracing::info!("Restream credentials created");
+    Ok(vms_media::RestreamCredentials {
+        username: stored.username,
+        password: stored.password,
+    })
+}
+/// Fills the playback catalog with every recorded Chunk.
+async fn load_playback_catalog(
+    media: &MediaManager,
+    cameras: &CameraRepo,
+    recordings: &RecordingRepo,
+) {
+    let catalog = media.playback_catalog();
+    let from = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.fixed_offset();
+    let to = (chrono::Utc::now() + chrono::TimeDelta::days(1)).fixed_offset();
+    let mut loaded = 0;
+    for camera in cameras.list().await.unwrap_or_default() {
+        match recordings.list_for_camera(camera.id, from, to).await {
+            Ok(chunks) => {
+                for c in chunks {
+                    catalog.insert(c.camera_id, &c.file_path, c.start_time.into());
+                    loaded += 1;
+                }
+            }
+            Err(e) => {
+                tracing::error!(camera_id = %camera.id, error = %e, "Cannot load the camera's chunks for playback");
+            }
+        }
+    }
+    tracing::info!(chunks = loaded, "Playback catalog loaded");
+}
+/// Points H.264 encoding at Cisco's OpenH264 at `path`, unless
+/// `REEFLOW_OPENH264` names another file, and says whether it is there.
+fn openh264(path: &std::path::Path) {
+    if std::env::var_os("REEFLOW_OPENH264").is_none() {
+        vms_media::reeflow_encode::set_openh264_path(path.to_path_buf());
+    }
+    match vms_media::reeflow_encode::h264_missing() {
+        None => tracing::info!("H.264 encoding is on (a GPU encoder or Cisco's OpenH264)"),
+        Some(why) => tracing::warn!(
+            reason = %why,
+            "H.264 encoding is off: transcode to H.264 fails, and watermark and merge_clips \
+             write AV1. Run /usr/lib/reeframe/fetch-openh264 to download Cisco's OpenH264"
+        ),
+    }
+}
+
+/// The reeflow WebRTC server for sessions.
+async fn live_sessions(
+    media: &MediaManager,
+    cfg: &config::WebRtcConfig,
+) -> anyhow::Result<vms_webrtc::Reeflow> {
+    let live = vms_media::LiveConfig {
+        bind: cfg.udp_bind.parse()?,
+        announce: cfg.announce_ip.as_deref().map(str::parse).transpose()?,
+        max_sessions: cfg.max_sessions,
+        ..vms_media::LiveConfig::default()
+    };
+    let sessions = media
+        .start_live_sessions(
+            live,
+            vms_media::LiveHosts {
+                access: Arc::new(vms_media::AnySession),
+                audit: Arc::new(vms_core::LogAuditSink),
+            },
+        )
+        .await?;
+    Ok(Arc::new(sessions))
+}
 
 /// Builds the control channel client for an enrolled site. A `control_addr`
 /// that cannot be parsed stops startup like any other config error.
@@ -991,6 +1111,30 @@ fn build_rtsp_url(base_url: &str, username: Option<&str>, password: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restream_credentials_are_made_once_and_stored_encrypted() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let settings = SettingsRepo::new(db);
+        let crypto = Crypto::from_key([7u8; 32]);
+
+        let first = restream_credentials(&settings, &crypto).await.unwrap();
+        assert_eq!(first.username, "restream");
+        assert!(first.password.len() >= 32);
+        let again = restream_credentials(&settings, &crypto).await.unwrap();
+        assert_eq!(again, first);
+
+        let stored = settings
+            .get(RESTREAM_CREDENTIALS_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.value.contains(&first.password));
+        assert!(!vms_core::KNOWN_SETTINGS
+            .iter()
+            .any(|m| m.key == RESTREAM_CREDENTIALS_KEY));
+    }
 
     #[test]
     fn log_level_applies_when_rust_log_is_unset() {

@@ -14,6 +14,7 @@ mod pipeline_nodes;
 mod pipeline_triggers;
 mod pipelines;
 mod recordings;
+mod restream;
 mod retention;
 mod settings;
 mod sources;
@@ -94,6 +95,10 @@ fn protected_routes() -> Router {
                         .push(Router::with_path("{key_id}").delete(users::delete_api_key)),
                 ),
             ),
+        )
+        .push(
+            Router::with_path("restream")
+                .push(Router::with_path("credentials").get(restream::get_credentials)),
         )
         .push(
             Router::with_path("cameras")

@@ -159,7 +159,7 @@ pub enum PtzCommand {
 /// reduce video file size. [`crate::video_encoding::check_transcode`] checks it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscodeConfig {
-    /// Target codec: `"h264"`, `"vp9"` or `"av1"`.
+    /// Target codec: `"h264"` or `"av1"`.
     pub codec: String,
     /// Target bitrate in kilobits per second.
     pub bitrate_kbps: u32,
@@ -168,7 +168,7 @@ pub struct TranscodeConfig {
     /// x264-style speed preset (e.g. `"fast"`, `"slow"`), mapped to the
     /// nearest OpenH264 complexity for H.264 and ignored for other codecs.
     pub preset: String,
-    /// Container format for the output file (e.g. `"mp4"`, `"mkv"`).
+    /// Container format for the output file; only `"mp4"` is accepted.
     pub output_format: String,
 }
 
@@ -229,7 +229,7 @@ pub struct MergeClipsConfig {
     pub order: ClipOrder,
     /// How to handle time gaps between clips.
     pub gap_fill: GapFill,
-    /// Container format for the merged output (e.g. `"mp4"`).
+    /// Container format for the merged output; only `"mp4"` is accepted.
     pub output_format: String,
     /// H.264 bitrate in kbps. `None` picks one from the output frame size, see
     /// [`default_h264_bitrate_kbps`](crate::video_encoding::default_h264_bitrate_kbps).

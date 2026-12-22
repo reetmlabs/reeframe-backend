@@ -1,6 +1,6 @@
-//! Encoding actions with the OpenH264 plugin removed from GStreamer's
-//! registry, as on a system without libopenh264. This file is its own test
-//! process, so removing the plugin does not affect other tests.
+//! Encoding actions without Cisco's OpenH264 configured, as on a system
+//! where it was never downloaded. This file is its own test process, so
+//! clearing the setting does not affect other tests.
 
 use std::path::{Path, PathBuf};
 
@@ -13,12 +13,7 @@ use vms_core::action::{
 use vms_core::{NodeInput, NodeOutput, TriggerContext};
 
 fn hide_openh264() {
-    gstreamer::init().unwrap();
-    let registry = gstreamer::Registry::get();
-    if let Some(plugin) = registry.find_plugin("openh264") {
-        registry.remove_plugin(&plugin);
-    }
-    assert!(gstreamer::ElementFactory::find("openh264enc").is_none());
+    std::env::remove_var("REEFLOW_OPENH264");
 }
 
 fn clip() -> PathBuf {
@@ -53,15 +48,35 @@ fn transcode(codec: &str, output_format: &str) -> ActionConfig {
 fn assert_needs_openh264(output: &NodeOutput) {
     assert!(!output.success);
     let error = output.error.as_deref().unwrap_or_default();
-    assert!(error.contains("openh264enc"), "{error}");
+    assert!(error.contains("Cisco's OpenH264"), "{error}");
 }
 
+/// Asserts that the job wrote an MP4 in `codec`.
+fn assert_codec(output: &NodeOutput, codec: &str) {
+    assert!(output.success, "{:?}", output.error);
+    let path = output.artifact_path.as_ref().expect("an artifact");
+    assert_eq!(vms_media::video_info(path).map(|v| v.codec), Some(codec));
+}
+
+/// Without OpenH264, H.264 transcodes fail and the other jobs write AV1. A
+/// GPU H.264 encoder takes OpenH264's place, and then every job writes H.264.
 #[tokio::test]
-async fn only_h264_encoding_fails_without_openh264() {
+async fn without_openh264_h264_transcodes_fail_and_the_other_jobs_write_av1() {
     hide_openh264();
     let dir = std::env::temp_dir().join(format!("without-openh264-{}", Uuid::new_v4()));
+    let gpu = vms_media::reeflow_encode::h264_encoder();
+    if let Some(encoder) = &gpu {
+        eprintln!("H.264 is encoded with {encoder}");
+        assert_ne!(encoder, "openh264");
+    }
+    let other = if gpu.is_some() { "h264" } else { "av1" };
 
-    assert_needs_openh264(&run(transcode("h264", "mp4"), 1, &dir).await);
+    let h264 = run(transcode("h264", "mp4"), 1, &dir).await;
+    if gpu.is_some() {
+        assert_codec(&h264, "h264");
+    } else {
+        assert_needs_openh264(&h264);
+    }
     let watermark = ActionConfig::Watermark(WatermarkConfig {
         text_template: "cam".into(),
         position: WatermarkPosition::TopLeft,
@@ -69,17 +84,15 @@ async fn only_h264_encoding_fails_without_openh264() {
         opacity: 1.0,
         bitrate_kbps: None,
     });
-    assert_needs_openh264(&run(watermark, 1, &dir).await);
+    assert_codec(&run(watermark, 1, &dir).await, other);
     let merge = ActionConfig::MergeClips(MergeClipsConfig {
         order: ClipOrder::Chronological,
         gap_fill: GapFill::Skip,
         output_format: "mp4".into(),
         bitrate_kbps: None,
     });
-    assert_needs_openh264(&run(merge, 2, &dir).await);
-
-    let vp9 = run(transcode("vp9", "webm"), 1, &dir).await;
-    assert!(vp9.success, "{:?}", vp9.error);
+    assert_codec(&run(merge, 2, &dir).await, other);
+    assert_codec(&run(transcode("av1", "mp4"), 1, &dir).await, "av1");
 
     std::fs::remove_dir_all(&dir).ok();
 }

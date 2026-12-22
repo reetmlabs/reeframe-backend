@@ -1,23 +1,23 @@
 use std::path::{Path, PathBuf};
 
-use gstreamer::prelude::*;
 use vms_core::{
     action::{ClipOrder, GapFill, MergeClipsConfig},
     node::{NodeInput, NodeOutput},
     pipeline::NodeId,
     VmsError,
 };
+use vms_media::reeflow_encode::{encode_files, EncodeJob};
 
-use super::gst as gst_util;
 use crate::dispatcher::ActionContext;
 
 // -- Handler --
 
 /// Concatenate multiple upstream clip artifacts into a single output file.
 ///
-/// All clips are decoded and fed through GStreamer's `concat` element, then
-/// re-encoded as H.264/MP4. The `output_format` field from the config is used
-/// for the output container.
+/// The clips are decoded one after the other on a reeflow encode session and
+/// encoded to one MP4 at the first clip's size: H.264 when Cisco's OpenH264
+/// is there, else AV1. H.264 and H.265 inputs
+/// are decoded. `output_format` must be `mp4`.
 ///
 /// # Gap modes
 ///
@@ -34,6 +34,9 @@ pub async fn execute(
 
     if artifacts.is_empty() {
         return NodeOutput::failure(node_id, "merge_clips: no upstream artifacts");
+    }
+    if let Err(e) = vms_core::video_encoding::check_output_format(&cfg.output_format) {
+        return NodeOutput::failure(node_id, format!("merge_clips: {e}"));
     }
 
     // Single clip: nothing to merge, pass it through.
@@ -69,16 +72,13 @@ pub async fn execute(
         .recording_dir
         .join(format!("merged_{ts}.{}", cfg.output_format));
 
-    let out_format = cfg.output_format.clone();
     let bitrate_kbps = cfg.bitrate_kbps;
     let out_path = output_path.clone();
 
-    let result = tokio::task::spawn_blocking(move || {
-        merge_blocking(&clips, &out_format, bitrate_kbps, &out_path)
-    })
-    .await
-    .map_err(|e| format!("merge_clips task panic: {e}"))
-    .and_then(|r| r.map_err(|e| e.to_string()));
+    let result = tokio::task::spawn_blocking(move || merge_files(&clips, bitrate_kbps, &out_path))
+        .await
+        .map_err(|e| format!("merge_clips task panic: {e}"))
+        .and_then(|r| r.map_err(|e| e.to_string()));
 
     match result {
         Ok(()) => {
@@ -91,130 +91,19 @@ pub async fn execute(
 
 // -- Blocking implementation --
 
-/// Build and run a GStreamer concat pipeline for N input clips.
-///
-/// Pipeline per clip: `filesrc → decodebin → videoconvert → concat.sink_N`
-/// Output chain: `concat → videoconvert → [videoscale → capsfilter] → encoder →
-/// muxer → filesink`. AV1 clips are encoded to AV1 and all others to H.264,
-/// scaled down if the frame is larger than the H.264 encoder accepts.
-///
-/// All clips must have the same resolution and frame rate (guaranteed when
-/// clips come from the same camera). `videoconvert` normalises pixel formats.
-fn merge_blocking(
+fn merge_files(
     clips: &[PathBuf],
-    output_format: &str,
     bitrate_kbps: Option<u32>,
     output: &Path,
 ) -> Result<(), VmsError> {
-    gstreamer::init().ok();
-
-    let Some(output_str) = output.to_str() else {
-        return Err(VmsError::Media("merge_clips: non-UTF-8 output path".into()));
+    let job = EncodeJob {
+        codec: super::default_codec(),
+        kbps: bitrate_kbps,
+        size: None,
+        speed: vms_core::video_encoding::H264Complexity::Medium,
+        overlay: None,
     };
-
-    let probe = clips.first().and_then(|p| gst_util::probe_video(p));
-    let gst_util::OutputEncoder {
-        encoder,
-        scale_to: fit,
-    } = gst_util::make_output_encoder("merge_clips", probe.as_ref(), bitrate_kbps)?;
-
-    let pipeline = gstreamer::Pipeline::new();
-
-    // -- Output chain: concat → videoconvert → encoder → muxer → filesink --
-    let concat = gstreamer::ElementFactory::make("concat")
-        .build()
-        .map_err(|e| VmsError::Media(format!("concat: {e}")))?;
-
-    let out_convert = gstreamer::ElementFactory::make("videoconvert")
-        .build()
-        .map_err(|e| VmsError::Media(format!("videoconvert (output): {e}")))?;
-
-    let muxer = make_muxer(output_format)?;
-
-    let sink = gstreamer::ElementFactory::make("filesink")
-        .property("location", output_str)
-        .build()
-        .map_err(|e| VmsError::Media(format!("filesink: {e}")))?;
-
-    let mut chain = vec![concat.clone(), out_convert];
-    if let Some((w, h)) = fit {
-        let (scale, filter) = gst_util::make_scaler(w, h)?;
-        chain.extend([scale, filter]);
-    }
-    chain.extend([encoder, muxer, sink]);
-
-    pipeline
-        .add_many(&chain)
-        .map_err(|e| VmsError::Media(format!("add output chain: {e}")))?;
-
-    gstreamer::Element::link_many(&chain)
-        .map_err(|e| VmsError::Media(format!("link output chain: {e}")))?;
-
-    // -- Input chain per clip: filesrc → decodebin → videoconvert → concat.sink_N --
-    for clip in clips {
-        let Some(clip_str) = clip.to_str() else {
-            return Err(VmsError::Media(format!(
-                "merge_clips: non-UTF-8 clip path: {}",
-                clip.display()
-            )));
-        };
-
-        let src = gstreamer::ElementFactory::make("filesrc")
-            .property("location", clip_str)
-            .build()
-            .map_err(|e| VmsError::Media(format!("filesrc: {e}")))?;
-
-        let decode = gstreamer::ElementFactory::make("decodebin")
-            .build()
-            .map_err(|e| VmsError::Media(format!("decodebin: {e}")))?;
-
-        let convert = gstreamer::ElementFactory::make("videoconvert")
-            .build()
-            .map_err(|e| VmsError::Media(format!("videoconvert (clip): {e}")))?;
-
-        pipeline
-            .add_many([&src, &decode, &convert])
-            .map_err(|e| VmsError::Media(format!("add clip elements: {e}")))?;
-
-        let concat_sink = concat
-            .request_pad_simple("sink_%u")
-            .ok_or_else(|| VmsError::Media("concat: could not request sink pad".into()))?;
-
-        let convert_src = convert
-            .static_pad("src")
-            .ok_or_else(|| VmsError::Media("videoconvert has no src pad".into()))?;
-
-        convert_src
-            .link(&concat_sink)
-            .map_err(|e| VmsError::Media(format!("link convert→concat: {e}")))?;
-
-        src.link(&decode)
-            .map_err(|e| VmsError::Media(format!("link src→decode: {e}")))?;
-
-        gst_util::wire_decodebin(&decode, &convert, &pipeline);
-    }
-
-    gst_util::run_to_file(&pipeline, output)
-}
-
-// -- Helpers --
-
-fn make_muxer(format: &str) -> Result<gstreamer::Element, VmsError> {
-    let factory = match format {
-        "mp4" | "m4v" => "mp4mux",
-        "mkv" => "matroskamux",
-        "avi" => "avimux",
-        "ts" | "mpeg-ts" => "mpegtsmux",
-        "webm" => "webmmux",
-        other => {
-            tracing::warn!("merge_clips: unknown format '{other}', falling back to mp4mux");
-            "mp4mux"
-        }
-    };
-
-    gstreamer::ElementFactory::make(factory)
-        .build()
-        .map_err(|e| VmsError::Media(format!("{factory}: {e}")))
+    encode_files(clips, output, &job)
 }
 
 // -- Tests --
@@ -222,6 +111,9 @@ fn make_muxer(format: &str) -> Result<gstreamer::Element, VmsError> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use super::merge_files;
+    use crate::handlers::test_clips::*;
 
     fn clips(n: usize) -> Vec<PathBuf> {
         (0..n)
@@ -246,43 +138,27 @@ mod tests {
     }
 
     #[test]
-    fn av1_clips_merge_to_av1() {
-        use super::{gst_util, merge_blocking};
-
-        gstreamer::init().ok();
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let inputs: Vec<PathBuf> = (0..2)
-            .map(|i| dir.join(format!("merge_av1_in{i}_{pid}.mp4")))
-            .collect();
-        for clip in &inputs {
-            gst_util::make_test_clip_with(clip, "svtav1enc");
+    fn h264_clips_merge_into_one() {
+        if !openh264() {
+            return;
         }
-        let output = dir.join(format!("merge_av1_out_{pid}.mp4"));
-
-        merge_blocking(&inputs, "mp4", None, &output).unwrap();
-
-        assert_eq!(
-            gst_util::probe_video_codec(&output).as_deref(),
-            Some("video/x-av1")
-        );
-        for clip in inputs.iter().chain([&output]) {
-            std::fs::remove_file(clip).ok();
-        }
+        let out = output("merge_h264");
+        merge_files(&[h264_clip(), h264_clip()], None, &out).unwrap();
+        let v = vms_media::video_info(&out).unwrap();
+        assert_eq!((v.codec, v.width, v.height), ("h264", 64, 64));
+        // The decoder isn't drained, so a clip's last picture can be missing.
+        assert!(v.frames >= 38, "{} frames", v.frames);
+        std::fs::remove_file(&out).ok();
     }
 
     #[test]
     fn large_h265_clips_merge_to_scaled_h264() {
-        use super::{gst_util, merge_blocking};
-
-        gstreamer::init().ok();
-        let clip = gst_util::large_h265_clip();
-        let output =
-            std::env::temp_dir().join(format!("merge_h265_out_{}.mp4", std::process::id()));
-
-        merge_blocking(&[clip.clone(), clip], "mp4", None, &output).unwrap();
-
-        gst_util::assert_scaled_h264(&output);
-        std::fs::remove_file(&output).ok();
+        if !openh264() {
+            return;
+        }
+        let out = output("merge_h265");
+        merge_files(&[large_h265_clip(), large_h265_clip()], None, &out).unwrap();
+        assert_scaled_h264(&out);
+        std::fs::remove_file(&out).ok();
     }
 }

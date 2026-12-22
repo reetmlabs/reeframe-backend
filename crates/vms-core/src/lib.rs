@@ -65,7 +65,7 @@ pub use node::{NodeInput, NodeOutput, TransferProgress};
 
 pub use plugin::{
     AnalyticsCapability, AnalyticsProvider, AuditEntry, AuditOutcome, AuditSink, AuthClaims,
-    AuthProvider, BoundingBox, ClusterCoordinator, Detection,
+    AuthProvider, BoundingBox, ClusterCoordinator, Detection, LogAuditSink,
 };
 
 pub use source::SourceType;

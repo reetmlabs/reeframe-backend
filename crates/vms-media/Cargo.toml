@@ -3,17 +3,18 @@ name    = "vms-media"
 version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
+# Passes the reeflow SDK's library folder on to dependents, see build.rs.
+links   = "vms_media"
 
 [dependencies]
 vms-core      = { path = "../vms-core" }
 tokio         = { workspace = true }
 futures       = { workspace = true }
 dashmap       = { workspace = true }
-gstreamer             = { workspace = true }
-gstreamer-app         = { workspace = true }
-gstreamer-video       = { workspace = true }
-gstreamer-rtsp-server = { workspace = true }
-glib                  = { workspace = true }
+reeflow       = { workspace = true }
+# Only for DEP_REEFLOW_LIB, the SDK's library folder, in build.rs.
+reeflow-sys   = { workspace = true }
+serde         = { workspace = true }
 bytes         = { workspace = true }
 uuid          = { workspace = true }
 chrono        = { workspace = true }
@@ -29,4 +30,5 @@ base64        = { workspace = true }
 prometheus    = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

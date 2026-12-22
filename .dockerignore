@@ -14,3 +14,6 @@ target/
 # Design docs and test helpers not needed inside the image
 design-notes/
 test_camera_server.py
+
+# The reeflow SDK download; the image fetches its own
+.reeflow-sdk/

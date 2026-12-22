@@ -1,104 +1,40 @@
-# CI runner requirements
+# CI
 
-The `lint` and `test` jobs of `.github/workflows/ci.yml` run on GitHub-hosted
-`ubuntu-24.04` runners by default. When the organization variable
-`CI_SELF_HOSTED` is `true`, pushes to main and pull requests from branches in
-this repo run them on a self-hosted runner with the labels `self-hosted`,
-`linux`, `x64` and `wsl` instead. Pull requests from forks always run on
-GitHub-hosted runners.
+The jobs of `.github/workflows/ci.yml` (fmt, clippy and the licence check,
+and the tests) and of `.github/workflows/release.yml` run on GitHub-hosted
+runners only: `ubuntu-24.04`, and Debian 12 containers on it for the release
+build and the package tests.
 
-## Turning the self-hosted runner on and off
+## The reeflow SDK
 
-In the organization settings, open Secrets and variables > Actions > Variables
-and set `CI_SELF_HOSTED`:
+vms-media links the public reeflow SDK release (libreeflow and the LGPL
+FFmpeg libraries beside it), through the `reeflow` and `reeflow-sys` crates
+from reetmlabs/reeframe-reeflow-sdk, pinned to a commit in `Cargo.toml`. The
+jobs run `dist/sdk/fetch-sdk.sh`, which downloads the release archive with
+its `SHA256SUMS` and minisign signature into `.reeflow-sdk` (cached by the
+script's hash) and checks the archive against the hash the script pins.
+`.cargo/config.toml` points `REEFLOW_SDK_ARCHIVE` at it, and reeflow-sys
+checks the signature with the release key and the archive against
+`SHA256SUMS` before it links it. No credentials are needed.
 
-- `true`: use the self-hosted runner. Register it and bring it online first,
-  or lint and test stay queued.
-- `false` (or delete the variable): use GitHub-hosted runners.
-
-The change applies to workflow runs started after it.
-
-The runner user has no sudo, so CI skips every setup step that needs root on
-the self-hosted runner. The runner image must already contain everything below.
-When the workflow changes one of these, update this file in the same pull
-request.
-
-## Operating system
-
-Ubuntu 24.04 (x86_64).
-
-## Apt packages
+The SDK needs `libdrm.so.2` (the `libdrm2` package) at run time, and `xz`
+to unpack it. Binaries and tests carry an rpath to the SDK's `lib/`, so they
+need no `LD_LIBRARY_PATH`. Locally:
 
 ```sh
-apt-get update
-apt-get install -y --no-install-recommends \
-  git curl ca-certificates xz-utils build-essential \
-  pkg-config \
-  libgstreamer1.0-dev \
-  libgstreamer-plugins-base1.0-dev \
-  libgstreamer-plugins-bad1.0-dev \
-  libgstrtspserver-1.0-dev \
-  gstreamer1.0-plugins-good \
-  gstreamer1.0-x \
-  gstreamer1.0-plugins-bad \
-  gstreamer1.0-libav \
-  gstreamer1.0-nice \
-  gstreamer1.0-tools
+dist/sdk/fetch-sdk.sh
+cargo test --workspace --all-targets
 ```
 
-The first line (git, curl, a C toolchain) is what a GitHub-hosted image has by
-default; the rest matches the workflow.
+H.264 encoding tests run only with an H.264 encoder: a GPU one (VA-API or
+NVENC), or Cisco's OpenH264 at `REEFLOW_OPENH264` (`dist/fetch-openh264.sh
+<path>` downloads it). Without one they are skipped. GitHub's runners have
+no GPU.
 
-## LGPL FFmpeg and gst-libav 1.24.2
+## Tools
 
-The tests decode with the same LGPL FFmpeg and gst-libav 1.24.2 the Ubuntu
-package ships, and GStreamer loads only those and the system plugins that link
-no GPL library, as the service does. Ubuntu's own gst-libav is 1.24.1, which
-leaks memory per decoded frame, and links the distro FFmpeg with x264 and x265.
-Build it with the script the packages and the GitHub-hosted jobs use, which
-checks the tarballs' SHA-256 and installs its own build dependencies, as root
-from a checkout:
-
-```sh
-dist/libav/build.sh ubuntu24.04 /opt/reeframe-libav
-```
-
-Rebuild it whenever `dist/libav/build.sh` changes. The test job copies it,
-builds the plugin folder next to it with `dist/libav/plugin-dir.sh` and points
-`GST_PLUGIN_SYSTEM_PATH_1_0` there, so the system gst-libav can stay installed
-as it is. The job fails with an error pointing here unless `gst-inspect-1.0
-libav` then reports version 1.24.2 from that folder. To check by hand as the
-runner user:
-
-```sh
-cp -a /opt/reeframe-libav/root/usr/lib/reeframe /tmp/reeframe
-dist/libav/plugin-dir.sh /tmp/reeframe
-GST_PLUGIN_SYSTEM_PATH_1_0=/tmp/reeframe/plugins GST_REGISTRY_1_0=/tmp/registry.bin \
-  gst-inspect-1.0 libav | grep -E 'Filename|Version'
-```
-
-## Rust
-
-Install rustup for the runner user (no root needed). CI calls
-`dtolnay/rust-toolchain@stable` on every run, which updates to the latest
-stable toolchain through rustup, with these components:
-
-- rustfmt
-- clippy
-
-## cargo-deny
-
-cargo-deny 0.22.2, on the runner user's `PATH`. The version is pinned as
-`CARGO_DENY_VERSION` at the top of `ci.yml`; keep the two the same.
-CI runs `Swatinem/rust-cache` with `cache-bin: "false"`, so it leaves
-`~/.cargo/bin` alone and does not remove binaries installed there.
-
-```sh
-cargo install --locked cargo-deny --version 0.22.2
-```
-
-## Other
-
-- Network access to github.com, crates.io, static.rust-lang.org and the GitHub
-  Actions cache service (used by `Swatinem/rust-cache`).
-- Docker is not needed.
+- Rust through `dtolnay/rust-toolchain`, with rustfmt and clippy; the
+  version comes from `rust-toolchain.toml`.
+- cargo-deny, at the version `CARGO_DENY_VERSION` in `ci.yml` pins.
+- Neither the daemon nor the tests use GStreamer: the tests loop MP4
+  fixtures over RTSP with the SDK's test camera.

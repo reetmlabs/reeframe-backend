@@ -5,22 +5,15 @@ use std::{
     time::Duration,
 };
 
-use gstreamer::prelude::*;
-
 use tokio::sync::mpsc;
 use uuid::Uuid;
 use vms_core::event::Event;
 use vms_core::{RecordingChunkEvent, VmsError};
 
-use crate::camera_stream;
-use crate::camera_stream::{build_camera_stream, spawn_monitor, ChunkNaming};
 use crate::motion::MotionMode;
-use crate::motion_branch::{self, MotionHandle};
-use crate::restream::{RestreamServer, StreamQuality};
+use crate::reeflow_media::{ReeflowMedia, ReeflowSettings, Use};
+use crate::restream::StreamQuality;
 use crate::ring_buffer::RingBuffer;
-use crate::ring_buffer_branch;
-use crate::sub_stream::{build_sub_stream, spawn_sub_monitor};
-use crate::thumbnail_branch::{self, ThumbnailHandle};
 
 // -- Config --
 
@@ -36,14 +29,18 @@ pub struct MediaConfig {
     pub rtsp_public_host: Option<String>,
     /// Port advertised in restream URLs instead of the bind port.
     pub rtsp_public_port: Option<u16>,
-    /// Threads that handle RTSP restream clients (default: 4).
-    pub rtsp_client_threads: u16,
     /// Minimum spacing between timeline thumbnail captures, in seconds
     /// (default: 30).
     pub thumbnail_interval_secs: u64,
-    /// How long a camera pipeline may receive no data before it is restarted
+    /// How long a camera stream may receive no data before it is restarted
     /// (default: 20 s).
     pub stall_timeout: Duration,
+    /// Threads of the reeflow engine (default: 1). The first manager in the
+    /// process starts the engine, so later managers share its threads.
+    pub reeflow_worker_threads: usize,
+    /// Digest credentials for viewers of the restream server; none asked
+    /// when `None` (default).
+    pub restream_credentials: Option<crate::RestreamCredentials>,
 }
 
 impl Default for MediaConfig {
@@ -54,52 +51,12 @@ impl Default for MediaConfig {
             rtsp_bind: "0.0.0.0:8554".into(),
             rtsp_public_host: None,
             rtsp_public_port: None,
-            rtsp_client_threads: 4,
             thumbnail_interval_secs: 30,
             stall_timeout: Duration::from_secs(20),
+            reeflow_worker_threads: crate::engine::DEFAULT_WORKER_THREADS,
+            restream_credentials: None,
         }
     }
-}
-
-// -- Internal per-camera handle --
-
-struct CameraHandle {
-    /// Keeps the pipeline alive alongside the monitor task.
-    #[allow(dead_code)]
-    pipeline: gstreamer::Pipeline,
-    /// The RTSP source URL this camera was started with.
-    rtsp_url: String,
-    /// The camera's sub stream, opened only once analytics or a sub restream
-    /// need it.
-    sub_rtsp_url: Option<String>,
-    /// Send `()` to ask the monitor task to shut down cleanly.
-    shutdown_tx: tokio::sync::oneshot::Sender<()>,
-    /// Join handle for the bus-monitor / reconnect task.
-    task: tokio::task::JoinHandle<()>,
-    /// Shared with the monitor task, so `start_recording`/`stop_recording`
-    /// use the same `ChunkNaming` state the monitor refreshes on reconnect.
-    naming: Arc<ChunkNaming>,
-}
-
-/// A camera's optional sub-stream pipeline (`rtspsrc -> [depay|parse] -> tee`,
-/// no recording branch). See `sub_stream.rs`.
-struct SubStreamHandle {
-    pipeline: gstreamer::Pipeline,
-    /// The RTSP source URL this sub-stream was started with, used when a
-    /// sub-quality restream has to probe the codec.
-    sub_rtsp_url: String,
-    shutdown_tx: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-/// Name of the main pipeline's tee element for a camera.
-fn main_tee_name(camera_id: Uuid) -> String {
-    format!("cam_{}_tee", camera_id.as_simple())
-}
-
-/// Name of the sub-stream pipeline's tee element for a camera.
-fn sub_tee_name(camera_id: Uuid) -> String {
-    format!("cam_{}_subtee", camera_id.as_simple())
 }
 
 /// Motion runs when the camera's switch is on (unset counts as off) or a
@@ -113,6 +70,9 @@ fn motion_wanted(enabled: Option<bool>, required: bool) -> bool {
 fn thumbnails_wanted(enabled: Option<bool>, recording: bool) -> bool {
     enabled.unwrap_or(false) && recording
 }
+
+/// How long a restream waits for the camera's first video to learn its codec.
+const CODEC_WAIT: Duration = Duration::from_secs(10);
 
 /// Suffixes of temp files that are renamed or deleted once their write
 /// finishes, so any still present at startup are partial writes.
@@ -166,56 +126,16 @@ fn remove_if_stale_tmp(path: &Path) {
 
 // -- MediaManager --
 
-/// Manages per-camera GStreamer pipelines.
+/// Manages the cameras, which run on reeflow.
 ///
-/// Each started camera gets one live pipeline:
-/// `rtspsrc -> [depay] -> [parse] -> tee`, with the codec elements picked from
-/// the SDP.
-///
-/// Recording is a `queue -> splitmuxsink` branch on the tee, attached by
-/// [`start_recording`](Self::start_recording) and removed by
-/// [`stop_recording`](Self::stop_recording). The restream, ring buffer, motion
-/// detection and thumbnail capture tap the same tee. Going live never implies
-/// recording.
-///
-/// The main pipeline stays open only while something needs it: recording, the
-/// main restream, a ring buffer, or a hold from [`hold_live`](Self::hold_live).
-/// Once the last of those goes away it closes, so an idle camera doesn't keep
-/// a high-bitrate connection (and one of its few RTSP sessions) open.
-///
-/// A background tokio task watches the GStreamer bus for errors and EOS and
-/// reconnects with exponential backoff (2 s to 60 s).
+/// A camera's main stream stays open only while something needs it:
+/// recording, the main restream, a ring buffer, or a hold from
+/// [`hold_live`](Self::hold_live). Once the last of those goes away it
+/// closes, so an idle camera doesn't keep a high-bitrate connection (and one
+/// of its few RTSP sessions) open. The sub stream opens for a sub restream or
+/// analytics. Going live never implies recording.
 pub struct MediaManager {
     config: MediaConfig,
-    cameras: Mutex<HashMap<Uuid, CameraHandle>>,
-    /// Per-camera lock held while starting the main pipeline and attaching a
-    /// branch, and while deciding to close it, so a close can't race a start
-    /// that is about to use the pipeline. Per camera because a start can wait
-    /// seconds for the codec.
-    main_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
-    /// Cameras held open by [`hold_live`](Self::hold_live).
-    held: Mutex<HashSet<Uuid>>,
-    /// Cameras with a ring buffer attached. Tracked here because the branch
-    /// detaches asynchronously, so the pipeline graph can't be asked.
-    ring_buffers: Mutex<HashSet<Uuid>>,
-    /// Per-camera sub-stream pipeline. Exists only while the camera has a
-    /// configured sub-stream and a sub restream or analytics branch uses it.
-    sub_streams: Mutex<HashMap<Uuid, SubStreamHandle>>,
-    restream: Arc<RestreamServer>,
-    /// Sender used to publish `Event`s (motion, scene-change, tamper,
-    /// signal-loss) produced by [`motion_branch`] onto the daemon's
-    /// event-bus bridge.
-    event_tx: mpsc::UnboundedSender<Event>,
-    /// Sender used to publish `RecordingChunkEvent`s as `splitmuxsink`
-    /// opens/closes each chunk, for whichever task actually has DB access
-    /// to turn them into `recordings` rows.
-    chunk_event_tx: mpsc::UnboundedSender<RecordingChunkEvent>,
-    /// Sends the camera's ID each time its main pipeline reaches `Playing`,
-    /// both when the main pipeline starts and on every successful
-    /// reconnect. The task with DB access uses it to re-apply persisted
-    /// recording intent; this crate has no `vms-db` dependency.
-    pipeline_live_tx: mpsc::UnboundedSender<Uuid>,
-    motion: Mutex<HashMap<Uuid, MotionHandle>>,
     /// Each camera's `motion_detection_enabled`. A camera missing here counts
     /// as disabled (see `motion_wanted`).
     motion_enabled: Mutex<HashMap<Uuid, bool>>,
@@ -225,22 +145,21 @@ pub struct MediaManager {
     /// Each camera's motion detection mode. A camera missing here uses the
     /// default.
     motion_modes: Mutex<HashMap<Uuid, MotionMode>>,
-    thumbnails: Mutex<HashMap<Uuid, ThumbnailHandle>>,
     /// Each camera's `thumbnails_enabled`. A camera missing here counts as
     /// disabled, matching the column default.
     thumbnails_enabled: Mutex<HashMap<Uuid, bool>>,
+    reeflow: Arc<ReeflowMedia>,
+    catalog: Arc<crate::ChunkCatalog>,
 }
 
 impl MediaManager {
-    /// Create a new `MediaManager`, initialise GStreamer and reject a leaking gst-libav.
-    ///
-    /// `gstreamer::init()` is idempotent, so this is safe to call more than
-    /// once.
+    /// Create a new `MediaManager` and start the reeflow engine and its RTSP
+    /// restream server. Must be called on a Tokio runtime.
     ///
     /// `event_tx` receives motion, scene-change and tamper events; it is the
     /// same channel `vms-sources` adapters publish onto, bridged to the
     /// `EventBus` in `main.rs`. `chunk_event_tx` carries recording-chunk
-    /// lifecycle events and `pipeline_live_tx` announces pipelines coming up.
+    /// lifecycle events and `pipeline_live_tx` announces cameras coming up.
     /// The channels keep this crate free of `vms-db`/`vms-engine` dependencies.
     pub fn new(
         config: MediaConfig,
@@ -248,223 +167,124 @@ impl MediaManager {
         chunk_event_tx: mpsc::UnboundedSender<RecordingChunkEvent>,
         pipeline_live_tx: mpsc::UnboundedSender<Uuid>,
     ) -> Result<Self, VmsError> {
-        gstreamer::init().map_err(|e| VmsError::Media(format!("GStreamer init failed: {e}")))?;
-        crate::plugin_check::check_installed_libav()?;
         std::fs::create_dir_all(&config.recording_dir)?;
         cleanup_stale_tmp_files(&config.recording_dir);
-        let restream = Arc::new(RestreamServer::new(
-            &config.rtsp_bind,
-            config.rtsp_public_host.clone(),
-            config.rtsp_public_port,
-            config.rtsp_client_threads,
-        )?);
+        let engine = crate::engine::engine(config.reeflow_worker_threads)?;
+        let settings = ReeflowSettings {
+            rtsp_bind: config.rtsp_bind.clone(),
+            public_host: config.rtsp_public_host.clone(),
+            public_port: config.rtsp_public_port,
+            stall_timeout: config.stall_timeout,
+            recording_dir: config.recording_dir.clone(),
+            chunk_duration: Duration::from_secs(config.chunk_duration_secs),
+            credentials: config.restream_credentials.clone(),
+        };
+        let reeflow =
+            ReeflowMedia::start(engine, settings, pipeline_live_tx, chunk_event_tx, event_tx)?;
+        tracing::info!(
+            worker_threads = config.reeflow_worker_threads,
+            "reeflow engine started"
+        );
         Ok(Self {
+            catalog: Arc::new(crate::ChunkCatalog::new(&config.recording_dir)),
             config,
-            cameras: Mutex::new(HashMap::new()),
-            main_locks: Mutex::new(HashMap::new()),
-            held: Mutex::new(HashSet::new()),
-            ring_buffers: Mutex::new(HashSet::new()),
-            sub_streams: Mutex::new(HashMap::new()),
-            restream,
-            event_tx,
-            chunk_event_tx,
-            pipeline_live_tx,
-            motion: Mutex::new(HashMap::new()),
+            reeflow: Arc::new(reeflow),
             motion_enabled: Mutex::new(HashMap::new()),
             motion_required: Mutex::new(HashSet::new()),
             motion_modes: Mutex::new(HashMap::new()),
-            thumbnails: Mutex::new(HashMap::new()),
             thumbnails_enabled: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Keep the camera's main live pipeline (`rtspsrc -> tee`, no recording)
-    /// open, starting it if needed, until [`release_live`](Self::release_live).
-    /// For automation pipelines that use the camera. Use
-    /// [`start_recording`](Self::start_recording) to record.
+    /// Keep the camera's main stream open, opening it if needed, until
+    /// [`release_live`](Self::release_live). For automation pipelines that
+    /// use the camera. Use [`start_recording`](Self::start_recording) to record.
     ///
     /// `sub_rtsp_url` is the camera's low-resolution sub stream, if it has
     /// one (credentials already in the URL, same as `rtsp_url`). It is only
     /// opened when motion detection, thumbnails or a sub restream need it, so a
-    /// camera that just records holds a single connection. Analytics fall
-    /// back to the main stream when there is no sub stream or it fails to
-    /// start.
+    /// camera that just records holds a single connection.
     pub async fn hold_live(
         &self,
         camera_id: Uuid,
         rtsp_url: &str,
         sub_rtsp_url: Option<&str>,
     ) -> Result<(), VmsError> {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        self.start_main(camera_id, rtsp_url, sub_rtsp_url).await?;
-        self.held.lock().unwrap().insert(camera_id);
-        Ok(())
-    }
-
-    /// Undo [`hold_live`](Self::hold_live), closing the main pipeline if
-    /// nothing else needs it.
-    pub async fn release_live(&self, camera_id: Uuid) {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        self.held.lock().unwrap().remove(&camera_id);
-        self.close_main_if_unused(camera_id).await;
-    }
-
-    fn main_lock(&self, camera_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        self.main_locks
-            .lock()
-            .unwrap()
-            .entry(camera_id)
-            .or_default()
-            .clone()
-    }
-
-    /// Start the main pipeline if it isn't running. The caller holds the
-    /// camera's `main_lock`.
-    async fn start_main(
-        &self,
-        camera_id: Uuid,
-        rtsp_url: &str,
-        sub_rtsp_url: Option<&str>,
-    ) -> Result<(), VmsError> {
-        {
-            if self.cameras.lock().unwrap().contains_key(&camera_id) {
-                return Ok(());
-            }
-
-            let (pipeline, naming) = build_camera_stream(camera_id, rtsp_url)?;
-
-            pipeline
-                .set_state(gstreamer::State::Playing)
-                .map_err(|e| VmsError::Media(format!("start pipeline {camera_id}: {e}")))?;
-
-            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-            let task = spawn_monitor(
-                camera_id,
-                pipeline.clone(),
-                naming.clone(),
-                self.config.recording_dir.clone(),
-                self.config.chunk_duration_secs,
-                self.config.stall_timeout,
-                self.chunk_event_tx.clone(),
-                self.pipeline_live_tx.clone(),
-                shutdown_rx,
-            );
-
-            self.cameras.lock().unwrap().insert(
-                camera_id,
-                CameraHandle {
-                    pipeline,
-                    rtsp_url: rtsp_url.to_owned(),
-                    sub_rtsp_url: sub_rtsp_url.map(str::to_owned),
-                    shutdown_tx,
-                    task,
-                    naming,
-                },
-            );
-            // Only after the camera is registered: listeners (recording intent)
-            // call back into `start_recording`, which must find it running.
-            let _ = self.pipeline_live_tx.send(camera_id);
-        }
-
-        tracing::info!(camera_id = %camera_id, rtsp_url, "Live pipeline started");
+        let r = &self.reeflow;
+        r.set_urls(camera_id, rtsp_url, sub_rtsp_url).await;
+        r.open(camera_id, StreamQuality::Main, rtsp_url, Use::Held);
         self.reconcile_analytics(camera_id).await;
         Ok(())
     }
 
-    /// Start recording for a camera: ensures the live pipeline is running
-    /// (starting it if not), then attaches the recording branch
-    /// (`queue -> splitmuxsink`) to its tee. No-op if already recording.
+    /// Undo [`hold_live`](Self::hold_live), closing the main stream if
+    /// nothing else needs it.
+    pub async fn release_live(&self, camera_id: Uuid) {
+        self.reeflow
+            .release(camera_id, StreamQuality::Main, Use::Held)
+            .await;
+        self.reconcile_analytics(camera_id).await;
+    }
+
+    /// Starts WebRTC sessions, which play the cameras and, as `hosts` allows,
+    /// talk to them and play the Chunks in
+    /// [`playback_catalog`](Self::playback_catalog).
+    pub async fn start_live_sessions(
+        &self,
+        config: crate::LiveConfig,
+        hosts: crate::LiveHosts,
+    ) -> Result<crate::LiveSessions, VmsError> {
+        crate::reeflow_live::start(&self.reeflow, config, hosts, self.catalog.clone()).await
+    }
+
+    /// The credentials RTSP restream viewers need, when the restream server
+    /// asks for them.
+    pub fn restream_credentials(&self) -> Option<&crate::RestreamCredentials> {
+        self.config.restream_credentials.as_ref()
+    }
+
+    /// The Chunks WebRTC sessions may play. The owner of the recordings
+    /// table keeps it filled.
+    pub fn playback_catalog(&self) -> Arc<crate::ChunkCatalog> {
+        self.catalog.clone()
+    }
+
+    /// Start recording for a camera, opening its main stream if needed.
+    /// No-op if already recording.
     pub async fn start_recording(
         &self,
         camera_id: Uuid,
         rtsp_url: &str,
         sub_rtsp_url: Option<&str>,
     ) -> Result<(), VmsError> {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        self.start_main(camera_id, rtsp_url, sub_rtsp_url).await?;
-
-        let (pipeline, naming) = {
-            let cameras = self.cameras.lock().unwrap();
-            let h = cameras
-                .get(&camera_id)
-                .ok_or_else(|| VmsError::Media(format!("camera {camera_id} is not running")))?;
-            (h.pipeline.clone(), h.naming.clone())
-        };
-
-        // Wait for the codec elements to link into the tee first. If the
-        // recording branch attaches earlier, `splitmuxsink` can link ahead
-        // of them and the video link fails for good.
-        camera_stream::wait_for_codec_wired(&pipeline, camera_id).await?;
-
-        camera_stream::attach_recording_branch(
-            camera_id,
-            &pipeline,
-            &naming,
-            &self.chunk_event_tx,
-            &self.config.recording_dir,
-            self.config.chunk_duration_secs,
-        )?;
-
-        tracing::info!(camera_id = %camera_id, "Recording started");
+        let r = &self.reeflow;
+        r.set_urls(camera_id, rtsp_url, sub_rtsp_url).await;
+        r.start_recording(camera_id, rtsp_url);
         self.reconcile_analytics(camera_id).await;
         Ok(())
     }
 
-    /// Stop recording for a camera by detaching the recording branch, then
-    /// close the main pipeline if nothing else needs it. Waits for the branch
-    /// to leave the pipeline first, holding the camera's `main_lock` so
-    /// nothing attaches in between. No-op if the camera is not recording or
-    /// not live.
+    /// Stop recording for a camera, then close the main stream if nothing
+    /// else needs it. No-op if the camera is not recording.
     pub async fn stop_recording(&self, camera_id: Uuid) -> Result<(), VmsError> {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        let Some((pipeline, naming)) = self
-            .cameras
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .map(|h| (h.pipeline.clone(), h.naming.clone()))
-        else {
-            return Ok(());
-        };
-        if let Some(detached) =
-            camera_stream::detach_recording_branch(camera_id, &pipeline, &naming)?
-        {
-            detached.await.ok();
-        }
-        tracing::info!(camera_id = %camera_id, "Recording stopped");
+        self.reeflow.stop_recording(camera_id).await;
         self.reconcile_analytics(camera_id).await;
-        self.close_main_if_unused(camera_id).await;
         Ok(())
     }
 
-    /// Return `true` if a recording branch is currently attached for `camera_id`.
+    /// Return `true` if the camera is recording.
     pub fn is_recording(&self, camera_id: Uuid) -> bool {
-        self.cameras
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .map(|h| camera_stream::is_recording_attached(camera_id, &h.pipeline))
-            .unwrap_or(false)
+        self.reeflow.is_recording(camera_id)
     }
 
-    /// Start an RTSP restream mount for a camera, bridged from the main pipeline
-    /// for [`StreamQuality::Main`] or the sub-stream pipeline for
-    /// [`StreamQuality::Sub`]. The needed pipeline is started on demand if it
-    /// is not running. The restream itself never opens another connection to
-    /// the camera.
+    /// Start the RTSP restream of a camera's main or sub stream, opening that
+    /// stream if needed. The restream never opens another connection to the
+    /// camera.
     ///
-    /// `rtsp_url`/`sub_rtsp_url` are only used to start a pipeline that is
-    /// not running yet. `StreamQuality::Sub` needs `sub_rtsp_url` the first
-    /// time it is requested for a camera.
-    ///
-    /// With `cached_codec` set, the codec probe is skipped. Otherwise a short
-    /// separate connection probes the stream, which can take up to 10 s.
-    /// Returns the codec in use so the caller can persist it. Main and sub
-    /// streams are assumed to share one encoding, matching the camera's
+    /// `StreamQuality::Sub` needs `sub_rtsp_url`. With `cached_codec` set,
+    /// the restream doesn't wait for the camera's first video to learn the
+    /// codec. Returns the codec in use so the caller can persist it. Main and
+    /// sub streams are assumed to share one encoding, matching the camera's
     /// single `codec` DB column.
     pub async fn start_restream(
         &self,
@@ -474,311 +294,92 @@ impl MediaManager {
         sub_rtsp_url: Option<&str>,
         cached_codec: Option<&str>,
     ) -> Result<String, VmsError> {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        if self.restream.is_restreaming(camera_id, quality) {
-            return Ok(self.restream.codec(camera_id, quality).unwrap_or_default());
+        let r = &self.reeflow;
+        if r.uses(camera_id, quality, Use::Restream) {
+            return Ok(r.current_codec(camera_id, quality).unwrap_or_default());
         }
-
-        let (pipeline, tee_name, probe_url) = match quality {
-            StreamQuality::Main => {
-                self.start_main(camera_id, rtsp_url, sub_rtsp_url).await?;
-                let cameras = self.cameras.lock().unwrap();
-                let h = cameras
-                    .get(&camera_id)
-                    .expect("start_main just inserted this camera");
-                (
-                    h.pipeline.clone(),
-                    main_tee_name(camera_id),
-                    h.rtsp_url.clone(),
-                )
-            }
-            StreamQuality::Sub => {
-                if !self.sub_streams.lock().unwrap().contains_key(&camera_id) {
-                    let sub_url = sub_rtsp_url.ok_or_else(|| {
-                        VmsError::Media(format!(
-                            "camera {camera_id} has no sub-stream configured, cannot start sub restream"
-                        ))
-                    })?;
-                    self.start_sub_stream(camera_id, sub_url)?;
-                }
-                let subs = self.sub_streams.lock().unwrap();
-                let h = subs
-                    .get(&camera_id)
-                    .expect("start_sub_stream just inserted this camera");
-                (
-                    h.pipeline.clone(),
-                    sub_tee_name(camera_id),
-                    h.sub_rtsp_url.clone(),
-                )
-            }
+        r.set_urls(camera_id, rtsp_url, sub_rtsp_url).await;
+        let url = match quality {
+            StreamQuality::Main => rtsp_url,
+            StreamQuality::Sub => sub_rtsp_url.ok_or_else(|| {
+                VmsError::Media(format!(
+                    "camera {camera_id} has no sub-stream configured, cannot start sub restream"
+                ))
+            })?,
         };
-
+        r.open(camera_id, quality, url, Use::Restream);
         let codec = match cached_codec {
-            Some(c) => c.to_owned(),
-            None => crate::restream::probe_codec(&probe_url).await?,
+            Some(c) => Some(c.to_owned()),
+            None => r.codec(camera_id, quality, CODEC_WAIT).await,
         };
-
-        self.restream
-            .start_restream(camera_id, quality, &pipeline, &tee_name, &codec)?;
-        self.reconcile_analytics(camera_id).await;
-        Ok(codec)
-    }
-
-    /// Stop an RTSP restream mount for a camera/quality, then close the sub
-    /// stream and main pipeline if nothing else uses them. No-op if not
-    /// restreaming.
-    pub async fn stop_restream(&self, camera_id: Uuid, quality: StreamQuality) {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        self.detach_restream(camera_id, quality);
-        self.reconcile_analytics(camera_id).await;
-        self.close_main_if_unused(camera_id).await;
-    }
-
-    fn detach_restream(&self, camera_id: Uuid, quality: StreamQuality) {
-        let pipeline = match quality {
-            StreamQuality::Main => self
-                .cameras
-                .lock()
-                .unwrap()
-                .get(&camera_id)
-                .map(|h| h.pipeline.clone()),
-            StreamQuality::Sub => self
-                .sub_streams
-                .lock()
-                .unwrap()
-                .get(&camera_id)
-                .map(|h| h.pipeline.clone()),
+        let published = match codec {
+            Some(codec) => r.publish(camera_id, quality).map(|()| codec),
+            None => Err(VmsError::Media(format!(
+                "camera {camera_id} sent no video within {} s",
+                CODEC_WAIT.as_secs()
+            ))),
         };
-        let Some(pipeline) = pipeline else {
-            return;
-        };
-        self.restream.stop_restream(camera_id, quality, &pipeline);
-    }
-
-    /// Stop the live pipeline for a camera, along with its recording branch,
-    /// sub-stream pipeline, analytics branches and restream mounts.
-    ///
-    /// Analytics and restreams are detached first, while both pipelines are
-    /// still `Playing`, so their blocking pad probes can fire. Then the
-    /// sub-stream pipeline is stopped, then the main one. The recording
-    /// branch needs no separate detach because the whole pipeline goes to
-    /// `Null`.
-    pub async fn stop_live(&self, camera_id: Uuid) -> Result<(), VmsError> {
-        let lock = self.main_lock(camera_id);
-        let _guard = lock.lock().await;
-        self.held.lock().unwrap().remove(&camera_id);
-        self.ring_buffers.lock().unwrap().remove(&camera_id);
-        self.stop_motion_detection(camera_id).await;
-        self.stop_thumbnail_capture(camera_id).await;
-        self.detach_restream(camera_id, StreamQuality::Main);
-        self.detach_restream(camera_id, StreamQuality::Sub);
-        self.stop_sub_stream(camera_id).await;
-
-        let handle = self.cameras.lock().unwrap().remove(&camera_id);
-        if let Some(h) = handle {
-            let _ = h.shutdown_tx.send(());
-            h.task.await.ok();
-            tracing::info!(camera_id = %camera_id, "Live pipeline stopped");
-        }
-
-        Ok(())
-    }
-
-    /// Stop all pipelines, analytics branches and restream mounts, and wait for
-    /// the monitor and analyzer tasks to exit.
-    pub async fn shutdown(&self) -> Result<(), VmsError> {
-        let motion_handles: Vec<MotionHandle> = {
-            let mut motion = self.motion.lock().unwrap();
-            motion.drain().map(|(_, h)| h).collect()
-        };
-        for h in motion_handles {
-            h.stop().await;
-        }
-
-        let thumbnail_handles: Vec<ThumbnailHandle> = {
-            let mut thumbnails = self.thumbnails.lock().unwrap();
-            thumbnails.drain().map(|(_, h)| h).collect()
-        };
-        for h in thumbnail_handles {
-            h.stop().await;
-        }
-
-        // Restream mounts must be torn down before the pipelines they're
-        // bridged from.
-        let camera_ids: Vec<Uuid> = self.cameras.lock().unwrap().keys().copied().collect();
-        for id in camera_ids {
-            self.detach_restream(id, StreamQuality::Main);
-            self.detach_restream(id, StreamQuality::Sub);
-        }
-
-        let sub_handles: Vec<(Uuid, SubStreamHandle)> = {
-            let mut subs = self.sub_streams.lock().unwrap();
-            subs.drain().collect()
-        };
-        for (_, h) in sub_handles {
-            let _ = h.shutdown_tx.send(());
-            h.task.await.ok();
-        }
-
-        let handles: Vec<(Uuid, CameraHandle)> = {
-            let mut cameras = self.cameras.lock().unwrap();
-            cameras.drain().collect()
-        };
-        for (_id, h) in handles {
-            let _ = h.shutdown_tx.send(());
-            h.task.await.ok();
-        }
-
-        tracing::info!("MediaManager shutdown complete");
-        Ok(())
-    }
-
-    /// Close the main pipeline if it is running and nothing needs it: no
-    /// recording, main restream, ring buffer or hold. Analytics on its tee
-    /// move to the sub stream if a sub restream keeps that open, and stop
-    /// otherwise. The caller holds the camera's `main_lock`.
-    async fn close_main_if_unused(&self, camera_id: Uuid) {
-        let Some(main) = self
-            .cameras
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .map(|h| h.pipeline.clone())
-        else {
-            return;
-        };
-        let needed = self.held.lock().unwrap().contains(&camera_id)
-            || self.ring_buffers.lock().unwrap().contains(&camera_id)
-            || self.restream.is_restreaming(camera_id, StreamQuality::Main)
-            || camera_stream::is_recording_attached(camera_id, &main);
-        if needed {
-            return;
-        }
-
-        // Detach while the pipeline is still `Playing`, so their blocking pad
-        // probes can fire.
-        let motion_on_main = self
-            .motion
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .is_some_and(|h| h.pipeline() == &main);
-        if motion_on_main {
-            self.stop_motion_detection(camera_id).await;
-        }
-        let thumbnails_on_main = self
-            .thumbnails
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .is_some_and(|h| h.pipeline() == &main);
-        if thumbnails_on_main {
-            self.stop_thumbnail_capture(camera_id).await;
-        }
-
-        let handle = self.cameras.lock().unwrap().remove(&camera_id);
-        if let Some(h) = handle {
-            let _ = h.shutdown_tx.send(());
-            h.task.await.ok();
-            tracing::info!(camera_id = %camera_id, "Main stream closed, nothing uses it");
-        }
-        self.reconcile_analytics(camera_id).await;
-    }
-
-    /// Start the camera's sub-stream pipeline if it is not running, and
-    /// return its `Pipeline` so the caller can attach a branch.
-    fn start_sub_stream(
-        &self,
-        camera_id: Uuid,
-        sub_rtsp_url: &str,
-    ) -> Result<gstreamer::Pipeline, VmsError> {
-        {
-            let subs = self.sub_streams.lock().unwrap();
-            if let Some(h) = subs.get(&camera_id) {
-                return Ok(h.pipeline.clone());
+        match published {
+            Ok(codec) => {
+                tracing::info!(
+                    camera_id = %camera_id,
+                    ?quality,
+                    codec,
+                    restream = %r.restream_url(camera_id, quality).unwrap_or_default(),
+                    "Restream registered",
+                );
+                self.reconcile_analytics(camera_id).await;
+                Ok(codec)
+            }
+            Err(e) => {
+                r.release(camera_id, quality, Use::Restream).await;
+                Err(e)
             }
         }
-
-        let pipeline = build_sub_stream(camera_id, sub_rtsp_url)?;
-        pipeline
-            .set_state(gstreamer::State::Playing)
-            .map_err(|e| VmsError::Media(format!("start sub-stream {camera_id}: {e}")))?;
-
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let task = spawn_sub_monitor(
-            camera_id,
-            pipeline.clone(),
-            self.config.stall_timeout,
-            shutdown_rx,
-        );
-
-        self.sub_streams.lock().unwrap().insert(
-            camera_id,
-            SubStreamHandle {
-                pipeline: pipeline.clone(),
-                sub_rtsp_url: sub_rtsp_url.to_owned(),
-                shutdown_tx,
-                task,
-            },
-        );
-
-        tracing::info!(camera_id = %camera_id, sub_rtsp_url, "Sub-stream pipeline started");
-        Ok(pipeline)
     }
 
-    /// Stop the camera's sub-stream pipeline. No-op if none is running.
-    async fn stop_sub_stream(&self, camera_id: Uuid) {
-        let handle = self.sub_streams.lock().unwrap().remove(&camera_id);
-        if let Some(h) = handle {
-            let _ = h.shutdown_tx.send(());
-            h.task.await.ok();
-            tracing::info!(camera_id = %camera_id, "Sub-stream pipeline stopped");
-        }
+    /// Stop the RTSP restream of a camera's stream, then close the stream if
+    /// nothing else uses it. No-op if not restreaming.
+    pub async fn stop_restream(&self, camera_id: Uuid, quality: StreamQuality) {
+        self.reeflow
+            .release(camera_id, quality, Use::Restream)
+            .await;
+        self.reconcile_analytics(camera_id).await;
     }
 
-    /// Point a running camera at new stream URLs. The main pipeline
-    /// reconnects to its new URL through the normal reconnect path, which
-    /// keeps every branch attached. A changed sub stream is closed along
-    /// with its restream and analytics, and reopened by whatever still needs it.
+    /// Stop everything a camera runs: recording, restreams, analytics and
+    /// both streams.
+    pub async fn stop_live(&self, camera_id: Uuid) -> Result<(), VmsError> {
+        self.reeflow
+            .reconcile_analytics(camera_id, None, None)
+            .await;
+        self.reeflow.stop_camera(camera_id).await;
+        Ok(())
+    }
+
+    /// Stop every camera and the restream server.
+    pub async fn shutdown(&self) -> Result<(), VmsError> {
+        self.reeflow.shutdown().await;
+        tracing::info!("MediaManager shut down");
+        Ok(())
+    }
+
+    /// Point a camera at new stream URLs. A running stream switches to its
+    /// new URL at once and keeps its recording and viewers.
     pub async fn set_stream_urls(
         &self,
         camera_id: Uuid,
         rtsp_url: &str,
         sub_rtsp_url: Option<&str>,
     ) {
-        let (pipeline, main_changed, sub_changed) = {
-            let mut cameras = self.cameras.lock().unwrap();
-            let Some(h) = cameras.get_mut(&camera_id) else {
-                return;
-            };
-            let main_changed = h.rtsp_url != rtsp_url;
-            let sub_changed = h.sub_rtsp_url.as_deref() != sub_rtsp_url;
-            h.rtsp_url = rtsp_url.to_owned();
-            h.sub_rtsp_url = sub_rtsp_url.map(str::to_owned);
-            (h.pipeline.clone(), main_changed, sub_changed)
-        };
-
-        if main_changed {
-            if let Some(src) = pipeline.by_name(&format!("cam_{}_src", camera_id.as_simple())) {
-                src.set_property("location", rtsp_url);
-                // The monitor treats EOS as a dropped stream and reconnects.
-                let _ = pipeline.post_message(gstreamer::message::Eos::new());
-                tracing::info!(camera_id = %camera_id, "Main stream URL changed, reconnecting");
-            }
-        }
-        if sub_changed {
-            self.stop_motion_detection(camera_id).await;
-            self.stop_thumbnail_capture(camera_id).await;
-            self.detach_restream(camera_id, StreamQuality::Sub);
-            self.stop_sub_stream(camera_id).await;
-            self.reconcile_analytics(camera_id).await;
-        }
+        self.reeflow
+            .set_urls(camera_id, rtsp_url, sub_rtsp_url)
+            .await;
+        self.reconcile_analytics(camera_id).await;
     }
 
-    /// Apply a camera's `motion_detection_enabled` setting, attaching or
-    /// detaching its motion branch right away if the camera is live.
+    /// Apply a camera's `motion_detection_enabled` setting, starting or
+    /// stopping motion detection right away if the camera is live.
     pub async fn set_motion_detection_enabled(&self, camera_id: Uuid, enabled: bool) {
         self.motion_enabled
             .lock()
@@ -787,17 +388,11 @@ impl MediaManager {
         self.reconcile_analytics(camera_id).await;
     }
 
-    /// Apply a camera's motion detection mode. A running motion branch is
-    /// rebuilt in the new mode while the camera's streams keep running.
+    /// Apply a camera's motion detection mode, restarting running motion
+    /// detection in the new mode while the camera's streams keep running.
     pub async fn set_motion_detection_mode(&self, camera_id: Uuid, mode: MotionMode) {
         let previous = self.motion_modes.lock().unwrap().insert(camera_id, mode);
-        if previous.unwrap_or_default() == mode {
-            return;
-        }
-        let handle = self.motion.lock().unwrap().remove(&camera_id);
-        if let Some(h) = handle {
-            h.stop_and_wait_for_removal().await;
-            tracing::info!(camera_id = %camera_id, ?mode, "Rebuilding motion detection branch");
+        if previous.unwrap_or_default() != mode {
             self.reconcile_analytics(camera_id).await;
         }
     }
@@ -805,11 +400,7 @@ impl MediaManager {
     /// The motion detection mode in use for a camera, or `None` while motion
     /// detection is not running.
     pub fn effective_motion_mode(&self, camera_id: Uuid) -> Option<MotionMode> {
-        self.motion
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .map(MotionHandle::effective_mode)
+        self.reeflow.motion_mode(camera_id)
     }
 
     /// Apply a camera's `thumbnails_enabled` setting. Thumbnails are only
@@ -853,261 +444,89 @@ impl MediaManager {
         )
     }
 
-    /// Attach or detach motion detection and thumbnail capture to match what
-    /// the camera currently needs, opening the sub stream for them when the
-    /// camera has one and closing it once nothing uses it. Does nothing for
-    /// a camera with no pipeline running.
+    /// Start or stop motion detection and thumbnail capture to match what
+    /// the camera currently needs. Does nothing for a camera that isn't live.
     async fn reconcile_analytics(&self, camera_id: Uuid) {
-        // A camera with neither a main pipeline nor a sub restream is idle, and
-        // analytics alone don't keep its sub stream open.
-        let live = self.is_running(camera_id)
-            || self.restream.is_restreaming(camera_id, StreamQuality::Sub);
-        let motion = live && self.motion_wanted(camera_id);
-        let thumbnails = live && self.thumbnails_wanted(camera_id);
-        if !motion {
-            self.stop_motion_detection(camera_id).await;
-        }
-        if !thumbnails {
-            self.stop_thumbnail_capture(camera_id).await;
-        }
-
-        if motion || thumbnails {
-            if let Some((pipeline, tee_name)) = self.analytics_tee(camera_id) {
-                if motion {
-                    if let Err(e) = self.start_motion_detection(camera_id, &pipeline, &tee_name) {
-                        tracing::warn!(camera_id = %camera_id, error = %e, "Failed to start motion detection");
-                    }
-                }
-                if thumbnails {
-                    if let Err(e) = self.start_thumbnail_capture(camera_id, &pipeline, &tee_name) {
-                        tracing::warn!(camera_id = %camera_id, error = %e, "Failed to start thumbnail capture");
-                    }
-                }
-            }
-        }
-
-        if !self.sub_stream_in_use(camera_id) {
-            self.stop_sub_stream(camera_id).await;
-        }
-    }
-
-    /// The tee analytics attach to: the sub stream's, opening it when the
-    /// camera has one, otherwise the main pipeline's.
-    fn analytics_tee(&self, camera_id: Uuid) -> Option<(gstreamer::Pipeline, String)> {
-        if let Some(h) = self.sub_streams.lock().unwrap().get(&camera_id) {
-            return Some((h.pipeline.clone(), sub_tee_name(camera_id)));
-        }
-        let (main, sub_url) = {
-            let cameras = self.cameras.lock().unwrap();
-            let h = cameras.get(&camera_id)?;
-            (h.pipeline.clone(), h.sub_rtsp_url.clone())
-        };
-        if let Some(sub_url) = sub_url {
-            match self.start_sub_stream(camera_id, &sub_url) {
-                Ok(sub) => return Some((sub, sub_tee_name(camera_id))),
-                Err(e) => tracing::warn!(
-                    camera_id = %camera_id,
-                    error = %e,
-                    "Failed to start sub-stream, analytics will use the main stream",
-                ),
-            }
-        }
-        Some((main, main_tee_name(camera_id)))
-    }
-
-    /// Whether the sub stream still has a consumer: its restream, or an
-    /// analytics branch attached to it.
-    fn sub_stream_in_use(&self, camera_id: Uuid) -> bool {
-        let Some(sub) = self
-            .sub_streams
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .map(|h| h.pipeline.clone())
-        else {
-            return false;
-        };
-        self.restream.is_restreaming(camera_id, StreamQuality::Sub)
-            || self
-                .motion
-                .lock()
-                .unwrap()
-                .get(&camera_id)
-                .is_some_and(|h| h.pipeline() == &sub)
-            || self
-                .thumbnails
-                .lock()
-                .unwrap()
-                .get(&camera_id)
-                .is_some_and(|h| h.pipeline() == &sub)
-    }
-
-    /// Attach the motion/scene-change/tamper detection branch to
-    /// `tee_name`'s tee on `pipeline`. No-op if one is already running for
-    /// this camera.
-    fn start_motion_detection(
-        &self,
-        camera_id: Uuid,
-        pipeline: &gstreamer::Pipeline,
-        tee_name: &str,
-    ) -> Result<(), VmsError> {
-        {
-            let motion = self.motion.lock().unwrap();
-            if motion.contains_key(&camera_id) {
-                return Ok(());
-            }
-        }
-        let handle = motion_branch::attach(
-            pipeline,
-            tee_name,
-            camera_id,
+        let r = &self.reeflow;
+        let live = r.is_open(camera_id, StreamQuality::Main)
+            || r.uses(camera_id, StreamQuality::Sub, Use::Restream);
+        let motion = (live && self.motion_wanted(camera_id)).then(|| {
             self.motion_modes
                 .lock()
                 .unwrap()
                 .get(&camera_id)
                 .copied()
-                .unwrap_or_default(),
-            self.event_tx.clone(),
-        )?;
-        self.motion.lock().unwrap().insert(camera_id, handle);
-        Ok(())
+                .unwrap_or_default()
+        });
+        let thumbnails = (live && self.thumbnails_wanted(camera_id)).then(|| {
+            (
+                self.config.recording_dir.join("thumbnails"),
+                Duration::from_secs(self.config.thumbnail_interval_secs),
+            )
+        });
+        r.reconcile_analytics(camera_id, motion, thumbnails).await;
     }
 
-    /// Stop the motion-detection branch for a camera. No-op if none is running.
-    async fn stop_motion_detection(&self, camera_id: Uuid) {
-        let handle = self.motion.lock().unwrap().remove(&camera_id);
-        if let Some(h) = handle {
-            h.stop().await;
-            tracing::info!(camera_id = %camera_id, "Motion detection branch stopped");
-        }
-    }
-
-    /// Attach the periodic thumbnail-capture branch to `tee_name`'s tee on
-    /// `pipeline`. No-op if one is already running for this camera.
-    fn start_thumbnail_capture(
-        &self,
-        camera_id: Uuid,
-        pipeline: &gstreamer::Pipeline,
-        tee_name: &str,
-    ) -> Result<(), VmsError> {
-        {
-            let thumbnails = self.thumbnails.lock().unwrap();
-            if thumbnails.contains_key(&camera_id) {
-                return Ok(());
-            }
-        }
-        let handle = thumbnail_branch::attach(
-            pipeline,
-            tee_name,
-            camera_id,
-            self.config.recording_dir.join("thumbnails"),
-            std::time::Duration::from_secs(self.config.thumbnail_interval_secs),
-        )?;
-        self.thumbnails.lock().unwrap().insert(camera_id, handle);
-        Ok(())
-    }
-
-    /// Stop the thumbnail-capture branch for a camera. No-op if none is running.
-    async fn stop_thumbnail_capture(&self, camera_id: Uuid) {
-        let handle = self.thumbnails.lock().unwrap().remove(&camera_id);
-        if let Some(h) = handle {
-            h.stop().await;
-            tracing::info!(camera_id = %camera_id, "Thumbnail capture branch stopped");
-        }
-    }
-
-    /// Return the restream URL for a camera/quality if that restream mount is active.
+    /// Return the restream URL for a camera/quality if that restream is active.
     pub fn restream_url(&self, camera_id: Uuid, quality: StreamQuality) -> Option<String> {
-        self.restream.restream_url(camera_id, quality)
+        self.reeflow.restream_url(camera_id, quality)
     }
 
-    /// Attach a ring-buffer appsink branch to a running camera pipeline.
-    ///
-    /// Returns `VmsError::Media` if the camera is not currently running or if
-    /// GStreamer fails to link the new branch.
+    /// Feed a camera's main stream into `ring_buffer`. Fails if the camera's
+    /// main stream isn't open.
     pub fn attach_ring_buffer(
         &self,
         camera_id: Uuid,
         ring_buffer: Arc<Mutex<RingBuffer>>,
     ) -> Result<(), VmsError> {
-        let pipeline = {
-            let cameras = self.cameras.lock().unwrap();
-            cameras
-                .get(&camera_id)
-                .ok_or_else(|| {
-                    VmsError::Media(format!(
-                        "camera {camera_id} is not running, cannot attach ring buffer"
-                    ))
-                })?
-                .pipeline
-                .clone()
-        }; // lock dropped here so the GStreamer call runs without the mutex
-        ring_buffer_branch::attach(&pipeline, camera_id, ring_buffer)?;
-        self.ring_buffers.lock().unwrap().insert(camera_id);
-        Ok(())
+        self.reeflow.attach_ring_buffer(camera_id, ring_buffer)
     }
 
-    /// Detach the ring-buffer branch from a running camera pipeline.
+    /// Stop feeding the camera's ring buffer. No-op if there is none.
     ///
-    /// No-op if the camera is not running or has no ring-buffer branch.
-    /// Cleanup is asynchronous; see [`ring_buffer_branch::detach`].
-    ///
-    /// Doesn't close the main pipeline itself: a ring buffer only runs for a
+    /// Doesn't close the main stream itself: a ring buffer only runs for a
     /// pipeline that also holds the camera, and that hold's release does.
     pub fn detach_ring_buffer(&self, camera_id: Uuid) -> Result<(), VmsError> {
-        self.ring_buffers.lock().unwrap().remove(&camera_id);
-        let pipeline = {
-            let cameras = self.cameras.lock().unwrap();
-            match cameras.get(&camera_id) {
-                Some(h) => h.pipeline.clone(),
-                None => return Ok(()),
-            }
-        }; // lock dropped here
-        ring_buffer_branch::detach(&pipeline, camera_id)
+        self.reeflow.detach_ring_buffer(camera_id);
+        Ok(())
     }
 
     /// Return the codec currently in use for a camera/quality's restream, if running.
     pub fn restream_codec(&self, camera_id: Uuid, quality: StreamQuality) -> Option<String> {
-        self.restream.codec(camera_id, quality)
+        let r = &self.reeflow;
+        r.uses(camera_id, quality, Use::Restream)
+            .then(|| r.current_codec(camera_id, quality))
+            .flatten()
     }
 
-    /// The codec the camera's main stream negotiated, if its pipeline is
-    /// running and connected.
+    /// The codec of the camera's main stream, if it is open and connected.
     pub fn main_codec(&self, camera_id: Uuid) -> Option<String> {
-        self.cameras
-            .lock()
-            .unwrap()
-            .get(&camera_id)
-            .and_then(|h| h.naming.codec())
+        self.reeflow.current_codec(camera_id, StreamQuality::Main)
     }
 
-    /// Return `true` if a camera's live pipeline is running, whether or not
-    /// it is recording (see [`is_recording`](Self::is_recording)).
+    /// Return `true` if a camera's main stream is open, whether or not it is
+    /// recording (see [`is_recording`](Self::is_recording)).
     pub fn is_running(&self, camera_id: Uuid) -> bool {
-        self.cameras.lock().unwrap().contains_key(&camera_id)
+        self.reeflow.is_open(camera_id, StreamQuality::Main)
     }
 
-    /// Return the list of currently running camera IDs.
+    /// Return the cameras whose main stream is open.
     pub fn running_cameras(&self) -> Vec<Uuid> {
-        self.cameras.lock().unwrap().keys().copied().collect()
+        self.reeflow.main_cameras()
     }
 
-    /// Return a snapshot of RTSP URLs for all currently running cameras.
-    pub fn rtsp_urls(&self) -> std::collections::HashMap<Uuid, String> {
-        self.cameras
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(&id, h)| (id, h.rtsp_url.clone()))
+    /// Return the main stream URL of every camera whose main stream is open.
+    pub fn rtsp_urls(&self) -> HashMap<Uuid, String> {
+        let r = &self.reeflow;
+        r.main_cameras()
+            .into_iter()
+            .filter_map(|id| Some((id, r.main_url(id)?)))
             .collect()
     }
 
-    /// Capture a single still frame from a running camera and write it to `output_dir`.
-    ///
-    /// Taps the camera's live tee, so no second RTSP connection is opened. A
-    /// temporary `decodebin -> videoconvert -> jpegenc/pngenc -> appsink` branch
-    /// captures one frame and is then detached. The wait depends on the
-    /// camera's keyframe interval and times out after 5 s.
+    /// Capture a single still frame from a live camera and write it to
+    /// `output_dir` as JPEG, or PNG when `format` is `"png"`. Uses the
+    /// camera's open stream, so no second RTSP connection is opened.
     ///
     /// Returns the path of the written file on success.
     pub async fn capture_snapshot(
@@ -1117,260 +536,20 @@ impl MediaManager {
         quality: u8,
         output_dir: &Path,
     ) -> Result<PathBuf, VmsError> {
-        let pipeline = {
-            let cameras = self.cameras.lock().unwrap();
-            cameras
-                .get(&camera_id)
-                .ok_or_else(|| VmsError::Media(format!("camera {camera_id} is not running")))?
-                .pipeline
-                .clone()
-        };
-
+        let image = self
+            .reeflow
+            .capture_snapshot(camera_id, format == "png", quality)
+            .await?;
         std::fs::create_dir_all(output_dir)
             .map_err(|e| VmsError::Media(format!("create snapshot dir: {e}")))?;
-
         let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
         let ext = if format == "png" { "png" } else { "jpg" };
-        let filename = format!("snap_{}_{}.{}", camera_id.as_simple(), ts, ext);
-        let output_path = output_dir.join(&filename);
-
-        let out = output_path.clone();
-        let fmt = format.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            snapshot_from_tee(&pipeline, camera_id, &fmt, quality, &out)
-        })
-        .await
-        .map_err(|e| VmsError::Media(format!("snapshot task: {e}")))??;
-
-        tracing::info!(
-            camera_id = %camera_id,
-            path = %output_path.display(),
-            "Snapshot captured"
-        );
+        let output_path = output_dir.join(format!("snap_{}_{}.{}", camera_id.as_simple(), ts, ext));
+        std::fs::write(&output_path, image)
+            .map_err(|e| VmsError::Media(format!("write snapshot: {e}")))?;
+        tracing::info!(camera_id = %camera_id, path = %output_path.display(), "Snapshot captured");
         Ok(output_path)
     }
-}
-
-// -- Snapshot helper --
-
-/// Attach a one-shot decode branch to the live camera tee, pull one frame, detach.
-///
-/// Branch: `tee -> queue -> decodebin -> videoconvert -> [jpegenc|pngenc] -> appsink`
-///
-/// `decodebin` handles codec detection automatically (H.264, H.265, MJPEG, AV1).
-/// The `pad-added` callback links its decoded video src pad to `videoconvert`.
-/// The appsink callback sends the encoded frame bytes over a sync channel, and
-/// this thread waits up to 5 s, which covers one GOP on most cameras.
-fn snapshot_from_tee(
-    pipeline: &gstreamer::Pipeline,
-    camera_id: Uuid,
-    format: &str,
-    quality: u8,
-    output: &Path,
-) -> Result<(), VmsError> {
-    let id = camera_id.as_simple().to_string();
-    let tee_el_name = format!("cam_{id}_tee");
-
-    let tee = pipeline
-        .by_name(&tee_el_name)
-        .ok_or_else(|| VmsError::Media(format!("tee not found for camera {camera_id}")))?;
-
-    // -- Build branch elements --
-    let queue = gstreamer::ElementFactory::make("queue")
-        .name(format!("cam_{id}_snapqueue"))
-        .property("max-size-buffers", 8u32)
-        .property("max-size-bytes", 0u32)
-        .property("max-size-time", 0u64)
-        .build()
-        .map_err(|e| VmsError::Media(format!("snapshot queue: {e}")))?;
-
-    let decodebin = gstreamer::ElementFactory::make("decodebin")
-        .name(format!("cam_{id}_snapdecode"))
-        .build()
-        .map_err(|e| VmsError::Media(format!("snapshot decodebin: {e}")))?;
-
-    let convert = gstreamer::ElementFactory::make("videoconvert")
-        .name(format!("cam_{id}_snapconvert"))
-        .build()
-        .map_err(|e| VmsError::Media(format!("snapshot videoconvert: {e}")))?;
-
-    let encoder_name = if format == "png" { "pngenc" } else { "jpegenc" };
-    let encoder = {
-        let mut b = gstreamer::ElementFactory::make(encoder_name).name(format!("cam_{id}_snapenc"));
-        if format != "png" {
-            b = b.property("quality", quality as i32);
-        }
-        b.build()
-            .map_err(|e| VmsError::Media(format!("{encoder_name}: {e}")))?
-    };
-
-    let appsink = gstreamer_app::AppSink::builder()
-        .name(format!("cam_{id}_snapsink"))
-        .max_buffers(1u32)
-        .drop(false)
-        .sync(false)
-        .build();
-
-    // -- Add to pipeline --
-    pipeline
-        .add_many([
-            &queue,
-            &decodebin,
-            &convert,
-            &encoder,
-            appsink.upcast_ref::<gstreamer::Element>(),
-        ])
-        .map_err(|e| VmsError::Media(format!("add snapshot branch: {e}")))?;
-
-    // Link static chain: convert -> encoder -> appsink
-    gstreamer::Element::link_many([
-        &convert,
-        &encoder,
-        appsink.upcast_ref::<gstreamer::Element>(),
-    ])
-    .map_err(|e| VmsError::Media(format!("link snapshot chain: {e}")))?;
-
-    // Link queue -> decodebin (encoded video in, decoded video out via pad-added)
-    queue
-        .link(&decodebin)
-        .map_err(|e| VmsError::Media(format!("link queue->decodebin: {e}")))?;
-
-    // Wire decodebin's dynamic video src pad to videoconvert
-    let convert_weak = convert.downgrade();
-    decodebin.connect_pad_added(move |_, src_pad| {
-        let caps = match src_pad.current_caps() {
-            Some(c) => c,
-            None => return,
-        };
-        let s = match caps.structure(0) {
-            Some(s) => s,
-            None => return,
-        };
-        if !s.name().starts_with("video/") {
-            return;
-        }
-        let Some(convert) = convert_weak.upgrade() else {
-            return;
-        };
-        let Some(sink_pad) = convert.static_pad("sink") else {
-            return;
-        };
-        if !sink_pad.is_linked() {
-            src_pad.link(&sink_pad).ok();
-        }
-    });
-
-    // Appsink callback: send the first encoded frame over a sync channel
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let tx = Arc::new(Mutex::new(Some(tx)));
-    appsink.set_callbacks(
-        gstreamer_app::AppSinkCallbacks::builder()
-            .new_sample(move |sink| {
-                let sample = sink
-                    .pull_sample()
-                    .map_err(|_| gstreamer::FlowError::Error)?;
-                let buffer = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
-                let map = buffer
-                    .map_readable()
-                    .map_err(|_| gstreamer::FlowError::Error)?;
-                if let Some(sender) = tx.lock().ok().and_then(|mut g| g.take()) {
-                    let _ = sender.send(map.to_vec());
-                }
-                Ok(gstreamer::FlowSuccess::Ok)
-            })
-            .build(),
-    );
-
-    // Sink first, tee last, so no buffer reaches an element still in `Null`.
-    for el in [
-        appsink.upcast_ref::<gstreamer::Element>(),
-        &encoder,
-        &convert,
-        &decodebin,
-        &queue,
-    ] {
-        crate::camera_stream::sync_branch_state(el)
-            .map_err(|e| VmsError::Media(format!("sync snapshot element: {e}")))?;
-    }
-
-    let tee_src = tee
-        .request_pad_simple("src_%u")
-        .ok_or_else(|| VmsError::Media("tee: no src pad for snapshot".into()))?;
-    let queue_sink = queue
-        .static_pad("sink")
-        .ok_or_else(|| VmsError::Media("snapshot queue has no sink pad".into()))?;
-    tee_src
-        .link(&queue_sink)
-        .map_err(|e| VmsError::Media(format!("link tee->snapshot queue: {e}")))?;
-
-    // Decoding can only start at a keyframe, so this waits up to one GOP.
-    let frame_data = rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .map_err(|_| {
-            VmsError::Media(format!(
-                "snapshot timeout for camera {camera_id}, no frame within 5 s"
-            ))
-        })?;
-
-    std::fs::write(output, &frame_data)
-        .map_err(|e| VmsError::Media(format!("write snapshot: {e}")))?;
-
-    // Detach the branch asynchronously (same probe pattern as ring_buffer_branch::detach)
-    detach_snapshot_branch(pipeline, camera_id, &tee, &tee_src, &queue_sink);
-
-    Ok(())
-}
-
-/// Detach the snapshot branch from the tee using a blocking pad probe.
-///
-/// Follows the same pattern as `ring_buffer_branch::detach`: block the tee src pad,
-/// unlink + remove elements inside the probe, then release the tee request pad from
-/// a short-lived std thread once the probe has fired.
-fn detach_snapshot_branch(
-    pipeline: &gstreamer::Pipeline,
-    camera_id: Uuid,
-    tee: &gstreamer::Element,
-    tee_src: &gstreamer::Pad,
-    queue_sink: &gstreamer::Pad,
-) {
-    let id = camera_id.as_simple().to_string();
-    let names = [
-        format!("cam_{id}_snapqueue"),
-        format!("cam_{id}_snapdecode"),
-        format!("cam_{id}_snapconvert"),
-        format!("cam_{id}_snapenc"),
-        format!("cam_{id}_snapsink"),
-    ];
-    let elements: Vec<gstreamer::Element> =
-        names.iter().filter_map(|n| pipeline.by_name(n)).collect();
-
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let pipeline_clone = pipeline.clone();
-    let tee_clone = tee.clone();
-    let tee_src_clone = tee_src.clone();
-    let queue_sink_clone = queue_sink.clone();
-
-    tee_src.add_probe(gstreamer::PadProbeType::BLOCK_DOWNSTREAM, move |pad, _| {
-        pad.unlink(&queue_sink_clone).ok();
-        for el in &elements {
-            el.set_state(gstreamer::State::Null).ok();
-            pipeline_clone.remove(el).ok();
-        }
-        let _ = done_tx.send(());
-        gstreamer::PadProbeReturn::Remove
-    });
-
-    std::thread::spawn(move || {
-        match done_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(()) => tracing::info!(camera_id = %camera_id, "Snapshot branch detached"),
-            Err(_) => tracing::warn!(
-                camera_id = %camera_id,
-                "snapshot detach probe timed out, releasing tee pad anyway",
-            ),
-        }
-        tee_clone.release_request_pad(&tee_src_clone);
-    });
 }
 
 #[cfg(test)]
@@ -1455,7 +634,7 @@ mod tests {
 
     use super::{MediaConfig, MediaManager, StreamQuality};
 
-    /// Nothing listens here, so the main pipeline starts but never connects.
+    /// Nothing listens here, so the main stream opens but never connects.
     const UNREACHABLE: &str = "rtsp://127.0.0.1:1/none";
 
     fn manager(dir: &ScratchDir) -> MediaManager {
@@ -1465,9 +644,611 @@ mod tests {
         let config = MediaConfig {
             recording_dir: dir.0.clone(),
             rtsp_bind: "127.0.0.1:0".into(),
+            rtsp_public_host: Some("127.0.0.1".into()),
             ..Default::default()
         };
         MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap()
+    }
+
+    /// A manager that runs every camera on reeflow, with the receiver of
+    /// its live announcements.
+    fn reeflow_manager(
+        dir: &ScratchDir,
+    ) -> (MediaManager, tokio::sync::mpsc::UnboundedReceiver<Uuid>) {
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, live_rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            rtsp_public_host: Some("127.0.0.1".into()),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        (media, live_rx)
+    }
+
+    /// A reeflow manager with 4 s chunks, and the receiver of its chunk
+    /// events.
+    fn reeflow_recorder(
+        dir: &std::path::Path,
+    ) -> (
+        MediaManager,
+        tokio::sync::mpsc::UnboundedReceiver<vms_core::RecordingChunkEvent>,
+    ) {
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.to_path_buf(),
+            chunk_duration_secs: 4,
+            rtsp_bind: "127.0.0.1:0".into(),
+            rtsp_public_host: Some("127.0.0.1".into()),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        (media, chunk_rx)
+    }
+
+    /// The next chunk event within `secs` seconds.
+    async fn next_chunk_event(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<vms_core::RecordingChunkEvent>,
+        secs: u64,
+    ) -> vms_core::RecordingChunkEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(secs), rx.recv())
+            .await
+            .expect("no chunk event in time")
+            .expect("chunk events ended")
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_camera_records_chunks_named_and_reported_like_gstreamer_ones() {
+        use vms_core::RecordingChunkEvent::{Closed, Opened};
+
+        let dir = ScratchDir::new("reeflow-record");
+        let (media, mut chunks) = reeflow_recorder(&dir.0);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+
+        media.start_recording(cam, &url, None).await.unwrap();
+        media
+            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .await
+            .unwrap();
+        assert!(media.is_recording(cam));
+        assert!(media.is_running(cam));
+
+        let Opened {
+            camera_id,
+            file_path: first,
+            chunk_index,
+            codec,
+            ..
+        } = next_chunk_event(&mut chunks, 15).await
+        else {
+            panic!("expected the first chunk to open");
+        };
+        assert_eq!((camera_id, chunk_index), (cam, 0));
+        assert_eq!(codec.as_deref(), Some("H264"));
+        let simple = cam.as_simple().to_string();
+        let expected_dir = dir.0.join(format!("cam_{simple}"));
+        assert!(first.starts_with(expected_dir.to_str().unwrap()), "{first}");
+        assert!(first.ends_with("_chunk00000.mp4"), "{first}");
+
+        let Closed {
+            file_path,
+            size_bytes,
+            ..
+        } = next_chunk_event(&mut chunks, 15).await
+        else {
+            panic!("expected the first chunk to close");
+        };
+        assert_eq!(file_path, first);
+        assert!(size_bytes > 0);
+        assert!(mp4_frames(&first) >= 30, "{} frames", mp4_frames(&first));
+
+        // Stopping the restream ends its viewers but not the recording.
+        media.stop_restream(cam, StreamQuality::Main).await;
+        let Opened {
+            file_path: second,
+            chunk_index,
+            ..
+        } = next_chunk_event(&mut chunks, 15).await
+        else {
+            panic!("expected the second chunk to open");
+        };
+        assert_eq!(chunk_index, 1);
+        assert_eq!(
+            proxy.open.lock().unwrap().len(),
+            2,
+            "more than one camera connection"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        media.stop_recording(cam).await.unwrap();
+        let Ok(Closed { file_path, .. }) = chunks.try_recv() else {
+            panic!("stop_recording returned before the last chunk closed");
+        };
+        assert_eq!(file_path, second);
+        assert!(mp4_frames(&second) > 0);
+
+        // The existing export reads reeflow chunks, across the boundary.
+        let output = dir.0.join("export.mp4");
+        let pieces = [&first, &second].map(|p| crate::ExportChunk {
+            file_path: p.to_string(),
+            trim_start_ns: None,
+            trim_stop_ns: None,
+        });
+        crate::export_range(&pieces, "H264", &output).unwrap();
+        let exported = mp4_frames(output.to_str().unwrap());
+        assert_eq!(exported, mp4_frames(&first) + mp4_frames(&second));
+        assert!(!media.is_recording(cam));
+        assert!(!media.is_running(cam));
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_camera_fills_a_ring_buffer_that_extracts_a_playable_clip() {
+        use crate::RingBufferManager;
+        use vms_core::RingBufferMode;
+
+        let dir = ScratchDir::new("reeflow-ring");
+        let (media, mut live_rx) = reeflow_manager(&dir);
+        let media = std::sync::Arc::new(media);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        let rings = RingBufferManager::new(media.clone());
+
+        assert!(rings.start(cam, 10, RingBufferMode::Memory).is_err());
+        media.hold_live(cam, &url, None).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), live_rx.recv())
+            .await
+            .unwrap();
+        rings.start(cam, 10, RingBufferMode::Memory).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+
+        let pts = rings.latest_pts(cam).expect("the ring buffer is empty");
+        let clip = rings.extract_clip(cam, 2, 0, pts, &dir.0).await.unwrap();
+        assert!(mp4_frames(clip.to_str().unwrap()) >= 15);
+
+        rings.stop(cam).unwrap();
+        media.release_live(cam).await;
+        assert!(!media.is_running(cam));
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_camera_detects_motion_on_its_sub_stream_and_stops_with_it() {
+        use crate::motion::MotionMode;
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-motion");
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        let cam = Uuid::new_v4();
+        let main = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        let sub = format!(
+            "rtsp://127.0.0.1:{}/cam",
+            tcp_camera_with("h264_320x240_snow_3s.mp4")
+        );
+
+        media.set_motion_detection_enabled(cam, true).await;
+        media.hold_live(cam, &main, Some(&sub)).await.unwrap();
+        assert_eq!(
+            media.effective_motion_mode(cam),
+            Some(MotionMode::Keyframes)
+        );
+        let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("no motion event")
+            .unwrap();
+        assert_eq!(event.camera_id, Some(cam));
+
+        media.set_motion_detection_mode(cam, MotionMode::Full).await;
+        assert_eq!(media.effective_motion_mode(cam), Some(MotionMode::Full));
+
+        media.release_live(cam).await;
+        assert_eq!(media.effective_motion_mode(cam), None);
+        assert!(!media.is_running(cam));
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_recording_reeflow_camera_writes_thumbnails_and_takes_snapshots() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-thumbs");
+        let (media, _chunks) = reeflow_recorder(&dir.0);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+
+        assert!(media
+            .capture_snapshot(cam, "jpg", 80, &dir.0)
+            .await
+            .is_err());
+        media.set_thumbnails_enabled(cam, true).await;
+        media.start_recording(cam, &url, None).await.unwrap();
+
+        let thumbs = dir
+            .0
+            .join("thumbnails")
+            .join(format!("cam_{}", cam.as_simple()));
+        let mut found = 0;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            found = std::fs::read_dir(&thumbs).map(|d| d.count()).unwrap_or(0);
+            if found > 0 {
+                break;
+            }
+        }
+        assert!(found > 0, "no thumbnail written");
+
+        let jpg = media
+            .capture_snapshot(cam, "jpg", 80, &dir.0)
+            .await
+            .unwrap();
+        assert_eq!(&std::fs::read(&jpg).unwrap()[..2], [0xff, 0xd8]);
+        let png = media
+            .capture_snapshot(cam, "png", 80, &dir.0)
+            .await
+            .unwrap();
+        assert_eq!(&std::fs::read(&png).unwrap()[..4], b"\x89PNG");
+
+        media.stop_recording(cam).await.unwrap();
+        let after = std::fs::read_dir(&thumbs).unwrap().count();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), after);
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_chunk_left_open_by_a_crash_is_recovered_at_start() {
+        use vms_core::RecordingChunkEvent::Opened;
+
+        let dir = ScratchDir::new("reeflow-crash");
+        let crashed = ScratchDir::new("reeflow-crashed");
+        let (media, mut chunks) = reeflow_recorder(&dir.0);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+
+        media.start_recording(cam, &url, None).await.unwrap();
+        let Opened { file_path, .. } = next_chunk_event(&mut chunks, 15).await else {
+            panic!("expected a chunk to open");
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // A copy of the open chunk and its journal is what a crash leaves.
+        let open = std::path::PathBuf::from(&file_path);
+        let cam_dir = crashed.0.join(open.parent().unwrap().file_name().unwrap());
+        std::fs::create_dir_all(&cam_dir).unwrap();
+        let copy = cam_dir.join(open.file_name().unwrap());
+        let journal =
+            |p: &std::path::Path| std::path::PathBuf::from(format!("{}.jnl", p.display()));
+        std::fs::copy(journal(&open), journal(&copy)).unwrap();
+        std::fs::copy(&open, &copy).unwrap();
+        media.shutdown().await.unwrap();
+
+        let (_after, _) = reeflow_recorder(&crashed.0);
+        assert!(!journal(&copy).exists(), "the journal is still there");
+        assert!(mp4_frames(copy.to_str().unwrap()) > 0);
+    }
+
+    /// Video frames an RTSP client reads from `url` in `secs` seconds. 0 when
+    /// the URL can't be played.
+    async fn rtsp_frames(url: String, secs: u64) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let engine = crate::engine::running().unwrap();
+        let stream = reeflow::Stream::open(engine, None, &[url.as_str()]).unwrap();
+        let count = std::sync::Arc::new(AtomicU64::new(0));
+        let counting = count.clone();
+        let tap = stream
+            .tap(0, move |item| {
+                if matches!(item, reeflow::TapItem::Frame(_)) {
+                    counting.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        drop(tap);
+        count.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_camera_restreams_to_several_viewers_over_one_camera_connection() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-restream");
+        let (media, mut live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+
+        media.hold_live(cam, &url, None).await.unwrap();
+        assert!(media.is_running(cam));
+        let live = tokio::time::timeout(Duration::from_secs(10), live_rx.recv()).await;
+        assert_eq!(live, Ok(Some(cam)), "the camera never went live");
+        assert_eq!(media.main_codec(cam).as_deref(), Some("H264"));
+        assert_eq!(media.restream_url(cam, StreamQuality::Main), None);
+
+        let codec = media
+            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .await
+            .unwrap();
+        assert_eq!(codec, "H264");
+        assert_eq!(
+            media.restream_codec(cam, StreamQuality::Main).as_deref(),
+            Some("H264")
+        );
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        assert!(
+            restream.ends_with(&format!("/{}", cam.as_simple())),
+            "{restream}"
+        );
+
+        let (a, b) = tokio::join!(
+            rtsp_frames(restream.clone(), 3),
+            rtsp_frames(restream.clone(), 3)
+        );
+        assert!(a >= 10 && b >= 10, "viewers got {a} and {b} frames");
+        assert_eq!(
+            proxy.open.lock().unwrap().len(),
+            2,
+            "the camera has more than one connection"
+        );
+
+        let watching = tokio::spawn(rtsp_frames(restream.clone(), 8));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        media.stop_restream(cam, StreamQuality::Main).await;
+        let watched = watching.await.unwrap();
+        assert!(
+            watched < 45,
+            "a viewer kept watching the stopped restream: {watched} frames"
+        );
+        assert_eq!(media.restream_url(cam, StreamQuality::Main), None);
+        assert_eq!(
+            rtsp_frames(restream, 2).await,
+            0,
+            "the stopped restream still plays"
+        );
+        assert!(media.is_running(cam));
+
+        media.release_live(cam).await;
+        assert!(!media.is_running(cam));
+        assert!(media.running_cameras().is_empty());
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_restream_plays_again_after_the_camera_connection_drops() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-reconnect");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+
+        media
+            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .await
+            .unwrap();
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        assert!(rtsp_frames(restream.clone(), 2).await > 0);
+
+        proxy.cut();
+        let mut frames = 0;
+        for _ in 0..10 {
+            frames = rtsp_frames(restream.clone(), 2).await;
+            if frames > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(frames > 0, "the restream never played again");
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recording_and_restream_resume_after_a_camera_is_down_for_10_s() {
+        use std::time::Duration;
+        use vms_core::RecordingChunkEvent::Opened;
+
+        let dir = ScratchDir::new("reeflow-camera-down");
+        let (media, mut chunks) = reeflow_recorder(&dir.0);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+        media.start_recording(cam, &url, None).await.unwrap();
+        media
+            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .await
+            .unwrap();
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+
+        // Past 30 s a session counts as stable, so a drop no longer opens
+        // reeflow's 300 s circuit.
+        tokio::time::sleep(Duration::from_secs(32)).await;
+        proxy.down();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        while chunks.try_recv().is_ok() {}
+        proxy.up();
+
+        let resumed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(Opened { .. }) = chunks.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(resumed.is_ok(), "recording did not resume after the drop");
+        assert!(
+            rtsp_frames(restream, 2).await > 0,
+            "the restream did not play after the drop"
+        );
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_restream_plays_only_with_the_site_credentials() {
+        use crate::RestreamCredentials;
+
+        let dir = ScratchDir::new("reeflow-restream-auth");
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let credentials = RestreamCredentials {
+            username: "restream".into(),
+            password: "s3cret".into(),
+        };
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            rtsp_public_host: Some("127.0.0.1".into()),
+            restream_credentials: Some(credentials.clone()),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        assert_eq!(media.restream_credentials(), Some(&credentials));
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media
+            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .await
+            .unwrap();
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        assert!(!restream.contains("s3cret"), "{restream}");
+
+        assert_eq!(rtsp_frames(restream.clone(), 2).await, 0);
+        let wrong = restream.replace("rtsp://", "rtsp://restream:guess@");
+        assert_eq!(rtsp_frames(wrong, 2).await, 0);
+        let with = restream.replace("rtsp://", "rtsp://restream:s3cret@");
+        assert!(rtsp_frames(with, 3).await >= 10);
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_reeflow_camera_url_is_used_at_once() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-url-change");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let old = CuttableProxy::new(tcp_camera());
+        let new = CuttableProxy::new(tcp_camera());
+        let old_url = format!("rtsp://127.0.0.1:{}/cam", old.port);
+        let new_url = format!("rtsp://127.0.0.1:{}/cam", new.port);
+        media
+            .start_restream(cam, StreamQuality::Main, &old_url, None, None)
+            .await
+            .unwrap();
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        assert!(rtsp_frames(restream.clone(), 2).await > 0);
+
+        media.set_stream_urls(cam, &new_url, None).await;
+        let switched = async {
+            while new.open.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), switched)
+            .await
+            .expect("the stream never dialed the new URL");
+        assert!(rtsp_frames(restream, 3).await >= 10);
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_sub_restream_needs_a_sub_url_and_leaves_main_closed() {
+        let dir = ScratchDir::new("reeflow-sub");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+
+        assert!(media
+            .start_restream(cam, StreamQuality::Sub, &url, None, None)
+            .await
+            .is_err());
+
+        let codec = media
+            .start_restream(cam, StreamQuality::Sub, &url, Some(&url), None)
+            .await
+            .unwrap();
+        assert_eq!(codec, "H264");
+        let restream = media.restream_url(cam, StreamQuality::Sub).unwrap();
+        assert!(restream.ends_with("/sub"), "{restream}");
+        assert!(rtsp_frames(restream, 2).await > 0);
+        assert!(!media.is_running(cam));
+
+        media.stop_live(cam).await.unwrap();
+        assert_eq!(media.restream_url(cam, StreamQuality::Sub), None);
+    }
+
+    /// A WebRTC session asking for a camera's sub stream opens it for live,
+    /// and it closes once no session runs, while the held main stream stays.
+    #[tokio::test]
+    async fn a_live_stream_opens_for_a_webrtc_session_and_closes_without_sessions() {
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-webrtc-live");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let main = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        let sub = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media.hold_live(cam, &main, Some(&sub)).await.unwrap();
+        let live = media
+            .start_live_sessions(
+                crate::LiveConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    ..Default::default()
+                },
+                crate::LiveHosts {
+                    access: std::sync::Arc::new(crate::AnySession),
+                    audit: std::sync::Arc::new(vms_core::LogAuditSink),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(live.sessions(), 0);
+        let r = &media.reeflow;
+        assert!(!r.is_open(cam, StreamQuality::Sub));
+
+        assert!(r.live_stream(cam, StreamQuality::Sub).is_some());
+        assert!(r.live_stream(Uuid::new_v4(), StreamQuality::Main).is_none());
+        assert!(r.uses(cam, StreamQuality::Sub, crate::reeflow_media::Use::Live));
+        r.sweep_live(Duration::ZERO, 1).await;
+        assert!(r.is_open(cam, StreamQuality::Sub), "closed under a session");
+        r.sweep_live(Duration::from_secs(60), 0).await;
+        assert!(
+            r.is_open(cam, StreamQuality::Sub),
+            "closed within the grace"
+        );
+        r.sweep_live(Duration::ZERO, 0).await;
+        assert!(!r.is_open(cam, StreamQuality::Sub));
+        assert!(media.is_running(cam), "the held main stream closed");
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reeflow_restream_of_a_camera_that_sends_nothing_fails_and_leaves_nothing_open() {
+        let dir = ScratchDir::new("reeflow-unreachable");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let started = std::time::Instant::now();
+        assert!(media
+            .start_restream(cam, StreamQuality::Main, UNREACHABLE, None, None)
+            .await
+            .is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert!(!media.is_running(cam));
+        assert_eq!(media.restream_url(cam, StreamQuality::Main), None);
     }
 
     async fn start_main_restream(media: &MediaManager, camera_id: Uuid) {
@@ -1532,9 +1313,8 @@ mod tests {
         let media = manager(&dir);
         let cam = Uuid::new_v4();
 
-        // The camera never sends a codec, so the recording branch can't attach,
-        // but the main pipeline is left open as it is for an unreachable camera.
-        assert!(media.start_recording(cam, UNREACHABLE, None).await.is_err());
+        // The camera never answers, but its main stream stays open, retrying.
+        media.start_recording(cam, UNREACHABLE, None).await.unwrap();
         assert!(media.is_running(cam));
 
         media.stop_recording(cam).await.unwrap();
@@ -1555,109 +1335,12 @@ mod tests {
         assert!(!media.is_running(cam));
     }
 
-    /// Serves H264 over RTSP on a free local port. The first session stops
-    /// sending video after a few frames but stays open; later sessions stream
-    /// normally. Returns the stream URL.
-    fn camera_that_goes_quiet_once() -> String {
-        use gstreamer::prelude::*;
-        use gstreamer_rtsp_server::prelude::*;
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use std::sync::Arc;
-
-        gstreamer::init().unwrap();
-        let context = gstreamer::glib::MainContext::new();
-        let server = gstreamer_rtsp_server::RTSPServer::new();
-        server.set_address("127.0.0.1");
-        server.set_service("0");
-        let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
-        factory.set_launch(
-            "( videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=10/1 \
-             ! openh264enc complexity=low gop-size=10 \
-             ! rtph264pay name=pay0 pt=96 )",
-        );
-        let sessions = Arc::new(AtomicU32::new(0));
-        factory.connect_media_configure(move |_, media| {
-            if sessions.fetch_add(1, Ordering::SeqCst) > 0 {
-                return;
-            }
-            let bin = media.element().downcast::<gstreamer::Bin>().unwrap();
-            let pay_src = bin.by_name("pay0").unwrap().static_pad("src").unwrap();
-            let sent = AtomicU32::new(0);
-            let data = gstreamer::PadProbeType::BUFFER | gstreamer::PadProbeType::BUFFER_LIST;
-            pay_src.add_probe(data, move |_, _| {
-                if sent.fetch_add(1, Ordering::SeqCst) < 20 {
-                    gstreamer::PadProbeReturn::Ok
-                } else {
-                    gstreamer::PadProbeReturn::Handled
-                }
-            });
-        });
-        server.mount_points().unwrap().add_factory("/cam", factory);
-        server.attach(Some(&context)).unwrap();
-        let port = server.bound_port();
-        std::thread::spawn(move || {
-            let _server = server;
-            gstreamer::glib::MainLoop::new(Some(&context), false).run();
-        });
-        format!("rtsp://127.0.0.1:{port}/cam")
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn camera_that_stops_sending_is_restarted() {
-        use gstreamer::prelude::*;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        let dir = ScratchDir::new("stall-restart");
-        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel();
-        let config = MediaConfig {
-            recording_dir: dir.0.clone(),
-            rtsp_bind: "127.0.0.1:0".into(),
-            stall_timeout: Duration::from_secs(2),
-            ..Default::default()
-        };
-        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
-        let cam = Uuid::new_v4();
-        let url = camera_that_goes_quiet_once();
-
-        media.hold_live(cam, &url, None).await.unwrap();
-        assert_eq!(live_rx.recv().await, Some(cam));
-        let restarted = tokio::time::timeout(Duration::from_secs(20), live_rx.recv()).await;
-        assert_eq!(
-            restarted,
-            Ok(Some(cam)),
-            "the quiet camera was never restarted"
-        );
-
-        let pipeline = media.cameras.lock().unwrap()[&cam].pipeline.clone();
-        let tee_sink = pipeline
-            .by_name(&super::main_tee_name(cam))
-            .unwrap()
-            .static_pad("sink")
-            .unwrap();
-        let buffers = Arc::new(AtomicU64::new(0));
-        let counted = buffers.clone();
-        tee_sink.add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            gstreamer::PadProbeReturn::Ok
-        });
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(
-            buffers.load(Ordering::SeqCst) > 0,
-            "no data after the restart"
-        );
-
-        media.release_live(cam).await;
-    }
-
     /// Forwards TCP connections to `target`. Every open connection is cut
     /// each time `cut` is called.
     struct CuttableProxy {
         port: u16,
         open: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+        refusing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl CuttableProxy {
@@ -1666,8 +1349,14 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let open = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let accepted = open.clone();
+            let refusing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let refuse = refusing.clone();
             std::thread::spawn(move || {
                 for client in listener.incoming().flatten() {
+                    if refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                        client.shutdown(std::net::Shutdown::Both).ok();
+                        continue;
+                    }
                     let server = std::net::TcpStream::connect(("127.0.0.1", target)).unwrap();
                     for (from, to) in [(&client, &server), (&server, &client)] {
                         let mut from = from.try_clone().unwrap();
@@ -1680,7 +1369,23 @@ mod tests {
                     accepted.lock().unwrap().extend([client, server]);
                 }
             });
-            Self { port, open }
+            Self {
+                port,
+                open,
+                refusing,
+            }
+        }
+
+        /// Cuts every connection and closes new ones at once until `up`.
+        fn down(&self) {
+            self.refusing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.cut();
+        }
+
+        fn up(&self) {
+            self.refusing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn cut(&self) {
@@ -1690,67 +1395,36 @@ mod tests {
         }
     }
 
-    /// Serves H264 at 10 fps with a keyframe per second over RTSP, TCP only,
-    /// and returns its port. The stream is at `/cam`.
+    /// Loops a 160x120 H.264 clip, 10 fps with a keyframe per second, over
+    /// RTSP and returns its port. Any path is served.
     fn tcp_camera() -> u16 {
-        use gstreamer_rtsp_server::prelude::*;
+        tcp_camera_with("h264_160x120_4s.mp4")
+    }
 
-        gstreamer::init().unwrap();
-        let context = gstreamer::glib::MainContext::new();
-        let server = gstreamer_rtsp_server::RTSPServer::new();
-        server.set_address("127.0.0.1");
-        server.set_service("0");
-        let factory = gstreamer_rtsp_server::RTSPMediaFactory::new();
-        factory.set_protocols(gstreamer_rtsp_server::gst_rtsp::RTSPLowerTrans::TCP);
-        factory.set_launch(
-            "( videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=10/1 \
-             ! openh264enc complexity=low gop-size=10 \
-             ! rtph264pay name=pay0 pt=96 )",
-        );
-        server.mount_points().unwrap().add_factory("/cam", factory);
-        server.attach(Some(&context)).unwrap();
-        let port = server.bound_port() as u16;
-        std::thread::spawn(move || {
-            let _server = server;
-            gstreamer::glib::MainLoop::new(Some(&context), false).run();
-        });
+    /// Loops the fixture `name` over RTSP with reeflow's test camera, for the
+    /// rest of the test run, and returns its port.
+    fn tcp_camera_with(name: &str) -> u16 {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let engine = crate::engine::running().unwrap();
+        let camera = reeflow::TestCamera::start(engine, &path, "127.0.0.1:0").unwrap();
+        let port = url_port(camera.url());
+        Box::leak(Box::new(camera));
         port
     }
 
-    /// Number of video frames a demuxer reads from `path`, which must be a
-    /// complete, readable MP4.
-    fn mp4_frames(path: &str) -> u64 {
-        use gstreamer::prelude::*;
-        use std::sync::atomic::{AtomicU64, Ordering};
+    /// The port of an `rtsp://host:port/path` URL.
+    fn url_port(url: &str) -> u16 {
+        let authority = url.trim_start_matches("rtsp://").split('/').next().unwrap();
+        authority.rsplit(':').next().unwrap().parse().unwrap()
+    }
 
-        let pipeline = gstreamer::parse::launch(&format!(
-            "filesrc location={path} ! qtdemux ! fakesink name=sink sync=false"
-        ))
-        .unwrap()
-        .downcast::<gstreamer::Pipeline>()
-        .unwrap();
-        let frames = std::sync::Arc::new(AtomicU64::new(0));
-        let counted = frames.clone();
-        let sink = pipeline
-            .by_name("sink")
-            .unwrap()
-            .static_pad("sink")
-            .unwrap();
-        sink.add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            gstreamer::PadProbeReturn::Ok
-        });
-        pipeline.set_state(gstreamer::State::Playing).unwrap();
-        let end = pipeline.bus().unwrap().timed_pop_filtered(
-            gstreamer::ClockTime::from_seconds(10),
-            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
-        );
-        pipeline.set_state(gstreamer::State::Null).unwrap();
-        assert!(
-            end.is_some_and(|m| m.type_() == gstreamer::MessageType::Eos),
-            "{path} is not readable"
-        );
-        frames.load(Ordering::SeqCst)
+    /// Number of video frames in `path`, which must be a complete, readable MP4.
+    fn mp4_frames(path: &str) -> u64 {
+        reeflow::mp4_inspect(std::path::Path::new(path))
+            .unwrap_or_else(|e| panic!("{path} is not readable: {e}"))
+            .frames
     }
 
     /// Stopping a recording that is writing chunks closes the main pipeline
@@ -1789,7 +1463,7 @@ mod tests {
     /// Recording resumes after each camera disconnect, keeps rolling over to
     /// new chunks, and every chunk closes as a readable file.
     #[tokio::test(flavor = "multi_thread")]
-    async fn recording_resumes_after_the_camera_reconnects() {
+    async fn recording_goes_on_through_camera_reconnects() {
         use std::collections::HashSet;
         use std::time::Duration;
         use vms_core::RecordingChunkEvent;
@@ -1816,11 +1490,11 @@ mod tests {
         media.start_recording(cam, &url, None).await.unwrap();
         assert_eq!(live_rx.recv().await, Some(cam));
         tokio::time::sleep(Duration::from_secs(session_secs)).await;
+        // reeflow redials the camera itself and recording goes on, so the
+        // camera isn't announced live again.
         let mut sessions = Vec::new();
         for _ in 0..2 {
             proxy.cut();
-            let restarted = tokio::time::timeout(Duration::from_secs(30), live_rx.recv()).await;
-            assert_eq!(restarted, Ok(Some(cam)), "the camera never reconnected");
             let mut events = Vec::new();
             while let Ok(event) = chunk_rx.try_recv() {
                 events.push(event);
@@ -1838,32 +1512,31 @@ mod tests {
         sessions.push(events);
         assert!(
             live_rx.try_recv().is_err(),
-            "the pipeline restarted without a disconnect"
+            "the camera was announced live again"
         );
 
-        for (i, events) in sessions.iter().enumerate() {
-            let (mut opened, mut ended, mut closed) = (HashSet::new(), HashSet::new(), Vec::new());
-            for event in events {
-                match event {
-                    RecordingChunkEvent::Opened { file_path, .. } => {
-                        opened.insert(file_path.clone());
-                    }
-                    RecordingChunkEvent::Closed { file_path, .. } => {
-                        ended.insert(file_path.clone());
-                        closed.push(file_path.clone());
-                    }
-                    RecordingChunkEvent::Discarded { file_path, .. } => {
-                        ended.insert(file_path.clone());
-                    }
+        // A chunk can span a reconnect, so the whole run is checked at once.
+        let (mut opened, mut ended, mut closed) = (HashSet::new(), HashSet::new(), Vec::new());
+        for event in sessions.iter().flatten() {
+            match event {
+                RecordingChunkEvent::Opened { file_path, .. } => {
+                    opened.insert(file_path.clone());
+                }
+                RecordingChunkEvent::Closed { file_path, .. } => {
+                    ended.insert(file_path.clone());
+                    closed.push(file_path.clone());
+                }
+                RecordingChunkEvent::Discarded { file_path, .. } => {
+                    ended.insert(file_path.clone());
                 }
             }
-            assert_eq!(opened, ended, "session {i} left a chunk open");
-            assert!(closed.len() >= 3, "session {i} closed only {closed:?}");
-            let frames: u64 = closed.iter().map(|path| mp4_frames(path)).sum();
-            assert!(
-                frames >= (session_secs - 3) * 10,
-                "session {i} recorded {frames} frames"
-            );
         }
+        assert_eq!(opened, ended, "a chunk was left open");
+        assert!(closed.len() >= 6, "only {closed:?} closed");
+        let frames: u64 = closed.iter().map(|path| mp4_frames(path)).sum();
+        assert!(
+            frames >= (3 * session_secs - 9) * 10,
+            "recorded {frames} frames"
+        );
     }
 }

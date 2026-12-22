@@ -4,9 +4,22 @@ Copyright 2026 Mohammad Armoun and the Reeframe contributors
 This product includes software developed as part of the Reeframe project
 (https://github.com/reetmlabs/reeframe-backend).
 
-The .deb packages and the Docker image include FFmpeg (https://ffmpeg.org)
-and gst-libav (https://gstreamer.freedesktop.org), both under the GNU Lesser
-General Public License version 2.1 or later, as unmodified shared libraries.
-Their license text, build options and source checksums are in
-/usr/share/doc/reeframe-backend/ffmpeg, and the source tarballs are attached
-to each release.
+The .deb packages and the Docker image include the reeflow SDK library
+(libreeflow, under the reeflow SDK licence) and the libraries it loads beside
+it, as unmodified shared libraries: FFmpeg (https://ffmpeg.org), under the
+GNU Lesser General Public License version 2.1 or later, with Opus
+(BSD-3-Clause), SVT-AV1 (BSD-3-Clause-Clear, with the AOM patent licence) and
+libva (MIT). FFmpeg's NVENC encoder is built with NVIDIA's nv-codec-headers
+(MIT); NVIDIA's driver libraries are loaded at run time and not included.
+Their licence texts and notices are in
+/usr/share/doc/reeframe-backend/reeflow, and the sources of the LGPL
+libraries as built, with the build script and options, are attached to each
+release.
+
+H.264 encoding uses OpenH264 Video Codec provided by Cisco Systems, Inc.,
+downloaded from Cisco on the machine; it is not included.
+
+The binary includes the DejaVu Sans font (https://dejavu-fonts.github.io)
+for watermark text, under the Bitstream Vera Fonts license; DejaVu changes
+are in the public domain. The license text is in
+crates/vms-actions/assets/DejaVuSans-LICENSE.txt.

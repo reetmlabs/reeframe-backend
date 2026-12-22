@@ -34,6 +34,37 @@ pub struct MediaConfig {
     pub chunk_duration_secs: u64,
     /// Minimum spacing between timeline thumbnail captures, in seconds.
     pub thumbnail_interval_secs: u64,
+    /// Cisco's OpenH264 library, which turns on H.264 encoding. Downloaded
+    /// on the machine (see dist/fetch-openh264.sh), never shipped. The
+    /// `REEFLOW_OPENH264` environment variable wins when set.
+    #[serde(default = "default_openh264_path")]
+    pub openh264_path: PathBuf,
+    /// Tokio worker threads of the reeflow engine, 1 to 64.
+    #[serde(
+        default = "default_reeflow_worker_threads",
+        deserialize_with = "reeflow_worker_threads"
+    )]
+    pub reeflow_worker_threads: usize,
+}
+
+fn default_openh264_path() -> PathBuf {
+    PathBuf::from("/var/lib/reeframe/openh264/libopenh264.so")
+}
+
+fn default_reeflow_worker_threads() -> usize {
+    1
+}
+
+fn reeflow_worker_threads<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    let threads = usize::deserialize(deserializer)?;
+    if !(1..=64).contains(&threads) {
+        return Err(serde::de::Error::custom(format!(
+            "media.reeflow_worker_threads must be between 1 and 64, got {threads}"
+        )));
+    }
+    Ok(threads)
 }
 
 impl Default for MediaConfig {
@@ -42,6 +73,8 @@ impl Default for MediaConfig {
             recording_dir: PathBuf::from("/var/lib/reeframe/recordings"),
             chunk_duration_secs: 300,
             thumbnail_interval_secs: 30,
+            openh264_path: default_openh264_path(),
+            reeflow_worker_threads: default_reeflow_worker_threads(),
         }
     }
 }
@@ -97,20 +130,6 @@ pub struct RtspConfig {
     /// Port advertised in restream URLs, when it differs from the bind port.
     /// Set via VMS_RTSP__PUBLIC_PORT.
     pub public_port: Option<u16>,
-    /// Threads that handle RTSP requests and send media to restream clients,
-    /// 1 to 64. Set via VMS_RTSP__CLIENT_THREADS.
-    #[serde(deserialize_with = "client_threads")]
-    pub client_threads: u16,
-}
-
-fn client_threads<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
-    let threads = u16::deserialize(deserializer)?;
-    if !(1..=64).contains(&threads) {
-        return Err(serde::de::Error::custom(format!(
-            "rtsp.client_threads must be between 1 and 64, got {threads}"
-        )));
-    }
-    Ok(threads)
 }
 
 impl Default for RtspConfig {
@@ -119,7 +138,6 @@ impl Default for RtspConfig {
             bind: "0.0.0.0:8554".into(),
             public_host: None,
             public_port: None,
-            client_threads: 4,
         }
     }
 }
@@ -220,16 +238,27 @@ impl std::fmt::Debug for NetworkConfig {
 
 /// WebRTC sessions the Coordinator requests over the control channel.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WebRtcConfig {
     /// Sessions beyond this many are refused. Each runs its own encoder, so
     /// this bounds the CPU that viewers can take. Set via config file or
     /// VMS_WEBRTC__MAX_SESSIONS env var.
     pub max_sessions: usize,
+    /// UDP address for the media of every session on the reeflow engine.
+    /// VMS_WEBRTC__UDP_BIND.
+    pub udp_bind: String,
+    /// Address offered to clients for that socket; the primary LAN address
+    /// when unset and `udp_bind` is unspecified. VMS_WEBRTC__ANNOUNCE_IP.
+    pub announce_ip: Option<String>,
 }
 
 impl Default for WebRtcConfig {
     fn default() -> Self {
-        Self { max_sessions: 16 }
+        Self {
+            max_sessions: 16,
+            udp_bind: "0.0.0.0:8556".into(),
+            announce_ip: None,
+        }
     }
 }
 
@@ -304,7 +333,6 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_RTSP__BIND`           | `rtsp.bind`                 |
 /// | `VMS_RTSP__PUBLIC_HOST`    | `rtsp.public_host`          |
 /// | `VMS_RTSP__PUBLIC_PORT`    | `rtsp.public_port`          |
-/// | `VMS_RTSP__CLIENT_THREADS` | `rtsp.client_threads`       |
 /// | `VMS_AUTH__MODE`           | `auth.mode`                 |
 /// | `VMS_AUTH__JWT_SECRET`     | `auth.jwt_secret`           |
 /// | `VMS_AUTH__JWKS_URL`       | `auth.jwks_url`             |
@@ -314,6 +342,10 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_IDENTITY__PATH`       | `identity.path`             |
 /// | `VMS_NETWORK__OUTBOUND_PROXY_URL` | `network.outbound_proxy_url` |
 /// | `VMS_WEBRTC__MAX_SESSIONS` | `webrtc.max_sessions` |
+/// | `VMS_WEBRTC__UDP_BIND` | `webrtc.udp_bind` |
+/// | `VMS_WEBRTC__ANNOUNCE_IP` | `webrtc.announce_ip` |
+/// | `VMS_MEDIA__OPENH264_PATH` | `media.openh264_path` |
+/// | `VMS_MEDIA__REEFLOW_WORKER_THREADS` | `media.reeflow_worker_threads` |
 /// | `VMS_LOG_LEVEL`            | `log_level`                 |
 // `figment::Error` is large, but it is returned once, at startup.
 #[allow(clippy::result_large_err)]
@@ -487,25 +519,52 @@ mod tests {
     }
 
     #[test]
-    fn rtsp_client_threads_defaults_to_4_and_is_read_from_the_rtsp_section() {
-        assert_eq!(from_toml("").rtsp.client_threads, 4);
+    fn reeflow_uses_one_worker_thread_unless_set_and_old_engine_settings_are_ignored() {
+        let cfg = from_toml("");
+        assert_eq!(cfg.media.reeflow_worker_threads, 1);
+
+        let cfg = from_toml(
+            "[media]\nengine = \"gstreamer\"\nreeflow_worker_threads = 4\n\
+             [rtsp]\nclient_threads = 8\nalt_bind = \"0.0.0.0:8555\"\n",
+        );
+        assert_eq!(cfg.media.reeflow_worker_threads, 4);
+    }
+
+    #[test]
+    fn openh264_is_looked_for_in_the_data_dir_unless_set() {
         assert_eq!(
-            from_toml("[rtsp]\nclient_threads = 64\n")
-                .rtsp
-                .client_threads,
-            64
+            from_toml("").media.openh264_path,
+            PathBuf::from("/var/lib/reeframe/openh264/libopenh264.so")
+        );
+        let cfg = from_toml("[media]\nopenh264_path = \"/opt/cisco/libopenh264.so\"\n");
+        assert_eq!(
+            cfg.media.openh264_path,
+            PathBuf::from("/opt/cisco/libopenh264.so")
         );
     }
 
     #[test]
-    fn rtsp_client_threads_outside_1_to_64_is_rejected() {
-        for value in ["0", "65", "-1", "\"many\""] {
+    fn worker_threads_outside_1_to_64_are_rejected() {
+        for line in ["reeflow_worker_threads = 0", "reeflow_worker_threads = 65"] {
             let result = Figment::new()
                 .merge(Serialized::defaults(AppConfig::default()))
-                .merge(Toml::string(&format!("[rtsp]\nclient_threads = {value}\n")))
+                .merge(Toml::string(&format!("[media]\n{line}\n")))
                 .extract::<AppConfig>();
-            assert!(result.is_err(), "client_threads = {value} was accepted");
+            assert!(result.is_err(), "{line} was accepted");
         }
+    }
+
+    #[test]
+    fn webrtc_media_uses_udp_8556_and_the_lan_address_unless_set() {
+        let cfg = from_toml("[webrtc]\nmax_sessions = 4\n");
+        assert_eq!(cfg.webrtc.max_sessions, 4);
+        assert_eq!(cfg.webrtc.udp_bind, "0.0.0.0:8556");
+        assert_eq!(cfg.webrtc.announce_ip, None);
+
+        let cfg =
+            from_toml("[webrtc]\nudp_bind = \"10.0.0.2:9000\"\nannounce_ip = \"203.0.113.7\"\n");
+        assert_eq!(cfg.webrtc.udp_bind, "10.0.0.2:9000");
+        assert_eq!(cfg.webrtc.announce_ip.as_deref(), Some("203.0.113.7"));
     }
 
     #[test]
