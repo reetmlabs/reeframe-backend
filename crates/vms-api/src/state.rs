@@ -4,7 +4,7 @@ use std::sync::Arc;
 use sea_orm::DatabaseConnection;
 use vms_core::VmsError;
 use vms_db::{
-    ApiKeyRepo, CameraRepo, ContactListRepo, ContactRepo, DailyRecordingCoverageRepo,
+    ApiKeyRepo, AuditRepo, CameraRepo, ContactListRepo, ContactRepo, DailyRecordingCoverageRepo,
     DestinationRepo, EventsRepo, ExportJobRepo, PipelineRepo, PipelineRunRepo, RecordingRepo,
     SettingsRepo, SourceRepo, TileLayoutRepo, UserRepo,
 };
@@ -60,6 +60,20 @@ pub struct AppState {
     pub config_file_path: PathBuf,
     pub config_parser: Arc<ConfigFileParser>,
     pub user_repo: UserRepo,
+    /// The activity log's storage, for `GET /audit/events`.
+    pub audit_repo: AuditRepo,
+    /// Where activity log entries go. The database sink on Community; the
+    /// Pro build may put a tamper-proof one here.
+    pub audit_sink: Arc<dyn vms_core::AuditSink>,
+    /// The activity log features beyond the plain history: Community's
+    /// `CommunityAudit` answers them with `pro_required`.
+    pub audit_compliance: Arc<dyn vms_core::audit::AuditCompliance>,
+    /// Custom roles: Community's `FixedRoles` answers changes with
+    /// `pro_required`.
+    pub custom_roles: Arc<dyn vms_core::rbac::CustomRoles>,
+    /// Reverse proxies whose `Forwarded` and `X-Forwarded-For` headers name
+    /// the client; empty unless `api.trusted_proxies` is set.
+    pub trusted_proxies: Arc<vms_core::net::TrustedProxies>,
     pub api_key_repo: ApiKeyRepo,
     pub auth_provider: LocalJwtAuthProvider,
     /// `None` unless `[auth] mode = "oidc"`; set once at boot. `AuthMiddleware`

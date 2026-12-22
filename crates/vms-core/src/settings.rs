@@ -11,9 +11,10 @@ pub struct SettingMeta {
     /// Dotted config-key path, matching the `AppConfig` field it maps to
     /// (e.g. `"recordings.retention_days"`).
     pub key: &'static str,
-    /// `true` if a change takes effect without a restart. Only the two
-    /// retention settings qualify; they are pushed into the running
-    /// `StatMonitor` via `set_retention`. Other settings are read at
+    /// `true` if a change takes effect without a restart: the two recording
+    /// retention settings, pushed into the running `StatMonitor` via
+    /// `set_retention`, and `audit.retention_days`, which the activity log's
+    /// purge reads each time it runs. Other settings are read at
     /// construction time, so changes apply on the next startup.
     pub hot: bool,
     /// `true` if the value is write-only and never returned by `GET
@@ -29,6 +30,11 @@ pub const KNOWN_SETTINGS: &[SettingMeta] = &[
     },
     SettingMeta {
         key: "recordings.retention_disk_threshold_percent",
+        hot: true,
+        sensitive: false,
+    },
+    SettingMeta {
+        key: "audit.retention_days",
         hot: true,
         sensitive: false,
     },

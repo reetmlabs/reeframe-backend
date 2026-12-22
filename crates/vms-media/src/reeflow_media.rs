@@ -72,6 +72,7 @@ pub(crate) struct ReeflowSettings {
     pub chunk_duration: Duration,
     /// Digest credentials RTSP viewers need; none asked when `None`.
     pub credentials: Option<crate::RestreamCredentials>,
+    pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
 }
 
 pub(crate) struct ReeflowMedia {
@@ -134,7 +135,11 @@ impl ReeflowMedia {
                 bind: settings.rtsp_bind.clone(),
                 ..RtspConfig::default()
             },
-            crate::reeflow_restream::hosts(settings.credentials.clone(), served.clone()),
+            crate::reeflow_restream::hosts(
+                settings.credentials.clone(),
+                served.clone(),
+                settings.trusted_proxies.clone(),
+            ),
         )
         .map_err(|e| {
             VmsError::Media(format!(

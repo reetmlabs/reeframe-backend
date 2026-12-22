@@ -41,6 +41,9 @@ pub struct MediaConfig {
     /// Digest credentials for viewers of the restream server; none asked
     /// when `None` (default).
     pub restream_credentials: Option<crate::RestreamCredentials>,
+    /// Reverse proxies of the HTTP API. RTSP carries no forwarded address,
+    /// so the restream doesn't count them as local viewers.
+    pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
 }
 
 impl Default for MediaConfig {
@@ -55,6 +58,7 @@ impl Default for MediaConfig {
             stall_timeout: Duration::from_secs(20),
             reeflow_worker_threads: crate::engine::DEFAULT_WORKER_THREADS,
             restream_credentials: None,
+            trusted_proxies: Default::default(),
         }
     }
 }
@@ -178,6 +182,7 @@ impl MediaManager {
             recording_dir: config.recording_dir.clone(),
             chunk_duration: Duration::from_secs(config.chunk_duration_secs),
             credentials: config.restream_credentials.clone(),
+            trusted_proxies: config.trusted_proxies.clone(),
         };
         let reeflow =
             ReeflowMedia::start(engine, settings, pipeline_live_tx, chunk_event_tx, event_tx)?;

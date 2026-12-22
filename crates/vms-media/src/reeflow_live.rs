@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use vms_core::VmsError;
 
-use crate::reeflow_access::{ChunkCatalog, LiveHosts, TalkGate};
+use crate::reeflow_access::{ChunkCatalog, LiveHosts, TalkGate, Viewer, Viewers};
 use crate::reeflow_media::ReeflowMedia;
 use crate::restream::{primary_ip, StreamQuality};
 
@@ -70,6 +70,7 @@ pub enum Offered {
 pub struct LiveSessions {
     server: Arc<WebRtc>,
     ids: Arc<Mutex<HashSet<String>>>,
+    viewers: Arc<Viewers>,
     ended: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
 }
 
@@ -83,18 +84,21 @@ impl LiveSessions {
             ice_timeout,
             ..WebRtcConfig::default()
         };
-        Self::start(engine, config, WebRtcHosts::default()).map_err(std::io::Error::other)
+        Self::start(engine, config, WebRtcHosts::default(), Viewers::unlogged())
+            .map_err(std::io::Error::other)
     }
 
     fn start(
         engine: &reeflow::Engine,
         config: WebRtcConfig,
         mut hosts: WebRtcHosts,
+        viewers: Arc<Viewers>,
     ) -> Result<Self, reeflow::Error> {
         let ids: Arc<Mutex<HashSet<String>>> = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let known = ids.clone();
+        let (known, gone) = (ids.clone(), viewers.clone());
         hosts.ended = Some(Box::new(move |session: &str, reason: &str| {
+            gone.left(session);
             if known.lock().unwrap().remove(session) {
                 let _ = tx.send((session.to_owned(), reason.to_owned()));
             }
@@ -103,16 +107,19 @@ impl LiveSessions {
         Ok(Self {
             server: Arc::new(server),
             ids,
+            viewers,
             ended: Mutex::new(Some(rx)),
         })
     }
 
     /// Answers an offer, or restarts ICE when the session is live already.
+    /// `viewer` is who the session's token names, for the activity log.
     pub async fn offer(
         &self,
         session_id: &str,
         sdp: String,
         ice_servers: Vec<IceServer>,
+        viewer: Option<Viewer>,
     ) -> Offered {
         let ice: Vec<reeflow::IceServer> = ice_servers
             .into_iter()
@@ -132,7 +139,10 @@ impl LiveSessions {
             })),
         };
         let offered = match answered {
-            Some(Ok(sdp)) => return Offered::Answer(sdp),
+            Some(Ok(sdp)) => {
+                self.viewers.joined(session_id, viewer);
+                return Offered::Answer(sdp);
+            }
             Some(Err(e)) => match e.code {
                 Some(code) => Offered::Refused(code, e.error.message),
                 None if e.error.kind == reeflow::ErrorKind::Closed => Offered::Gone(String::new()),
@@ -154,6 +164,7 @@ impl LiveSessions {
     /// Closes the session; false if it wasn't answered here.
     pub async fn close(&self, session_id: &str) -> bool {
         let known = self.ids.lock().unwrap().remove(session_id);
+        self.viewers.left(session_id);
         if let Err(e) = self.server.close(session_id) {
             tracing::debug!(session_id, error = %e, "Session close failed");
         }
@@ -196,11 +207,12 @@ pub(crate) async fn start(
         ..WebRtcConfig::default()
     };
     let resolver = Arc::downgrade(media);
+    let viewers = Viewers::new(hosts.audit);
     let (play, talk) = (
         hosts.access.clone(),
-        Arc::new(TalkGate::new(hosts.access, hosts.audit)),
+        Arc::new(TalkGate::new(hosts.access, viewers.clone())),
     );
-    let talk_events = talk.clone();
+    let (talk_events, play_events) = (talk.clone(), viewers.clone());
     let callbacks = WebRtcHosts {
         resolve: Some(Box::new(move |camera: &str, quality: Quality| {
             resolve(&resolver, camera, quality)
@@ -208,7 +220,7 @@ pub(crate) async fn start(
         play_permit: Some(Box::new(move |who, request| {
             crate::reeflow_access::play_permit(play.as_ref(), who, &request.camera)
         })),
-        play_event: Some(Box::new(crate::reeflow_access::play_event)),
+        play_event: Some(Box::new(move |event| play_events.play_event(event))),
         catalog: Some(Box::new(move |camera: &str, from_us, to_us| {
             catalog.chunks(camera, from_us, to_us)
         })),
@@ -216,7 +228,7 @@ pub(crate) async fn start(
         talk_event: Some(Box::new(move |event| talk_events.event(event))),
         ended: None,
     };
-    let live = LiveSessions::start(media.engine(), webrtc, callbacks).map_err(|e| {
+    let live = LiveSessions::start(media.engine(), webrtc, callbacks, viewers).map_err(|e| {
         VmsError::Media(format!(
             "cannot bind the WebRTC server to {}: {e}",
             config.bind
@@ -304,8 +316,9 @@ mod tests {
             announce: Some("10.9.8.7:40000".into()),
             ..WebRtcConfig::default()
         };
-        let live = LiveSessions::start(engine, config, WebRtcHosts::default()).unwrap();
-        let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new()).await else {
+        let live = LiveSessions::start(engine, config, WebRtcHosts::default(), Viewers::unlogged())
+            .unwrap();
+        let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new(), None).await else {
             panic!("the offer was not answered");
         };
         assert!(sdp.contains("10.9.8.7 40000"), "{sdp}");

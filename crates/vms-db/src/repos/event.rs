@@ -1,6 +1,7 @@
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder,
+    ActiveModelTrait, ActiveValue::NotSet, ActiveValue::Set, ColumnTrait, Condition,
+    DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use uuid::Uuid;
 use vms_core::VmsError;
@@ -15,6 +16,63 @@ pub struct CreateEvent {
     pub event_type: String,
     pub payload: serde_json::Value,
     pub occurred_at: chrono::DateTime<chrono::FixedOffset>,
+}
+
+/// The most events one page holds.
+pub const MAX_EVENT_PAGE: u64 = 200;
+
+/// Which events to list across cameras; every field narrows the list.
+#[derive(Debug, Clone, Default)]
+pub struct EventFilter {
+    pub camera_ids: Vec<Uuid>,
+    pub event_types: Vec<String>,
+    pub from: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub to: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// `Some(false)` lists only unacknowledged events.
+    pub acknowledged: Option<bool>,
+    /// Only events after this cursor in newest-first order.
+    pub before: Option<EventCursor>,
+    /// Page size, 1 to [`MAX_EVENT_PAGE`].
+    pub limit: u64,
+}
+
+/// A position in the newest-first event list: the last event's time and id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventCursor {
+    pub occurred_at: chrono::DateTime<chrono::FixedOffset>,
+    pub id: Uuid,
+}
+
+impl EventCursor {
+    /// The opaque form the API hands out: nanoseconds and id.
+    pub fn encode(&self) -> String {
+        let nanos = self.occurred_at.timestamp_nanos_opt().unwrap_or_default();
+        format!("{nanos}_{}", self.id)
+    }
+
+    pub fn decode(s: &str) -> Option<Self> {
+        let (nanos, id) = s.split_once('_')?;
+        let occurred_at = chrono::DateTime::from_timestamp_nanos(nanos.parse().ok()?);
+        Some(Self {
+            occurred_at: occurred_at.fixed_offset(),
+            id: id.parse().ok()?,
+        })
+    }
+}
+
+/// One page of events, newest first.
+#[derive(Debug, Clone)]
+pub struct EventPage {
+    pub events: Vec<event::Model>,
+    pub next_cursor: Option<EventCursor>,
+}
+
+/// Who acknowledges, and why.
+#[derive(Debug, Clone)]
+pub struct Acknowledgement {
+    pub user_id: Uuid,
+    pub user_name: String,
+    pub note: Option<String>,
 }
 
 // -- Repository --
@@ -37,21 +95,33 @@ impl EventsRepo {
             payload: Set(input.payload),
             occurred_at: Set(input.occurred_at),
             created_at: Set(super::now()),
+            acknowledged_at: NotSet,
+            acknowledged_by: NotSet,
+            acknowledged_by_name: NotSet,
+            acknowledge_note: NotSet,
         }
         .insert(&self.db)
         .await
         .map_err(db_err)
     }
 
+    pub async fn get(&self, id: Uuid) -> Result<Option<event::Model>, VmsError> {
+        event::Entity::find_by_id(id)
+            .one(&self.db)
+            .await
+            .map_err(db_err)
+    }
+
     /// Markers for the scrub timeline: every event for `camera_id` in
     /// `[from, to)`, optionally narrowed to specific `event_types` (empty
-    /// = no filter), oldest first.
+    /// = no filter) and to acknowledged or unacknowledged ones, oldest first.
     pub async fn list_for_camera(
         &self,
         camera_id: Uuid,
         from: chrono::DateTime<chrono::FixedOffset>,
         to: chrono::DateTime<chrono::FixedOffset>,
         event_types: &[String],
+        acknowledged: Option<bool>,
     ) -> Result<Vec<event::Model>, VmsError> {
         let mut query = event::Entity::find()
             .filter(event::Column::CameraId.eq(camera_id))
@@ -60,11 +130,110 @@ impl EventsRepo {
         if !event_types.is_empty() {
             query = query.filter(event::Column::EventType.is_in(event_types.iter().cloned()));
         }
+        if let Some(ack) = acknowledged {
+            query = query.filter(acknowledged_is(ack));
+        }
         query
             .order_by_asc(event::Column::OccurredAt)
             .all(&self.db)
             .await
             .map_err(db_err)
+    }
+
+    /// Events across cameras for the Events inbox, newest first.
+    pub async fn list(&self, filter: &EventFilter) -> Result<EventPage, VmsError> {
+        use event::Column;
+        let limit = filter.limit.clamp(1, MAX_EVENT_PAGE);
+        let mut query = event::Entity::find();
+        if !filter.camera_ids.is_empty() {
+            query = query.filter(Column::CameraId.is_in(filter.camera_ids.iter().copied()));
+        }
+        if !filter.event_types.is_empty() {
+            query = query.filter(Column::EventType.is_in(filter.event_types.iter().cloned()));
+        }
+        if let Some(from) = filter.from {
+            query = query.filter(Column::OccurredAt.gte(from));
+        }
+        if let Some(to) = filter.to {
+            query = query.filter(Column::OccurredAt.lt(to));
+        }
+        if let Some(ack) = filter.acknowledged {
+            query = query.filter(acknowledged_is(ack));
+        }
+        if let Some(c) = filter.before {
+            query = query.filter(
+                Condition::any()
+                    .add(Column::OccurredAt.lt(c.occurred_at))
+                    .add(
+                        Condition::all()
+                            .add(Column::OccurredAt.eq(c.occurred_at))
+                            .add(Column::Id.lt(c.id)),
+                    ),
+            );
+        }
+        let mut events = query
+            .order_by_desc(Column::OccurredAt)
+            .order_by_desc(Column::Id)
+            .limit(limit + 1)
+            .all(&self.db)
+            .await
+            .map_err(db_err)?;
+        let next_cursor = if events.len() as u64 > limit {
+            events.truncate(limit as usize);
+            events.last().map(|e| EventCursor {
+                occurred_at: e.occurred_at,
+                id: e.id,
+            })
+        } else {
+            None
+        };
+        Ok(EventPage {
+            events,
+            next_cursor,
+        })
+    }
+
+    /// Acknowledges the events in `ids` that aren't yet; an event keeps its
+    /// first acknowledgement. Returns the ids that exist, acknowledged now or
+    /// before.
+    pub async fn acknowledge(
+        &self,
+        ids: &[Uuid],
+        ack: &Acknowledgement,
+    ) -> Result<Vec<Uuid>, VmsError> {
+        use event::Column;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        event::Entity::update_many()
+            .col_expr(Column::AcknowledgedAt, Expr::value(super::now()))
+            .col_expr(Column::AcknowledgedBy, Expr::value(ack.user_id))
+            .col_expr(
+                Column::AcknowledgedByName,
+                Expr::value(ack.user_name.clone()),
+            )
+            .col_expr(Column::AcknowledgeNote, Expr::value(ack.note.clone()))
+            .filter(Column::Id.is_in(ids.iter().copied()))
+            .filter(Column::AcknowledgedAt.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(db_err)?;
+        event::Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::Id.is_in(ids.iter().copied()))
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(db_err)
+    }
+}
+
+fn acknowledged_is(ack: bool) -> sea_orm::sea_query::SimpleExpr {
+    if ack {
+        event::Column::AcknowledgedAt.is_not_null()
+    } else {
+        event::Column::AcknowledgedAt.is_null()
     }
 }
 
@@ -162,7 +331,7 @@ mod tests {
         }
 
         let events = repo
-            .list_for_camera(camera_id, at(-50), at(50), &[])
+            .list_for_camera(camera_id, at(-50), at(50), &[], None)
             .await
             .unwrap();
 
@@ -193,12 +362,123 @@ mod tests {
         }
 
         let events = repo
-            .list_for_camera(camera_id, at(-10), at(10), &["tamper_detected".to_string()])
+            .list_for_camera(
+                camera_id,
+                at(-10),
+                at(10),
+                &["tamper_detected".to_string()],
+                None,
+            )
             .await
             .unwrap();
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "tamper_detected");
+    }
+
+    async fn record_at(repo: &EventsRepo, camera_id: Uuid, offset: i64) -> Uuid {
+        repo.record(CreateEvent {
+            camera_id,
+            event_type: "motion_started".into(),
+            payload: serde_json::json!({}),
+            occurred_at: at(offset),
+        })
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn acknowledging_keeps_the_first_acknowledgement() {
+        let db = test_db().await;
+        let camera_id = create_camera(&db).await;
+        let repo = EventsRepo::new(db);
+        let a = record_at(&repo, camera_id, -2).await;
+        let b = record_at(&repo, camera_id, -1).await;
+        let ack = |name: &str, note: Option<&str>| Acknowledgement {
+            user_id: Uuid::new_v4(),
+            user_name: name.into(),
+            note: note.map(str::to_owned),
+        };
+
+        let found = repo
+            .acknowledge(&[a, Uuid::new_v4()], &ack("alice", Some("checked")))
+            .await
+            .unwrap();
+        assert_eq!(found, [a]);
+        let found = repo.acknowledge(&[a, b], &ack("bob", None)).await.unwrap();
+        assert_eq!(found.len(), 2);
+
+        let a = repo.get(a).await.unwrap().unwrap();
+        assert_eq!(a.acknowledged_by_name.as_deref(), Some("alice"));
+        assert_eq!(a.acknowledge_note.as_deref(), Some("checked"));
+        assert!(a.acknowledged_at.is_some());
+        let b = repo.get(b).await.unwrap().unwrap();
+        assert_eq!(b.acknowledged_by_name.as_deref(), Some("bob"));
+        assert_eq!(b.acknowledge_note, None);
+    }
+
+    #[tokio::test]
+    async fn the_inbox_lists_newest_first_in_pages_and_filters_unacknowledged() {
+        let db = test_db().await;
+        let camera_id = create_camera(&db).await;
+        let other = create_camera(&db).await;
+        let repo = EventsRepo::new(db);
+        let mut ids = Vec::new();
+        for offset in -5..0 {
+            ids.push(record_at(&repo, camera_id, offset).await);
+        }
+        record_at(&repo, other, 0).await;
+        repo.acknowledge(
+            &[ids[4]],
+            &Acknowledgement {
+                user_id: Uuid::new_v4(),
+                user_name: "alice".into(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut filter = EventFilter {
+            camera_ids: vec![camera_id],
+            limit: 2,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        loop {
+            let page = repo.list(&filter).await.unwrap();
+            seen.extend(page.events.iter().map(|e| e.id));
+            match page.next_cursor {
+                Some(c) => {
+                    let c = EventCursor::decode(&c.encode()).unwrap();
+                    filter.before = Some(c);
+                }
+                None => break,
+            }
+        }
+        let newest_first: Vec<_> = ids.iter().rev().copied().collect();
+        assert_eq!(seen, newest_first);
+
+        let unacked = repo
+            .list(&EventFilter {
+                camera_ids: vec![camera_id],
+                acknowledged: Some(false),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unacked.events.len(), 4);
+        assert!(unacked.events.iter().all(|e| e.id != ids[4]));
+        let all = repo
+            .list(&EventFilter {
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.events.len(), 6);
     }
 
     #[tokio::test]
@@ -221,7 +501,7 @@ mod tests {
             .unwrap();
 
         let events = repo
-            .list_for_camera(camera_id, at(-10), at(10), &[])
+            .list_for_camera(camera_id, at(-10), at(10), &[], None)
             .await
             .unwrap();
         assert!(events.is_empty());

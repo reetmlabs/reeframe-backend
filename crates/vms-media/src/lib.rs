@@ -30,7 +30,7 @@ pub use manager::{MediaConfig, MediaManager};
 pub use motion::{MotionAnalyzer, MotionMode, MotionSignal};
 pub use onvif::{discover, resolve_streams, DiscoveredDevice, ResolvedStreams};
 pub use recording_path::resolve_recording_file;
-pub use reeflow_access::{AnySession, ChunkCatalog, LiveHosts, SessionAccess};
+pub use reeflow_access::{AnySession, ChunkCatalog, LiveHosts, SessionAccess, Viewer};
 pub use reeflow_live::{IceServer, LiveConfig, LiveSessions, Offered};
 pub use reeflow_restream::RestreamCredentials;
 pub use restream::StreamQuality;

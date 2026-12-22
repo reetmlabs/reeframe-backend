@@ -1,3 +1,4 @@
+mod audit_purge;
 mod cli;
 mod config;
 mod control;
@@ -31,9 +32,9 @@ use vms_api::{
     routes::build_router, state::AppState,
 };
 use vms_db::{
-    ApiKeyRepo, CameraRepo, ContactListRepo, ContactRepo, Crypto, DailyRecordingCoverageRepo,
-    DestinationRepo, EventsRepo, ExportJobRepo, Migrator, PipelineRepo, PipelineRunRepo,
-    RecordingRepo, SettingsRepo, SourceRepo, TileLayoutRepo, UserRepo,
+    ApiKeyRepo, AuditRepo, CameraRepo, ContactListRepo, ContactRepo, Crypto,
+    DailyRecordingCoverageRepo, DestinationRepo, EventsRepo, ExportJobRepo, Migrator, PipelineRepo,
+    PipelineRunRepo, RecordingRepo, SettingsRepo, SourceRepo, TileLayoutRepo, UserRepo,
 };
 use vms_engine::{
     CoverageConfig, EventBus, Metrics, PipelineExecutor, PipelineRegistry, RecordingIntentConfig,
@@ -141,7 +142,35 @@ async fn main() -> anyhow::Result<()> {
             anyhow::anyhow!(e)
         })?;
     apply_log_level(&log_filter_handle, &cfg.log_level);
+
+    // -- Activity log --
+    // Community keeps a plain history in the database; the Pro build swaps
+    // the sink and the compliance features.
+    let audit_repo = AuditRepo::new(db.clone());
+    let audit_sink: Arc<dyn vms_core::AuditSink> = Arc::new(audit_repo.clone());
+    let audit_compliance: Arc<dyn vms_core::audit::AuditCompliance> =
+        Arc::new(vms_core::audit::CommunityAudit);
+    let max_audit_days = audit_compliance.max_retention_days();
+    if !(1..=max_audit_days).contains(&cfg.audit.retention_days) {
+        let capped = cfg.audit.retention_days.clamp(1, max_audit_days);
+        tracing::warn!(
+            configured = cfg.audit.retention_days,
+            used = capped,
+            "audit.retention_days is outside 1 to {max_audit_days} days; longer needs Reeframe Pro"
+        );
+        cfg.audit.retention_days = capped;
+        settings_repo
+            .upsert("audit.retention_days", capped.into(), false)
+            .await?;
+    }
+    audit_purge::start(
+        audit_repo.clone(),
+        settings_repo.clone(),
+        audit_compliance.clone(),
+    );
+
     tracing::info!(
+        audit_retention_days = cfg.audit.retention_days,
         retention_days = cfg.recordings.retention_days,
         retention_disk_threshold_percent = cfg.recordings.retention_disk_threshold_percent,
         "Dynamic settings resolved",
@@ -265,6 +294,12 @@ async fn main() -> anyhow::Result<()> {
     // vms-engine. `chunk_event_tx` carries recording-chunk lifecycle events;
     // `vms-media` has no DB access, so a consumer task turns them into
     // `RecordingRepo` calls.
+    let trusted_proxies = Arc::new(
+        vms_core::net::TrustedProxies::parse(&cfg.api.trusted_proxies).map_err(|e| {
+            tracing::error!(error = %e, "Invalid api.trusted_proxies");
+            anyhow::anyhow!(e)
+        })?,
+    );
     tracing::info!(bind = %cfg.rtsp.bind, "Starting RTSP restream server");
     let (media_event_tx, mut media_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chunk_event_tx, mut chunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -281,6 +316,7 @@ async fn main() -> anyhow::Result<()> {
                 thumbnail_interval_secs: cfg.media.thumbnail_interval_secs,
                 reeflow_worker_threads: cfg.media.reeflow_worker_threads,
                 restream_credentials: Some(restream_credentials),
+                trusted_proxies: trusted_proxies.clone(),
                 ..Default::default()
             },
             media_event_tx.clone(),
@@ -306,7 +342,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let (to_sessions, inbound) = tokio::sync::mpsc::unbounded_channel();
             let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();
-            let live = live_sessions(&media_manager, &cfg.webrtc).await?;
+            let live = live_sessions(&media_manager, &cfg.webrtc, audit_sink.clone()).await?;
             let manager = vms_webrtc::SessionManager::new(verifier, outbound, live);
             tracing::info!(
                 max_sessions = cfg.webrtc.max_sessions,
@@ -675,6 +711,11 @@ async fn main() -> anyhow::Result<()> {
         config_parser: Arc::new(config::parse_uploaded_config),
         user_repo,
         api_key_repo,
+        audit_repo,
+        audit_sink,
+        audit_compliance,
+        custom_roles: Arc::new(vms_core::rbac::FixedRoles),
+        trusted_proxies,
         auth_provider,
         coordinator_auth_provider,
         media_manager: media_manager.clone(),
@@ -825,9 +866,11 @@ fn openh264(path: &std::path::Path) {
 }
 
 /// The reeflow WebRTC server for sessions.
+/// Talk starts and stops go to the activity log through `audit`.
 async fn live_sessions(
     media: &MediaManager,
     cfg: &config::WebRtcConfig,
+    audit: Arc<dyn vms_core::AuditSink>,
 ) -> anyhow::Result<vms_webrtc::Reeflow> {
     let live = vms_media::LiveConfig {
         bind: cfg.udp_bind.parse()?,
@@ -840,7 +883,7 @@ async fn live_sessions(
             live,
             vms_media::LiveHosts {
                 access: Arc::new(vms_media::AnySession),
-                audit: Arc::new(vms_core::LogAuditSink),
+                audit,
             },
         )
         .await?;
@@ -944,6 +987,7 @@ fn init_tracing() -> (OtelGuard, LogFilterHandle) {
         tracing_subscriber::registry()
             .with(log_filter)
             .with(fmt_layer)
+            .with(vms_api::logs::layer())
             .init();
         return (OtelGuard::Disabled, log_filter_handle);
     }
@@ -987,6 +1031,7 @@ fn init_tracing() -> (OtelGuard, LogFilterHandle) {
     tracing_subscriber::registry()
         .with(log_filter)
         .with(fmt_layer)
+        .with(vms_api::logs::layer())
         .with(otel_trace_layer)
         .with(otel_log_layer)
         .init();

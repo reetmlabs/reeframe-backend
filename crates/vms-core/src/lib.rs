@@ -19,11 +19,15 @@
 //! | [`video_encoding`] | Codec, preset and frame size rules for encoding actions |
 
 pub mod action;
+pub mod audit;
 pub mod error;
 pub mod event;
+pub mod net;
 pub mod node;
 pub mod pipeline;
 pub mod plugin;
+pub mod pro;
+pub mod rbac;
 pub mod recording_event;
 pub mod resource;
 pub mod settings;

@@ -3,9 +3,9 @@
 //! session may play and talk; [`SessionAccess`] is where a per-session
 //! capability plugs in.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use reeflow::{PlayEvent, PlayEventKind, PlayKind, TalkEvent, TalkEventKind, Who, WhoKind};
@@ -44,26 +44,149 @@ pub(crate) fn play_permit(access: &dyn SessionAccess, who: &Who, camera: &str) -
     access.may_play(session_id(who), camera)
 }
 
-/// Logs every playback step.
-pub(crate) fn play_event(event: &PlayEvent) {
-    let session = event.who.as_ref().and_then(session_id);
-    let (camera, kind) = match &event.request {
-        Some(r) => (r.camera.as_str(), kind_name(r.kind)),
-        None => ("", ""),
-    };
-    let why = event.why.as_deref().unwrap_or("");
-    match event.kind {
-        PlayEventKind::Granted => {
-            tracing::info!(session = ?session, camera, kind, "Playback granted");
-        }
-        PlayEventKind::Denied => {
-            tracing::warn!(session = ?session, camera, kind, why, "Playback denied");
-        }
-        PlayEventKind::Ended => {
-            tracing::info!(session = ?session, camera, kind, frames = event.frames, bytes = event.bytes, why, "Playback ended");
-        }
-        PlayEventKind::Requested => {}
+/// Who a WebRTC session is, from the site token it was offered with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Viewer {
+    pub user_id: Option<Uuid>,
+    pub name: String,
+    pub role: Option<String>,
+}
+
+/// The viewers of the answered sessions, and the activity log writer for
+/// what they do: one entry when a session starts, one per camera a session
+/// plays back (not per request), and every talk start, stop and refusal.
+pub(crate) struct Viewers {
+    by_session: Mutex<HashMap<String, Viewer>>,
+    /// The (session, camera) pairs whose playback is logged already.
+    playing: Mutex<HashSet<(String, String)>>,
+    audit: tokio::sync::mpsc::UnboundedSender<AuditEntry>,
+}
+
+impl Viewers {
+    /// Starts the task on the current runtime that writes the entries to
+    /// `audit`, in order.
+    pub(crate) fn new(audit: Arc<dyn AuditSink>) -> Arc<Self> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AuditEntry>();
+        tokio::spawn(async move {
+            while let Some(entry) = rx.recv().await {
+                if let Err(e) = audit.record(entry).await {
+                    tracing::error!(error = %e, "Cannot write a viewing activity log entry");
+                }
+            }
+        });
+        Self::with_sender(tx)
     }
+
+    /// Viewers whose entries go nowhere, for tests of the signaling.
+    pub(crate) fn unlogged() -> Arc<Self> {
+        Self::with_sender(tokio::sync::mpsc::unbounded_channel().0)
+    }
+
+    fn with_sender(audit: tokio::sync::mpsc::UnboundedSender<AuditEntry>) -> Arc<Self> {
+        Arc::new(Self {
+            by_session: Mutex::default(),
+            playing: Mutex::default(),
+            audit,
+        })
+    }
+
+    /// A session was answered; logs its start.
+    pub(crate) fn joined(&self, session: &str, viewer: Option<Viewer>) {
+        if let Some(v) = viewer {
+            self.by_session
+                .lock()
+                .unwrap()
+                .insert(session.to_owned(), v);
+        }
+        let mut entry = self.entry("live.session_start", Some(session), AuditOutcome::Success);
+        entry.resource_type = "session".into();
+        entry.resource_id = Some(session.to_owned());
+        self.write(entry);
+    }
+
+    /// A session ended or was closed.
+    pub(crate) fn left(&self, session: &str) {
+        self.by_session.lock().unwrap().remove(session);
+        self.playing.lock().unwrap().retain(|(s, _)| s != session);
+    }
+
+    /// Logs every playback step, and the first frames a session plays of a
+    /// camera to the activity log.
+    pub(crate) fn play_event(&self, event: &PlayEvent) {
+        let session = event.who.as_ref().and_then(session_id);
+        let (camera, kind) = match &event.request {
+            Some(r) => (r.camera.as_str(), kind_name(r.kind)),
+            None => ("", ""),
+        };
+        let why = event.why.as_deref().unwrap_or("");
+        match event.kind {
+            PlayEventKind::Granted => {
+                tracing::info!(session = ?session, camera, kind, "Playback granted");
+            }
+            PlayEventKind::Denied => {
+                tracing::warn!(session = ?session, camera, kind, why, "Playback denied");
+            }
+            PlayEventKind::Ended => {
+                tracing::info!(session = ?session, camera, kind, frames = event.frames, bytes = event.bytes, why, "Playback ended");
+            }
+            PlayEventKind::Requested => {}
+        }
+        let Some(request) = &event.request else {
+            return;
+        };
+        let outcome = match event.kind {
+            PlayEventKind::Granted if request.kind == PlayKind::Frames => AuditOutcome::Success,
+            PlayEventKind::Denied => AuditOutcome::Denied,
+            _ => return,
+        };
+        if outcome == AuditOutcome::Success {
+            let key = (session.unwrap_or("").to_owned(), request.camera.clone());
+            if !self.playing.lock().unwrap().insert(key) {
+                return;
+            }
+        }
+        let mut entry = self.entry("playback.view", session, outcome);
+        entry.resource_id = Some(request.camera.clone());
+        entry.metadata = serde_json::json!({
+            "from": rfc3339(request.from_us),
+            "to": rfc3339(request.to_us),
+            "via": "webrtc",
+            "session_id": session,
+            "reason": event.why,
+        });
+        self.write(entry);
+    }
+
+    /// An entry by the session's viewer, or by the session id when the
+    /// viewer isn't known, about a camera.
+    fn entry(&self, action: &str, session: Option<&str>, outcome: AuditOutcome) -> AuditEntry {
+        let viewer = session.and_then(|s| self.by_session.lock().unwrap().get(s).cloned());
+        AuditEntry {
+            id: Uuid::new_v4(),
+            occurred_at: chrono::Utc::now(),
+            actor_id: viewer.as_ref().and_then(|v| v.user_id),
+            actor_name: viewer
+                .as_ref()
+                .map(|v| v.name.clone())
+                .or_else(|| session.map(str::to_owned)),
+            actor_role: viewer.and_then(|v| v.role),
+            client_addr: None,
+            action: action.into(),
+            resource_type: "camera".into(),
+            resource_id: None,
+            resource_name: None,
+            outcome,
+            metadata: serde_json::json!({ "session_id": session }),
+        }
+    }
+
+    fn write(&self, entry: AuditEntry) {
+        let _ = self.audit.send(entry);
+    }
+}
+
+fn rfc3339(us: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_micros(us).map(|t| t.to_rfc3339())
 }
 
 fn kind_name(kind: PlayKind) -> &'static str {
@@ -75,25 +198,15 @@ fn kind_name(kind: PlayKind) -> &'static str {
 }
 
 /// The talk host: asks [`SessionAccess`], names the holder by session id,
-/// and sends every talk start, stop and refusal to the audit log in order.
+/// and sends every talk start, stop and refusal to the activity log.
 pub(crate) struct TalkGate {
     access: Arc<dyn SessionAccess>,
-    audit: tokio::sync::mpsc::UnboundedSender<AuditEntry>,
+    viewers: Arc<Viewers>,
 }
 
 impl TalkGate {
-    /// Starts the task on the current runtime that writes the entries to
-    /// `audit`.
-    pub(crate) fn new(access: Arc<dyn SessionAccess>, audit: Arc<dyn AuditSink>) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AuditEntry>();
-        tokio::spawn(async move {
-            while let Some(entry) = rx.recv().await {
-                if let Err(e) = audit.record(entry).await {
-                    tracing::error!(error = %e, "Cannot write a talk audit entry");
-                }
-            }
-        });
-        Self { access, audit: tx }
+    pub(crate) fn new(access: Arc<dyn SessionAccess>, viewers: Arc<Viewers>) -> Self {
+        Self { access, viewers }
     }
 
     /// The holder's label when the session may talk to `camera`.
@@ -105,33 +218,18 @@ impl TalkGate {
     }
 
     pub(crate) fn event(&self, event: &TalkEvent) {
-        if let Some(entry) = talk_audit(event) {
-            let _ = self.audit.send(entry);
-        }
+        let (action, outcome) = match event.kind {
+            TalkEventKind::Granted => ("talk.start", AuditOutcome::Success),
+            TalkEventKind::Ended => ("talk.stop", AuditOutcome::Success),
+            TalkEventKind::Denied => ("talk.start", AuditOutcome::Denied),
+            TalkEventKind::Requested => return,
+        };
+        let session = event.who.as_ref().and_then(talker_session);
+        let mut entry = self.viewers.entry(action, session.as_deref(), outcome);
+        entry.resource_id = Some(event.camera.clone());
+        entry.metadata = serde_json::json!({ "session_id": session, "reason": event.why });
+        self.viewers.write(entry);
     }
-}
-
-/// The audit entry for a talk event; none for a request, which a grant or
-/// refusal follows.
-fn talk_audit(event: &TalkEvent) -> Option<AuditEntry> {
-    let (action, outcome) = match event.kind {
-        TalkEventKind::Granted => ("talk.start", AuditOutcome::Success),
-        TalkEventKind::Ended => ("talk.stop", AuditOutcome::Success),
-        TalkEventKind::Denied => ("talk.start", AuditOutcome::Denied),
-        TalkEventKind::Requested => return None,
-    };
-    let session = event.who.as_ref().and_then(talker_session);
-    Some(AuditEntry {
-        id: Uuid::new_v4(),
-        occurred_at: chrono::Utc::now(),
-        actor_id: None,
-        actor_name: session.clone(),
-        action: action.into(),
-        resource_type: "camera".into(),
-        resource_id: Some(event.camera.clone()),
-        outcome,
-        metadata: serde_json::json!({ "session_id": session, "reason": event.why }),
-    })
 }
 
 /// The WebRTC session id, or the RTSP Digest user.
@@ -309,7 +407,7 @@ mod tests {
     #[tokio::test]
     async fn talk_follows_the_session_access_and_every_start_and_stop_is_audited() {
         let kept = Arc::new(Kept::default());
-        let gate = TalkGate::new(Arc::new(OnlyCam1), kept.clone());
+        let gate = TalkGate::new(Arc::new(OnlyCam1), Viewers::new(kept.clone()));
         let who = webrtc("s1");
         assert_eq!(gate.permit(&who, "cam1").as_deref(), Some("s1"));
         assert_eq!(gate.permit(&who, "cam2"), None);
@@ -358,6 +456,97 @@ mod tests {
         assert!(entries
             .iter()
             .all(|e| e.actor_name.as_deref() == Some("s1") && e.resource_type == "camera"));
+    }
+
+    fn play(kind: PlayEventKind, play: PlayKind, session: &str, camera: &str) -> PlayEvent {
+        PlayEvent {
+            kind,
+            who: Some(webrtc(session)),
+            request: Some(reeflow::PlayRequest {
+                kind: play,
+                camera: camera.into(),
+                from_us: 1_766_000_000_000_000,
+                to_us: 1_766_000_060_000_000,
+            }),
+            why: None,
+            frames: 0,
+            bytes: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_is_logged_once_and_its_playback_once_per_camera() {
+        let kept = Arc::new(Kept::default());
+        let viewers = Viewers::new(kept.clone());
+        let alice = Viewer {
+            user_id: Some(Uuid::new_v4()),
+            name: "alice".into(),
+            role: Some("operator".into()),
+        };
+        viewers.joined("s1", Some(alice.clone()));
+        for _ in 0..3 {
+            viewers.play_event(&play(
+                PlayEventKind::Requested,
+                PlayKind::Frames,
+                "s1",
+                "cam1",
+            ));
+            viewers.play_event(&play(PlayEventKind::Granted, PlayKind::Index, "s1", "cam1"));
+            viewers.play_event(&play(
+                PlayEventKind::Granted,
+                PlayKind::Frames,
+                "s1",
+                "cam1",
+            ));
+        }
+        viewers.play_event(&play(
+            PlayEventKind::Granted,
+            PlayKind::Frames,
+            "s1",
+            "cam2",
+        ));
+        viewers.left("s1");
+        viewers.play_event(&play(
+            PlayEventKind::Granted,
+            PlayKind::Frames,
+            "s1",
+            "cam1",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while kept.0.lock().unwrap().len() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let entries = kept.0.lock().unwrap();
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.action.as_str(),
+                    e.resource_id.as_deref().unwrap(),
+                    e.actor_name.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("live.session_start", "s1", "alice"),
+                ("playback.view", "cam1", "alice"),
+                ("playback.view", "cam2", "alice"),
+                // After the session left, its viewer is unknown.
+                ("playback.view", "cam1", "s1"),
+            ]
+        );
+        assert_eq!(entries[1].actor_id, alice.user_id);
+        assert_eq!(entries[1].actor_role.as_deref(), Some("operator"));
+        assert_eq!(entries[1].metadata["via"], "webrtc");
+        assert!(entries[1].metadata["from"]
+            .as_str()
+            .unwrap()
+            .starts_with("2025-12-17"));
     }
 
     #[test]

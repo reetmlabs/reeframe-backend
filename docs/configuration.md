@@ -46,9 +46,11 @@ Generate each with `openssl rand -base64 32`.
 | `media.openh264_path` | `/var/lib/reeframe/openh264/libopenh264.so` | Cisco's OpenH264 library, which turns on H.264 encoding. `/usr/lib/reeframe/fetch-openh264` downloads it there. `REEFLOW_OPENH264` wins when set. See [video-encoding.md](video-encoding.md). |
 | `media.reeflow_worker_threads` | `1` | Threads of the reeflow media engine, which runs every camera, the restream and WebRTC, 1 to 64. Any other value stops startup. |
 | `recordings.retention_days` | `30` | Delete recordings older than this. `0` keeps them. |
+| `audit.retention_days` | `90` | Days the activity log keeps an entry, 1 to 90. Longer needs Reeframe Pro: the API answers `pro_required`, and a longer value in the config file is capped at 90 with a warning. Takes effect without a restart. |
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
 | `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
 | `api.bind` | `0.0.0.0:8080` | REST API address |
+| `api.trusted_proxies` | empty | Reverse proxies in front of the API, as addresses or CIDR networks, for example `["127.0.0.1", "10.0.0.0/24"]` (`VMS_API__TRUSTED_PROXIES='["127.0.0.1"]'`). Only for requests from these, the client address in the activity log comes from `Forwarded` or `X-Forwarded-For`; anyone else's headers are ignored. RTSP has no such header, so the restream refuses viewers that connect through one of these addresses, since they may be relaying viewers from outside the LAN. That includes RTSP players running on the proxy's own machine: listing `127.0.0.1` refuses players on the backend's host. A bad entry stops startup. |
 | `rtsp.bind` | `0.0.0.0:8554` | RTSP restream address |
 | `rtsp.public_host` | unset | Host put in `restream_url`. Unset, a `0.0.0.0` bind advertises the machine's outbound IP, which in Docker is the container's address. Set it to the host's LAN address or name. |
 | `rtsp.public_port` | unset | Port put in `restream_url`, when the published port differs from the bind port |

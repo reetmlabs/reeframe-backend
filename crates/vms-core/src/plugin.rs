@@ -160,6 +160,8 @@ impl AuditSink for LogAuditSink {
             occurred_at = %entry.occurred_at,
             actor_id = ?entry.actor_id,
             actor_name = ?entry.actor_name,
+            actor_role = ?entry.actor_role,
+            client_addr = ?entry.client_addr,
             action = entry.action,
             resource_type = entry.resource_type,
             resource_id = ?entry.resource_id,
@@ -185,12 +187,19 @@ pub struct AuditEntry {
     pub actor_id: Option<Uuid>,
     /// Display name of the actor (denormalised for read performance).
     pub actor_name: Option<String>,
+    /// The actor's role at the time, such as `"operator"`.
+    pub actor_role: Option<String>,
+    /// The client's address, such as `"192.168.1.20"`.
+    pub client_addr: Option<String>,
     /// Short verb describing what was done, e.g. `"pipeline.trigger"`.
     pub action: String,
     /// The kind of resource that was acted on, e.g. `"pipeline"`, `"camera"`.
     pub resource_type: String,
     /// The string-encoded ID of the resource that was acted on, if applicable.
     pub resource_id: Option<String>,
+    /// The resource's name at the time, such as a camera's name. The
+    /// database sink fills it in from the id when it is `None`.
+    pub resource_name: Option<String>,
     /// Whether the action succeeded, failed, or was denied by policy.
     pub outcome: AuditOutcome,
     /// Additional context as a JSON object (request parameters, error details, etc.).
@@ -206,6 +215,27 @@ pub enum AuditOutcome {
     Failure,
     /// The action was rejected by an authorization policy before execution.
     Denied,
+}
+
+impl AuditOutcome {
+    /// The name the activity log stores: `"success"`, `"failed"` or `"denied"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuditOutcome::Success => "success",
+            AuditOutcome::Failure => "failed",
+            AuditOutcome::Denied => "denied",
+        }
+    }
+
+    /// The outcome named `name` (see [`Self::as_str`]).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "success" => Some(AuditOutcome::Success),
+            "failed" => Some(AuditOutcome::Failure),
+            "denied" => Some(AuditOutcome::Denied),
+            _ => None,
+        }
+    }
 }
 
 // -- Cluster coordinator --

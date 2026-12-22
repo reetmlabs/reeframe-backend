@@ -48,8 +48,8 @@ pub mod repos;
 pub use crypto::Crypto;
 pub use migration::Migrator;
 pub use repos::{
-    recording::OpenChunk, user::verify_password, ApiKeyRepo, CameraRepo, ContactListRepo,
-    ContactRepo, DailyRecordingCoverageRepo, DestinationRepo, EventsRepo, ExportJobRepo,
-    PipelineRepo, PipelineRunRepo, RecordingRepo, SettingsRepo, SourceRepo, TileLayoutRepo,
-    UserRepo,
+    recording::OpenChunk, user::verify_password, Acknowledgement, ApiKeyRepo, AuditFilter,
+    AuditPage, AuditRepo, CameraRepo, ContactListRepo, ContactRepo, DailyRecordingCoverageRepo,
+    DestinationRepo, EventCursor, EventFilter, EventPage, EventsRepo, ExportJobRepo, PipelineRepo,
+    PipelineRunRepo, RecordingRepo, SettingsRepo, SourceRepo, TileLayoutRepo, UserRepo,
 };

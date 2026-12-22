@@ -146,6 +146,20 @@ pub enum VmsError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
+    /// The caller is signed in, but their role doesn't allow the operation.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    /// A Pro feature on a build without it; the API answers with the stable
+    /// `pro_required` error (see [`crate::pro`]).
+    #[error("{message}")]
+    ProRequired {
+        /// A [`crate::pro::ProFeature`] id, such as `"audit.export"`.
+        feature: String,
+        /// Text the desktop app shows as it is.
+        message: String,
+    },
+
     /// A generic "resource not found" variant for cases not covered by the
     /// typed variants above.
     #[error("{0}")]

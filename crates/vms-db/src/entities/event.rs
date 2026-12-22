@@ -14,6 +14,12 @@ pub struct Model {
     pub payload: Json,
     pub occurred_at: DateTimeWithTimeZone,
     pub created_at: DateTimeWithTimeZone,
+    /// Set once, when a user acknowledges the event.
+    pub acknowledged_at: Option<DateTimeWithTimeZone>,
+    pub acknowledged_by: Option<Uuid>,
+    /// The user's name when they acknowledged it.
+    pub acknowledged_by_name: Option<String>,
+    pub acknowledge_note: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1,9 +1,12 @@
-//! Event-marker history for the scrub timeline (`GET /cameras/{id}/events`).
+//! Camera events: markers for the scrub timeline (`GET /cameras/{id}/events`),
+//! the Events inbox across cameras (`GET /events`), and acknowledging them.
 
 use chrono::{DateTime, FixedOffset};
 use salvo::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vms_core::AuthClaims;
+use vms_db::{Acknowledgement, EventCursor, EventFilter};
 
 use crate::{
     error::{parse_id, ApiError},
@@ -11,34 +14,89 @@ use crate::{
     state::AppState,
 };
 
-// -- Response DTO --
+/// The page size of `GET /events` when `limit` isn't given.
+const DEFAULT_PAGE: u64 = 50;
+
+/// The longest acknowledgement note, in characters.
+const MAX_NOTE_CHARS: usize = 1000;
+
+/// The most events one bulk acknowledgement takes.
+pub const MAX_BULK: usize = 500;
+
+// -- DTOs --
 
 #[derive(Serialize)]
 pub struct EventDto {
     pub id: Uuid,
+    pub camera_id: Uuid,
     pub event_type: String,
     pub occurred_at: DateTime<FixedOffset>,
     pub payload: serde_json::Value,
+    /// `null` until someone acknowledges the event.
+    pub acknowledgement: Option<AcknowledgementDto>,
+}
+
+#[derive(Serialize)]
+pub struct AcknowledgementDto {
+    pub at: DateTime<FixedOffset>,
+    pub user_id: Option<Uuid>,
+    pub user_name: Option<String>,
+    pub note: Option<String>,
 }
 
 impl From<vms_db::entities::event::Model> for EventDto {
     fn from(m: vms_db::entities::event::Model) -> Self {
+        let acknowledgement = m.acknowledged_at.map(|at| AcknowledgementDto {
+            at,
+            user_id: m.acknowledged_by,
+            user_name: m.acknowledged_by_name,
+            note: m.acknowledge_note,
+        });
         Self {
             id: m.id,
+            camera_id: m.camera_id,
             event_type: m.event_type,
             occurred_at: m.occurred_at,
             payload: m.payload,
+            acknowledgement,
         }
     }
 }
 
+#[derive(Serialize)]
+pub struct EventPageDto {
+    /// Newest first.
+    pub events: Vec<EventDto>,
+    /// Pass as `cursor` for the next page; `null` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct AcknowledgeBody {
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct AcknowledgeManyBody {
+    pub event_ids: Vec<Uuid>,
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AcknowledgeManyDto {
+    /// The events that exist, acknowledged now or before.
+    pub acknowledged: Vec<Uuid>,
+    /// Ids with no event.
+    pub not_found: Vec<Uuid>,
+}
+
 // -- Handlers --
 
-/// GET /cameras/{id}/events?from=<rfc3339>&to=<rfc3339>&type=<event_type>
+/// GET /cameras/{id}/events?from=<rfc3339>&to=<rfc3339>&type=<event_type>&acknowledged=<bool>
 ///
 /// Markers for the scrub timeline, oldest first. `type` is optional and repeatable.
 #[handler]
-pub async fn list_events(
+pub async fn list_camera_events(
     req: &mut Request,
     depot: &mut Depot,
 ) -> Result<Json<Vec<EventDto>>, ApiError> {
@@ -51,12 +109,8 @@ pub async fn list_events(
         return Err(ApiError::bad_request("'from' must be earlier than 'to'"));
     }
 
-    let event_types: Vec<String> = req
-        .queries()
-        .get_vec("type")
-        .map(|v| v.iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default();
-
+    let event_types = list_query(req, "type");
+    let acknowledged = acknowledged_query(req)?;
     let events = state
         .events_repo
         .list_for_camera(
@@ -64,8 +118,247 @@ pub async fn list_events(
             from.fixed_offset(),
             to.fixed_offset(),
             &event_types,
+            acknowledged,
         )
         .await?;
 
     Ok(Json(events.into_iter().map(EventDto::from).collect()))
+}
+
+/// GET /events
+///
+/// The Events inbox across cameras, newest first. See [`filter_from`].
+#[handler]
+pub async fn list_events(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<EventPageDto>, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let filter = filter_from(req)?;
+    let page = state.events_repo.list(&filter).await?;
+    Ok(Json(EventPageDto {
+        events: page.events.into_iter().map(EventDto::from).collect(),
+        next_cursor: page.next_cursor.map(|c| c.encode()),
+    }))
+}
+
+/// POST /events/{id}/acknowledge, with an optional `{"note"}`
+///
+/// An event keeps its first acknowledgement; acknowledging it again
+/// returns it unchanged.
+#[handler]
+pub async fn acknowledge_event(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<EventDto>, ApiError> {
+    let id = parse_id(req)?;
+    let body: AcknowledgeBody = optional_body(req).await?;
+    let ack = acknowledgement(depot, body.note)?;
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    if state.events_repo.acknowledge(&[id], &ack).await?.is_empty() {
+        return Err(ApiError::not_found("event not found"));
+    }
+    let event = state
+        .events_repo
+        .get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("event not found"))?;
+    Ok(Json(event.into()))
+}
+
+/// POST /events/acknowledge, with `{"event_ids": [...], "note"?}`
+#[handler]
+pub async fn acknowledge_events(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<AcknowledgeManyDto>, ApiError> {
+    let body: AcknowledgeManyBody = req
+        .parse_json()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if body.event_ids.is_empty() || body.event_ids.len() > MAX_BULK {
+        return Err(ApiError::bad_request(format!(
+            "event_ids: expected 1 to {MAX_BULK} ids"
+        )));
+    }
+    let ack = acknowledgement(depot, body.note)?;
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let acknowledged = state.events_repo.acknowledge(&body.event_ids, &ack).await?;
+    let not_found = body
+        .event_ids
+        .iter()
+        .filter(|id| !acknowledged.contains(id))
+        .copied()
+        .collect();
+    Ok(Json(AcknowledgeManyDto {
+        acknowledged,
+        not_found,
+    }))
+}
+
+// -- Helpers --
+
+/// The caller's acknowledgement with a checked `note`.
+fn acknowledgement(depot: &Depot, note: Option<String>) -> Result<Acknowledgement, ApiError> {
+    let claims = depot
+        .obtain::<AuthClaims>()
+        .map_err(|_| ApiError::forbidden("not signed in"))?;
+    let note = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    if note
+        .as_ref()
+        .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS)
+    {
+        return Err(ApiError::bad_request(format!(
+            "note: at most {MAX_NOTE_CHARS} characters"
+        )));
+    }
+    Ok(Acknowledgement {
+        user_id: claims.user_id,
+        user_name: claims.username.clone(),
+        note,
+    })
+}
+
+/// A JSON body that may be left out.
+async fn optional_body<T: serde::de::DeserializeOwned + Default>(
+    req: &mut Request,
+) -> Result<T, ApiError> {
+    let bytes = req
+        .payload()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes).map_err(|e| ApiError::bad_request(e.to_string()))
+}
+
+/// A query parameter given repeatedly or as a comma list.
+fn list_query(req: &Request, name: &str) -> Vec<String> {
+    req.queries()
+        .get_vec(name)
+        .map(|v| {
+            v.iter()
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn acknowledged_query(req: &Request) -> Result<Option<bool>, ApiError> {
+    match req
+        .query::<String>("acknowledged")
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(ApiError::bad_request(
+            "acknowledged: expected true or false",
+        )),
+    }
+}
+
+/// The inbox filter: `camera_id` and `type` (repeated or comma lists),
+/// `from`/`to` (RFC 3339), `acknowledged`, `cursor` and `limit` (1 to 200).
+fn filter_from(req: &Request) -> Result<EventFilter, ApiError> {
+    let time = |name: &str| -> Result<_, ApiError> {
+        req.query::<String>(name)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                DateTime::parse_from_rfc3339(v.trim()).map_err(|_| {
+                    ApiError::bad_request(format!("{name}: expected an RFC 3339 time"))
+                })
+            })
+            .transpose()
+    };
+    let camera_ids = list_query(req, "camera_id")
+        .iter()
+        .map(|s| {
+            s.parse::<Uuid>()
+                .map_err(|_| ApiError::bad_request("camera_id: expected UUIDs"))
+        })
+        .collect::<Result<_, _>>()?;
+    let before = req
+        .query::<String>("cursor")
+        .filter(|c| !c.trim().is_empty())
+        .map(|c| {
+            EventCursor::decode(c.trim())
+                .ok_or_else(|| ApiError::bad_request("cursor: not a cursor from this API"))
+        })
+        .transpose()?;
+    let limit = match req.query::<String>("limit") {
+        None => DEFAULT_PAGE,
+        Some(l) => l
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|l| (1..=vms_db::repos::event::MAX_EVENT_PAGE).contains(l))
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "limit: expected 1 to {}",
+                    vms_db::repos::event::MAX_EVENT_PAGE
+                ))
+            })?,
+    };
+    Ok(EventFilter {
+        camera_ids,
+        event_types: list_query(req, "type"),
+        from: time("from")?,
+        to: time("to")?,
+        acknowledged: acknowledged_query(req)?,
+        before,
+        limit,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(query: &str) -> Request {
+        let mut req = Request::default();
+        *req.uri_mut() = format!("http://localhost/events?{query}").parse().unwrap();
+        req
+    }
+
+    #[test]
+    fn the_query_string_becomes_an_inbox_filter() {
+        let cam = Uuid::new_v4();
+        let cursor = EventCursor {
+            occurred_at: chrono::Utc::now().fixed_offset(),
+            id: Uuid::new_v4(),
+        };
+        let f = filter_from(&request(&format!(
+            "camera_id={cam}&type=motion_started,tamper_detected&acknowledged=false\
+             &from=2026-12-01T00:00:00Z&cursor={}&limit=10",
+            cursor.encode()
+        )))
+        .unwrap();
+        assert_eq!(f.camera_ids, [cam]);
+        assert_eq!(f.event_types, ["motion_started", "tamper_detected"]);
+        assert_eq!(f.acknowledged, Some(false));
+        assert_eq!(f.before, Some(cursor));
+        assert_eq!(f.limit, 10);
+        assert!(f.from.is_some() && f.to.is_none());
+        assert_eq!(filter_from(&request("")).unwrap().limit, DEFAULT_PAGE);
+    }
+
+    #[test]
+    fn bad_inbox_queries_answer_400() {
+        for q in [
+            "camera_id=nope",
+            "acknowledged=maybe",
+            "cursor=abc",
+            "limit=0",
+            "limit=201",
+            "to=yesterday",
+        ] {
+            let e = filter_from(&request(q)).unwrap_err();
+            assert_eq!(e.status, StatusCode::BAD_REQUEST, "{q}");
+        }
+    }
 }

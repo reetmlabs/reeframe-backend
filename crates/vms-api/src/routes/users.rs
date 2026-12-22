@@ -1,17 +1,26 @@
-//! API key management, nested under `/users/{id}/api-keys`.
+//! Local users (`/users`) and their API keys (`/users/{id}/api-keys`).
 //!
-//! There is no general `/users` CRUD; users are only created via
-//! `POST /auth/setup`. Every handler is self-service: a caller may only create,
-//! list or revoke their own keys (`AuthClaims.user_id` must equal the `{id}`
-//! path segment). No admin can manage another user's keys.
+//! Users with `users.manage` (Admin) create, edit and delete users;
+//! `users.read` (Admin, Auditor) lists them. Anyone may read their own
+//! account and change their own password, giving the current one. API keys
+//! are self-service: a caller may only create, list or revoke their own keys
+//! (`AuthClaims.user_id` must equal the `{id}` path segment). No admin can
+//! manage another user's keys.
 
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vms_core::rbac::{Permission, Role};
 use vms_core::AuthClaims;
-use vms_db::{entities::api_key, repos::api_key::CreateApiKey};
+use vms_db::{
+    entities::api_key,
+    repos::api_key::CreateApiKey,
+    repos::user::{verify_password, CreateUser, UpdateUser},
+};
 
+use super::auth::{UserDto, MIN_PASSWORD_LEN};
 use crate::{
+    access::caller_can,
     error::{parse_body, parse_id, ApiError},
     state::AppState,
 };
@@ -52,7 +61,174 @@ pub struct CreateApiKeyBody {
     pub name: String,
 }
 
-// -- Handlers --
+#[derive(Deserialize)]
+pub struct CreateUserBody {
+    pub username: String,
+    pub password: String,
+    pub role: Role,
+}
+
+/// Every field is optional. Without `users.manage` only `password` may be
+/// set, for one's own account, with `current_password`.
+#[derive(Deserialize)]
+pub struct UpdateUserBody {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub current_password: Option<String>,
+    pub role: Option<Role>,
+    pub enabled: Option<bool>,
+}
+
+// -- User handlers --
+
+/// GET /users
+#[handler]
+pub async fn list_users(depot: &mut Depot) -> Result<Json<Vec<UserDto>>, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let users = state.user_repo.list().await?;
+    Ok(Json(users.into_iter().map(UserDto::from).collect()))
+}
+
+/// POST /users
+#[handler]
+pub async fn create_user(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<Json<UserDto>, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let body: CreateUserBody = parse_body(req).await?;
+    let username = body.username.trim().to_owned();
+    if username.is_empty() {
+        return Err(ApiError::bad_request("username must not be empty"));
+    }
+    check_password(&body.password)?;
+    if state.user_repo.get_by_username(&username).await?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "user {username} already exists"
+        )));
+    }
+    let user = state
+        .user_repo
+        .create(CreateUser {
+            username,
+            password: body.password,
+            role: body.role.into(),
+        })
+        .await?;
+    res.status_code(StatusCode::CREATED);
+    Ok(Json(UserDto::from(user)))
+}
+
+/// GET /users/{id}
+#[handler]
+pub async fn get_user(req: &mut Request, depot: &mut Depot) -> Result<Json<UserDto>, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let id = parse_id(req)?;
+    if !is_self(depot, id) && !caller_can(depot, Permission::UsersRead) {
+        return Err(ApiError::missing_permission(Permission::UsersRead));
+    }
+    let user = state
+        .user_repo
+        .get(id)
+        .await?
+        .ok_or(vms_core::VmsError::UserNotFound(id))?;
+    Ok(Json(UserDto::from(user)))
+}
+
+/// PATCH /users/{id}
+#[handler]
+pub async fn update_user(req: &mut Request, depot: &mut Depot) -> Result<Json<UserDto>, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let id = parse_id(req)?;
+    let body: UpdateUserBody = parse_body(req).await?;
+    if let Some(password) = &body.password {
+        check_password(password)?;
+    }
+    if edit_needs_current_password(
+        caller_can(depot, Permission::UsersManage),
+        is_self(depot, id),
+        &body,
+    )? {
+        let user = state
+            .user_repo
+            .get(id)
+            .await?
+            .ok_or(vms_core::VmsError::UserNotFound(id))?;
+        let current = body.current_password.as_deref().unwrap_or_default();
+        if !verify_password(current, &user.password_hash) {
+            return Err(ApiError::forbidden("the current password is wrong"));
+        }
+    }
+    let username = body.username.map(|u| u.trim().to_owned());
+    if username.as_deref() == Some("") {
+        return Err(ApiError::bad_request("username must not be empty"));
+    }
+    let user = state
+        .user_repo
+        .update(
+            id,
+            UpdateUser {
+                username,
+                password: body.password,
+                role: body.role.map(Into::into),
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok(Json(UserDto::from(user)))
+}
+
+/// DELETE /users/{id}
+#[handler]
+pub async fn delete_user(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let id = parse_id(req)?;
+    if is_self(depot, id) {
+        return Err(ApiError::conflict("cannot delete your own account"));
+    }
+    state.user_repo.delete(id).await?;
+    res.status_code(StatusCode::NO_CONTENT);
+    Ok(())
+}
+
+/// Whether the caller may make this edit: with `users.manage` any edit
+/// (`Ok(false)`), else only their own password, giving the current one
+/// (`Ok(true)`).
+fn edit_needs_current_password(
+    can_manage: bool,
+    is_self: bool,
+    body: &UpdateUserBody,
+) -> Result<bool, ApiError> {
+    if can_manage {
+        return Ok(false);
+    }
+    let only_password = body.username.is_none() && body.role.is_none() && body.enabled.is_none();
+    if is_self && only_password {
+        Ok(true)
+    } else {
+        Err(ApiError::missing_permission(Permission::UsersManage))
+    }
+}
+
+fn check_password(password: &str) -> Result<(), ApiError> {
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(ApiError::bad_request(format!(
+            "password must be at least {MIN_PASSWORD_LEN} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn is_self(depot: &Depot, id: Uuid) -> bool {
+    depot.obtain::<AuthClaims>().is_ok_and(|c| c.user_id == id)
+}
+
+// -- API key handlers --
 
 /// POST /users/{id}/api-keys
 #[handler]
@@ -127,4 +303,37 @@ fn require_self(depot: &Depot, user_id: Uuid) -> Result<(), ApiError> {
         return Err(ApiError::forbidden("cannot manage another user's API keys"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(json: serde_json::Value) -> UpdateUserBody {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn only_users_manage_edits_others_and_anyone_changes_their_own_password() {
+        let password = body(serde_json::json!({"password": "new-password"}));
+        let promote = body(serde_json::json!({"role": "admin"}));
+        assert!(!edit_needs_current_password(true, false, &promote).unwrap());
+        assert!(edit_needs_current_password(false, true, &password).unwrap());
+        let denied = edit_needs_current_password(false, true, &promote).unwrap_err();
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        assert!(edit_needs_current_password(false, false, &password).is_err());
+    }
+
+    #[test]
+    fn roles_are_named_in_lowercase_in_bodies() {
+        let created: CreateUserBody = serde_json::from_value(
+            serde_json::json!({"username": "op", "password": "12345678", "role": "operator"}),
+        )
+        .unwrap();
+        assert_eq!(created.role, Role::Operator);
+        assert!(serde_json::from_value::<CreateUserBody>(
+            serde_json::json!({"username": "x", "password": "12345678", "role": "owner"})
+        )
+        .is_err());
+    }
 }

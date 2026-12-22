@@ -2,7 +2,13 @@ use salvo::prelude::*;
 use uuid::Uuid;
 use vms_core::VmsError;
 
-/// API-level error: an HTTP status code plus a JSON `{"error": "..."}` body.
+/// API-level error: an HTTP status code plus a JSON body.
+///
+/// Most errors are `{"error": "..."}`. A role that lacks a permission gets
+/// 403 `{"error": "...", "code": "forbidden", "permission": "cameras.write"}`,
+/// and a Pro feature on Community gets 403 `{"code": "pro_required",
+/// "message": "...", "feature": "...", "learn_more_url": "..."}` (the URL only
+/// when set), which the desktop app shows as it is.
 ///
 /// Implements `Writer` so handlers can return it as the `Err` arm of their
 /// `Result` and Salvo renders it directly.
@@ -10,50 +16,111 @@ use vms_core::VmsError;
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    pub kind: ErrorKind,
 }
 
+/// Which body an [`ApiError`] renders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorKind {
+    Plain,
+    /// The role lacks this permission (its dotted name), when known.
+    Forbidden {
+        permission: Option<&'static str>,
+    },
+    /// A Pro feature, by id.
+    ProRequired {
+        feature: String,
+        learn_more_url: Option<String>,
+    },
+}
+
+/// Where the `pro_required` error points for more about Pro; `None` leaves
+/// `learn_more_url` out until there is a page for it.
+pub const PRO_LEARN_MORE_URL: Option<&str> = None;
+
 impl ApiError {
-    pub fn bad_request(msg: impl Into<String>) -> Self {
+    fn plain(status: StatusCode, msg: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             message: msg.into(),
+            kind: ErrorKind::Plain,
         }
+    }
+
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::plain(StatusCode::BAD_REQUEST, msg)
+    }
+
+    /// 403 for a role without `permission`.
+    pub fn missing_permission(permission: vms_core::rbac::Permission) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: format!(
+                "your role does not have the {} permission",
+                permission.as_str()
+            ),
+            kind: ErrorKind::Forbidden {
+                permission: Some(permission.as_str()),
+            },
+        }
+    }
+
+    /// 403 `pro_required` for a Pro feature.
+    pub fn pro_required(feature: vms_core::pro::ProFeature) -> Self {
+        Self::from(feature.error())
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: msg.into(),
-        }
+        Self::plain(StatusCode::NOT_FOUND, msg)
     }
 
     pub fn unauthorized(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            message: msg.into(),
-        }
+        Self::plain(StatusCode::UNAUTHORIZED, msg)
     }
 
     pub fn conflict(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: msg.into(),
-        }
+        Self::plain(StatusCode::CONFLICT, msg)
     }
 
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             message: msg.into(),
+            kind: ErrorKind::Forbidden { permission: None },
         }
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {
         let message = msg.into();
         tracing::error!(error = %message, "internal server error");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message,
+        Self::plain(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+
+    /// The JSON body.
+    pub fn body(&self) -> serde_json::Value {
+        match &self.kind {
+            ErrorKind::Plain => serde_json::json!({"error": self.message}),
+            ErrorKind::Forbidden { permission } => {
+                let mut body = serde_json::json!({"error": self.message, "code": "forbidden"});
+                if let Some(p) = permission {
+                    body["permission"] = (*p).into();
+                }
+                body
+            }
+            ErrorKind::ProRequired {
+                feature,
+                learn_more_url,
+            } => {
+                let mut body = serde_json::json!({
+                    "code": "pro_required",
+                    "message": self.message,
+                    "feature": feature,
+                });
+                if let Some(url) = learn_more_url {
+                    body["learn_more_url"] = url.clone().into();
+                }
+                body
+            }
         }
     }
 }
@@ -62,12 +129,26 @@ impl ApiError {
 impl Writer for ApiError {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         res.status_code(self.status);
-        res.render(Json(serde_json::json!({"error": self.message})));
+        res.render(Json(self.body()));
     }
 }
 
 impl From<VmsError> for ApiError {
     fn from(e: VmsError) -> Self {
+        match e {
+            VmsError::ProRequired { feature, message } => {
+                return Self {
+                    status: StatusCode::FORBIDDEN,
+                    message,
+                    kind: ErrorKind::ProRequired {
+                        feature,
+                        learn_more_url: PRO_LEARN_MORE_URL.map(str::to_owned),
+                    },
+                }
+            }
+            VmsError::Forbidden(message) => return Self::forbidden(message),
+            _ => {}
+        }
         let status = match &e {
             VmsError::CameraNotFound(_)
             | VmsError::SourceNotFound(_)
@@ -86,6 +167,8 @@ impl From<VmsError> for ApiError {
             | VmsError::NotFound(_) => StatusCode::NOT_FOUND,
 
             VmsError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+
+            VmsError::Forbidden(_) | VmsError::ProRequired { .. } => StatusCode::FORBIDDEN,
 
             VmsError::Conflict(_) => StatusCode::CONFLICT,
 
@@ -112,10 +195,7 @@ impl From<VmsError> for ApiError {
             tracing::error!(error = %e, "internal server error");
         }
 
-        Self {
-            status,
-            message: e.to_string(),
-        }
+        Self::plain(status, e.to_string())
     }
 }
 
@@ -135,4 +215,35 @@ pub(crate) async fn parse_body<T: serde::de::DeserializeOwned>(
     req.parse_json::<T>()
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pro_feature_answers_403_with_the_stable_pro_required_body() {
+        let e = ApiError::pro_required(vms_core::pro::AUDIT_EXPORT);
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            e.body(),
+            serde_json::json!({
+                "code": "pro_required",
+                "message": "Exporting the activity log requires Reeframe Pro.",
+                "feature": "audit.export",
+            })
+        );
+    }
+
+    #[test]
+    fn a_missing_permission_names_it_and_other_errors_stay_plain() {
+        let e = ApiError::missing_permission(vms_core::rbac::Permission::CamerasWrite);
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert_eq!(e.body()["code"], "forbidden");
+        assert_eq!(e.body()["permission"], "cameras.write");
+        assert_eq!(
+            ApiError::not_found("no").body(),
+            serde_json::json!({"error": "no"})
+        );
+    }
 }

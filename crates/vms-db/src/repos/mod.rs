@@ -1,4 +1,5 @@
 pub mod api_key;
+pub mod audit;
 pub mod camera;
 pub mod contact;
 pub mod contact_list;
@@ -16,12 +17,13 @@ pub mod tile_layout;
 pub mod user;
 
 pub use api_key::ApiKeyRepo;
+pub use audit::{AuditFilter, AuditPage, AuditRepo};
 pub use camera::CameraRepo;
 pub use contact::ContactRepo;
 pub use contact_list::ContactListRepo;
 pub use daily_recording_coverage::DailyRecordingCoverageRepo;
 pub use destination::DestinationRepo;
-pub use event::EventsRepo;
+pub use event::{Acknowledgement, EventCursor, EventFilter, EventPage, EventsRepo};
 pub use export_job::ExportJobRepo;
 pub use pipeline::PipelineRepo;
 pub use pipeline_run::PipelineRunRepo;

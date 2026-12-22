@@ -86,6 +86,10 @@ pub async fn update_settings(
         }
     }
 
+    if let Some(value) = body.get(super::audit::RETENTION_SETTING) {
+        check_audit_retention(state, value)?;
+    }
+
     for (key, value) in &body {
         let meta = setting_meta(key).expect("validated above");
         state
@@ -145,6 +149,13 @@ pub async fn upload_config_file(
     std::fs::write(&state.config_file_path, &bytes)
         .map_err(|e| ApiError::internal(format!("failed to write uploaded config file: {e}")))?;
 
+    if let Some((_, value)) = entries
+        .iter()
+        .find(|(key, _)| *key == super::audit::RETENTION_SETTING)
+    {
+        check_audit_retention(state, value)?;
+    }
+
     for (key, value) in &entries {
         let meta = setting_meta(key).expect("entries come from KNOWN_SETTINGS");
         state
@@ -165,6 +176,20 @@ pub async fn upload_config_file(
         out.push(to_dto(meta, row));
     }
     Ok(Json(out))
+}
+
+/// Rejects an activity log retention outside 1 day to the edition's limit;
+/// past the limit with `pro_required`.
+fn check_audit_retention(state: &AppState, value: &Value) -> Result<(), ApiError> {
+    let days = value.as_u64().ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "{}: expected a whole number of days",
+            super::audit::RETENTION_SETTING
+        ))
+    })?;
+    vms_core::audit::check_retention(state.audit_compliance.as_ref(), days)
+        .map(|_| ())
+        .map_err(super::audit::config_or_pro_error)
 }
 
 // -- Hot-apply --

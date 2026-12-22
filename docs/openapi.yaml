@@ -1,0 +1,882 @@
+openapi: 3.1.0
+info:
+  title: Reeframe backend API
+  version: 0.3.0
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    The parts of the backend's REST API this spec covers so far: sign-in
+    identity, users and roles, the role editor, the activity log, camera
+    events and their acknowledgement, system health and logs, PTZ, and the
+    error shapes every endpoint shares.
+
+    **Roles.** Every user has one of four fixed roles. A role grants a fixed
+    set of permissions (`GET /auth/me` lists them):
+
+    | Permission | Admin | Auditor | Operator | Viewer |
+    |---|---|---|---|---|
+    | cameras.read, live.view, recordings.read, events.read, layouts.read | yes | yes | yes | yes |
+    | recordings.export, events.acknowledge, pipelines.run, ptz.control | yes | no | yes | no |
+    | health.read | yes | yes | yes | no |
+    | pipelines.read, sources.read, destinations.read, contacts.read | yes | yes | yes | no |
+    | settings.read, users.read, audit.read | yes | yes | no | no |
+    | cameras.write, pipelines.write, sources.write, destinations.write, contacts.write, layouts.write, settings.write, users.manage | yes | no | no | no |
+
+    Every endpoint checks the caller's role and answers `403` with the
+    `Forbidden` body when it lacks the permission. An endpoint not listed in
+    the backend's access table is Admin only.
+
+    **Pro features.** The desktop app always shows every feature; the
+    backend decides. A Pro feature on a Community backend answers `403` with
+    the `ProRequired` body: key on `code`, show `message` as it is. Every
+    Pro-gated endpoint uses this shape.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearer: []
+  - apiKey: []
+paths:
+  /auth/me:
+    get:
+      operationId: getMe
+      summary: The signed-in user and their permissions
+      responses:
+        '200':
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/logout:
+    post:
+      operationId: logout
+      summary: Sign out
+      description: |
+        Records the sign-out in the activity log. Tokens are stateless; the
+        app discards its own.
+      responses:
+        '204': { description: Signed out }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /audit/events:
+    get:
+      operationId: listAuditEvents
+      summary: The activity log, newest first
+      description: |
+        Needs `audit.read` (Admin, Auditor). Entries are kept for
+        `audit.retention_days` (default 90) and never changed through the API.
+      parameters:
+        - { name: from, in: query, description: 'Entries at or after this time (RFC 3339).', schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: 'Entries before this time (RFC 3339).', schema: { type: string, format: date-time } }
+        - { name: user, in: query, description: 'A user id, or a user name as the entry shows it.', schema: { type: string } }
+        - { name: action, in: query, description: 'One action name, or several separated by commas (see /audit/actions).', schema: { type: string } }
+        - { name: target_type, in: query, schema: { type: string } }
+        - { name: target_id, in: query, schema: { type: string } }
+        - { name: result, in: query, schema: { $ref: '#/components/schemas/AuditResult' } }
+        - { name: q, in: query, description: 'Text in the user name, action, target or client address, ignoring case; also matches actions whose label holds it.', schema: { type: string } }
+        - { name: cursor, in: query, description: 'The next_cursor of the previous page.', schema: { type: string } }
+        - { name: limit, in: query, description: 'Page size.', schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /audit/actions:
+    get:
+      operationId: listAuditActions
+      summary: The actions the activity log records, with display labels
+      description: Needs `audit.read`.
+      responses:
+        '200':
+          description: Every action, in display order
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AuditAction' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /audit/settings:
+    get:
+      operationId: getAuditSettings
+      summary: The activity log's retention and storage
+      description: Needs `audit.read`.
+      responses:
+        '200':
+          description: The settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditSettings' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    patch:
+      operationId: updateAuditSettings
+      summary: Change the activity log's retention
+      description: |
+        Needs `settings.write` (Admin). Past `max_retention_days` (90 on
+        Community) it answers `pro_required` with feature
+        `audit.long_retention`. `PATCH /system/settings` with
+        `audit.retention_days` follows the same rule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [retention_days]
+              properties:
+                retention_days: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: The settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditSettings' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403':
+          description: The role lacks `settings.write`, or the retention requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /audit/export:
+    post:
+      operationId: exportAudit
+      summary: Export the activity log (Pro)
+      description: Needs `audit.read`. Community answers `pro_required` with feature `audit.export`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AuditExportRequest' }
+      responses:
+        '200': { description: The export (Pro build) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403':
+          description: The role lacks `audit.read`, or the feature requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /audit/reports:
+    get:
+      operationId: listAuditReports
+      summary: Compliance reports (Pro)
+      description: Needs `audit.read`. Community answers `pro_required` with feature `audit.compliance_reports`.
+      responses:
+        '200': { description: The reports (Pro build) }
+        '403':
+          description: The role lacks `audit.read`, or the feature requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /audit/redactions:
+    post:
+      operationId: redactAudit
+      summary: Redact activity log entries (Pro)
+      description: Needs `settings.write`. Community answers `pro_required` with feature `audit.redaction`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RedactionRequest' }
+      responses:
+        '200': { description: The redaction (Pro build) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403':
+          description: The role lacks `settings.write`, or the feature requires Pro
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Forbidden'
+                  - $ref: '#/components/schemas/ProRequired'
+  /events:
+    get:
+      operationId: listEvents
+      summary: Camera events across cameras, newest first (the Events inbox)
+      description: Needs `events.read` (every role).
+      parameters:
+        - { name: camera_id, in: query, description: 'One camera id, or several, repeated or separated by commas.', schema: { type: string } }
+        - { name: type, in: query, description: 'One event type, or several, repeated or separated by commas.', schema: { type: string } }
+        - { name: from, in: query, description: 'Events at or after this time (RFC 3339).', schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: 'Events before this time (RFC 3339).', schema: { type: string, format: date-time } }
+        - { name: acknowledged, in: query, description: 'false lists only unacknowledged events; true only acknowledged ones.', schema: { type: boolean } }
+        - { name: cursor, in: query, description: 'The next_cursor of the previous page.', schema: { type: string } }
+        - { name: limit, in: query, description: 'Page size.', schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /cameras/{id}/events:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: listCameraEvents
+      summary: One camera's events in a time range, oldest first (timeline markers)
+      description: Needs `events.read`.
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: type, in: query, description: 'One event type, or several, repeated or separated by commas.', schema: { type: string } }
+        - { name: acknowledged, in: query, schema: { type: boolean } }
+      responses:
+        '200':
+          description: The events
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Event' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /events/{id}/acknowledge:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: acknowledgeEvent
+      summary: Acknowledge one event
+      description: |
+        Needs `events.acknowledge` (Admin, Operator). An event keeps its first
+        acknowledgement; acknowledging it again returns it unchanged. Logged in
+        the activity log as `event.acknowledge`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AcknowledgeEvent' }
+      responses:
+        '200':
+          description: The event with its acknowledgement
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Event' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /events/acknowledge:
+    post:
+      operationId: acknowledgeEvents
+      summary: Acknowledge several events
+      description: |
+        Needs `events.acknowledge`. Events already acknowledged keep their
+        first acknowledgement. Logged once in the activity log, with the ids.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/AcknowledgeEvent'
+                - type: object
+                  required: [event_ids]
+                  properties:
+                    event_ids:
+                      type: array
+                      minItems: 1
+                      maxItems: 500
+                      items: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Which ids were acknowledged and which don't exist
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [acknowledged, not_found]
+                properties:
+                  acknowledged:
+                    type: array
+                    description: The events that exist, acknowledged now or before.
+                    items: { type: string, format: uuid }
+                  not_found:
+                    type: array
+                    items: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /roles:
+    get:
+      operationId: listRoles
+      summary: The four fixed roles, then any custom ones
+      description: Needs `users.read` (Admin, Auditor).
+      responses:
+        '200':
+          description: The roles
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RoleInfo' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createRole
+      summary: Create a custom role (Pro)
+      description: |
+        Needs `users.manage` (Admin). Community answers `pro_required` with
+        feature `roles.custom`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleRequest' }
+      responses:
+        '201':
+          description: The role (Pro build)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleInfo' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/ForbiddenOrPro' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /roles/{id}:
+    parameters:
+      - { name: id, in: path, required: true, description: 'admin, auditor, operator, viewer, or a custom role id.', schema: { type: string } }
+    get:
+      operationId: getRole
+      summary: One role
+      description: Needs `users.read`.
+      responses:
+        '200':
+          description: The role
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleInfo' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateRole
+      summary: Change a custom role (Pro)
+      description: |
+        Needs `users.manage`. The four built-in roles answer 409; Community
+        answers `pro_required` with feature `roles.custom` for any other.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleRequest' }
+      responses:
+        '200':
+          description: The role (Pro build)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleInfo' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/ForbiddenOrPro' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: deleteRole
+      summary: Delete a custom role (Pro)
+      description: Needs `users.manage`. As for PATCH.
+      responses:
+        '204': { description: Deleted (Pro build) }
+        '403': { $ref: '#/components/responses/ForbiddenOrPro' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /system/health:
+    get:
+      operationId: getSystemHealth
+      summary: The backend's health
+      description: Needs `health.read` (Admin, Auditor, Operator).
+      responses:
+        '200':
+          description: The health
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemHealth' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /system/logs:
+    get:
+      operationId: getSystemLogs
+      summary: The daemon's recent log lines, newest first
+      description: |
+        Needs `health.read`. The daemon keeps its last 2000 lines in memory.
+        Log lines never hold passwords, tokens or secrets.
+      parameters:
+        - { name: level, in: query, description: 'The least severe level to include.', schema: { type: string, enum: [error, warn, info, debug, trace], default: info } }
+        - { name: after, in: query, description: 'Only lines with a greater seq, for polling.', schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 200 } }
+      responses:
+        '200':
+          description: The lines
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [lines]
+                properties:
+                  lines:
+                    type: array
+                    items: { $ref: '#/components/schemas/LogLine' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /cameras/{id}/ptz:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: movePtz
+      summary: Move a PTZ camera
+      description: |
+        Needs `ptz.control` (Admin, Operator). Logged as `ptz.move`. Moving
+        cameras isn't implemented yet: a valid command answers 501 with
+        `code: not_implemented`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PtzCommand' }
+      responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '501':
+          description: PTZ isn't implemented yet
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string }
+                  code: { type: string, const: not_implemented }
+  /users:
+    get:
+      operationId: listUsers
+      summary: List local users
+      description: Needs `users.read` (Admin, Auditor).
+      responses:
+        '200':
+          description: The users
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      operationId: createUser
+      summary: Create a local user
+      description: Needs `users.manage` (Admin).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, role]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8, writeOnly: true }
+                role: { $ref: '#/components/schemas/Role' }
+      responses:
+        '201':
+          description: The new user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getUser
+      summary: One user
+      description: Needs `users.read`, or the caller's own account.
+      responses:
+        '200':
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updateUser
+      summary: Edit a user
+      description: |
+        With `users.manage` any field. Without it, only `password` of the
+        caller's own account, with `current_password`. The last enabled
+        Admin can't be disabled or given another role (`409`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8, writeOnly: true }
+                current_password: { type: string, writeOnly: true }
+                role: { $ref: '#/components/schemas/Role' }
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      operationId: deleteUser
+      summary: Delete a user
+      description: Needs `users.manage`. Not one's own account, nor the last enabled Admin (`409`).
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    Role:
+      type: string
+      enum: [admin, auditor, operator, viewer]
+    Permission:
+      type: string
+      enum:
+        - cameras.read
+        - cameras.write
+        - live.view
+        - recordings.read
+        - recordings.export
+        - events.read
+        - events.acknowledge
+        - pipelines.read
+        - pipelines.write
+        - pipelines.run
+        - sources.read
+        - sources.write
+        - destinations.read
+        - destinations.write
+        - contacts.read
+        - contacts.write
+        - layouts.read
+        - layouts.write
+        - settings.read
+        - settings.write
+        - users.read
+        - users.manage
+        - audit.read
+        - health.read
+        - ptz.control
+    User:
+      type: object
+      required: [id, username, role, enabled, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Me:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          required: [permissions]
+          properties:
+            permissions:
+              type: array
+              items: { $ref: '#/components/schemas/Permission' }
+    AuditResult:
+      type: string
+      enum: [success, denied, failed]
+    AuditEvent:
+      type: object
+      required: [id, occurred_at, action, action_label, target_type, result, detail]
+      properties:
+        id: { type: string, format: uuid }
+        occurred_at: { type: string, format: date-time }
+        user_id: { type: [string, 'null'], format: uuid }
+        user_name:
+          type: [string, 'null']
+          description: For a failed sign-in, the name that was tried.
+        user_role: { type: [string, 'null'] }
+        action: { type: string, description: 'Stable name, such as camera.update.' }
+        action_label: { type: string, description: What to show. }
+        target_type: { type: string }
+        target_id: { type: [string, 'null'] }
+        target_name:
+          type: [string, 'null']
+          description: The target's name when the entry was written, such as a camera's name.
+        result: { $ref: '#/components/schemas/AuditResult' }
+        client_addr: { type: [string, 'null'] }
+        detail:
+          type: object
+          description: |
+            `fields`: names of the fields a request sent; for users `role`,
+            `enabled` and `username`; `reason` for a refusal or failure;
+            `event_ids` for an acknowledgement; for viewing, `quality`
+            (live.view), `at` or `from`/`to` (playback.view), `via` and
+            `session_id` for remote sessions. Never passwords, tokens or
+            secrets.
+
+            Viewing is logged once per session: `live.view` when a restream
+            starts, `playback.view` when playback starts (HTTP, or the first
+            frames of a camera in a WebRTC session), and
+            `live.session_start` when a remote WebRTC session starts. More
+            requests of the same user and camera within 10 minutes make no
+            new entry, and clip ranges during playback none either.
+    AuditPage:
+      type: object
+      required: [events, next_cursor]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEvent' }
+        next_cursor:
+          type: [string, 'null']
+          description: Pass as `cursor` for the next page; null on the last page.
+    AuditAction:
+      type: object
+      required: [name, label, target_type]
+      properties:
+        name: { type: string }
+        label: { type: string }
+        target_type: { type: string }
+    AuditSettings:
+      type: object
+      required: [retention_days, max_retention_days, tamper_proof]
+      properties:
+        retention_days: { type: integer }
+        max_retention_days: { type: integer, description: Longer answers pro_required. }
+        tamper_proof: { type: boolean }
+    Event:
+      type: object
+      required: [id, camera_id, event_type, occurred_at, payload, acknowledgement]
+      properties:
+        id: { type: string, format: uuid }
+        camera_id: { type: string, format: uuid }
+        event_type: { type: string, description: 'Such as motion_started or tamper_detected.' }
+        occurred_at: { type: string, format: date-time }
+        payload: { type: object }
+        acknowledgement:
+          description: null until someone acknowledges the event.
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/Acknowledgement'
+    Acknowledgement:
+      type: object
+      required: [at, user_id, user_name, note]
+      properties:
+        at: { type: string, format: date-time }
+        user_id: { type: [string, 'null'], format: uuid }
+        user_name: { type: [string, 'null'], description: The user's name when they acknowledged it. }
+        note: { type: [string, 'null'] }
+    AcknowledgeEvent:
+      type: object
+      properties:
+        note: { type: string, maxLength: 1000, description: Optional; blank counts as none. }
+    EventPage:
+      type: object
+      required: [events, next_cursor]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/Event' }
+        next_cursor:
+          type: [string, 'null']
+          description: Pass as `cursor` for the next page; null on the last page.
+    AuditExportRequest:
+      type: object
+      additionalProperties: false
+      description: The filters of GET /audit/events, all optional, and the format.
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        user: { type: string, description: 'A user id, or a user name as the entry shows it.' }
+        action: { type: string, description: 'One action name, or several separated by commas.' }
+        target_type: { type: string }
+        target_id: { type: string }
+        result: { $ref: '#/components/schemas/AuditResult' }
+        q: { type: string }
+        format: { type: string, enum: [csv, json], default: csv }
+    RedactionRequest:
+      type: object
+      additionalProperties: false
+      required: [event_ids]
+      properties:
+        event_ids:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items: { type: string, format: uuid }
+    RoleInfo:
+      type: object
+      required: [id, name, description, built_in, permissions]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        built_in: { type: boolean }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/Permission' }
+    RoleRequest:
+      type: object
+      required: [name, permissions]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64 }
+        description: { type: [string, 'null'] }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/Permission' }
+    SystemHealth:
+      type: object
+      required: [status, version, uptime_secs, database, storage, cameras]
+      properties:
+        status: { type: string, enum: [ok, degraded], description: 'degraded when the database is unreachable or under 5% of the recording disk is free.' }
+        version: { type: string }
+        uptime_secs: { type: integer }
+        database:
+          type: object
+          required: [ok, error]
+          properties:
+            ok: { type: boolean }
+            error: { type: [string, 'null'] }
+        storage:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [recording_dir, total_bytes, available_bytes]
+              properties:
+                recording_dir: { type: string }
+                total_bytes: { type: integer }
+                available_bytes: { type: integer }
+        cameras:
+          type: array
+          items:
+            type: object
+            required: [id, name, enabled, running, recording]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              enabled: { type: boolean }
+              running: { type: boolean }
+              recording: { type: boolean }
+    LogLine:
+      type: object
+      required: [seq, at, level, target, message, fields]
+      properties:
+        seq: { type: integer }
+        at: { type: string, format: date-time }
+        level: { type: string, enum: [error, warn, info, debug, trace] }
+        target: { type: string }
+        message: { type: string }
+        fields: { type: object }
+    PtzCommand:
+      oneOf:
+        - type: object
+          required: [mode, preset_id]
+          properties:
+            mode: { const: preset }
+            preset_id: { type: integer, minimum: 1 }
+        - type: object
+          required: [mode, pan, tilt, zoom]
+          properties:
+            mode: { const: absolute }
+            pan: { type: number }
+            tilt: { type: number }
+            zoom: { type: number }
+        - type: object
+          required: [mode, pan, tilt, zoom]
+          properties:
+            mode: { const: relative }
+            pan: { type: number }
+            tilt: { type: number }
+            zoom: { type: number }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Forbidden:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code: { type: string, const: forbidden }
+        permission:
+          description: The permission the caller's role lacks, when one does.
+          allOf: [{ $ref: '#/components/schemas/Permission' }]
+    ProRequired:
+      type: object
+      description: |
+        A Pro feature on a Community backend. Stable: the app keys on `code`
+        and shows `message` as it is.
+      required: [code, message, feature]
+      properties:
+        code: { type: string, const: pro_required }
+        message: { type: string, description: Human text to show as it is. }
+        feature:
+          type: string
+          description: The feature's stable id.
+          enum: [audit.export, audit.compliance_reports, audit.redaction, audit.long_retention, roles.custom]
+        learn_more_url: { type: string, format: uri }
+  responses:
+    BadRequest:
+      description: The request is invalid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: The caller's role lacks the permission
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Forbidden' }
+    ProRequired:
+      description: The feature requires Reeframe Pro
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ProRequired' }
+    ForbiddenOrPro:
+      description: The role lacks the permission, or the feature requires Pro
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/Forbidden'
+              - $ref: '#/components/schemas/ProRequired'
+    NotFound:
+      description: No such resource
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: The change conflicts with the current state
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

@@ -24,16 +24,13 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use vms_core::{AuthClaims, AuthProvider, VmsError};
 
-/// This server only distinguishes admin and non-admin
-/// (`vms_db::entities::user::UserRole`), so the Coordinator's roles
-/// (Admin/Auditor/Operator/Viewer) collapse to that. "Admin" (case-insensitive)
-/// becomes `"admin"`; everything else becomes the least-privileged `"viewer"`.
+/// The Coordinator's roles (Admin, Auditor, Operator, Viewer) are this
+/// server's four roles, named in any case. Anything else becomes the
+/// least-privileged `"viewer"`.
 fn map_coordinator_role(role: &str) -> &'static str {
-    if role.eq_ignore_ascii_case("admin") {
-        "admin"
-    } else {
-        "viewer"
-    }
+    vms_core::rbac::Role::parse(role)
+        .unwrap_or(vms_core::rbac::Role::Viewer)
+        .as_str()
 }
 
 /// Fetches the current key set from the Coordinator's JWKS endpoint. A trait
@@ -420,18 +417,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_non_admin_coordinator_role_maps_to_viewer() {
+    async fn coordinator_roles_map_to_the_four_roles_and_unknown_ones_to_viewer() {
         let (signing_key, jwk) = generate_keypair("kid-1");
         let be_id = Uuid::new_v4();
         let provider =
             provider_with_keys(JwkSet { keys: vec![jwk] }, Duration::from_secs(300), be_id).await;
-        let mut claims = access_claims(Uuid::new_v4(), be_id);
-        claims.role = "Operator".into();
-        let token = sign_token(&signing_key, "kid-1", &claims);
+        for (sent, expected) in [
+            ("Operator", "operator"),
+            ("Auditor", "auditor"),
+            ("viewer", "viewer"),
+            ("Owner", "viewer"),
+        ] {
+            let mut claims = access_claims(Uuid::new_v4(), be_id);
+            claims.role = sent.into();
+            let token = sign_token(&signing_key, "kid-1", &claims);
 
-        let claims = provider.verify_token(&token).await.unwrap();
+            let claims = provider.verify_token(&token).await.unwrap();
 
-        assert_eq!(claims.roles, vec!["viewer".to_string()]);
+            assert_eq!(claims.roles, vec![expected.to_string()], "{sent}");
+        }
     }
 
     #[tokio::test]
