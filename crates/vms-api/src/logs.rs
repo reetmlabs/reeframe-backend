@@ -17,7 +17,7 @@ use tracing_subscriber::Layer;
 pub const CAPACITY: usize = 2000;
 
 /// One log line.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, salvo::oapi::ToSchema)]
 pub struct LogLine {
     /// Increases by one per line, for `after`.
     pub seq: u64,

@@ -385,7 +385,8 @@ fn guarded_routes() -> Router {
                 )
                 .push(Router::with_path("config-file").post(settings::upload_config_file))
                 .push(Router::with_path("health").get(system::health))
-                .push(Router::with_path("logs").get(system::logs)),
+                .push(Router::with_path("logs").get(system::logs))
+                .push(Router::with_path("license").get(system::license)),
         )
         .push(
             Router::with_path("discovery").push(
@@ -404,9 +405,25 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .hoop(MetricsMiddleware::new(state.metrics.clone()))
         .hoop(salvo::affix_state::inject(state))
-        .push(public_routes())
-        .push(protected_routes())
+        .push(api_routes())
 }
+
+/// Every route, without the state and the outer middleware; the OpenAPI
+/// spec is generated from it.
+pub fn api_routes() -> Router {
+    Router::new().push(public_routes()).push(protected_routes())
+}
+
+/// Paths reachable without credentials, for the spec's security.
+pub const PUBLIC_PATHS: &[&str] = &[
+    "/health",
+    "/health/ready",
+    "/metrics",
+    "/webhooks/{id}",
+    "/auth/setup",
+    "/auth/login",
+    "/auth/refresh",
+];
 
 #[cfg(test)]
 mod tests {

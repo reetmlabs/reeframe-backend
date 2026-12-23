@@ -15,14 +15,14 @@ const MAX_PROBE_TIMEOUT_SECS: u64 = 15;
 
 // -- Probe --
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, salvo::oapi::ToSchema)]
 pub struct ProbeBody {
     /// How long to wait for devices to reply, in seconds. Defaults to 3,
     /// capped at 15. The request blocks for the whole duration.
     timeout_secs: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct DiscoveredDeviceDto {
     pub xaddr: String,
     pub scopes: Vec<String>,
@@ -40,7 +40,7 @@ impl From<DiscoveredDevice> for DiscoveredDeviceDto {
 /// POST /discovery/onvif/probe
 ///
 /// Body is optional (`{}` or omitted entirely uses the default timeout).
-#[handler]
+#[endpoint]
 pub async fn probe(req: &mut Request) -> Result<Json<Vec<DiscoveredDeviceDto>>, ApiError> {
     let body: ProbeBody = match req.payload().await {
         Ok(bytes) if !bytes.is_empty() => {
@@ -64,7 +64,7 @@ pub async fn probe(req: &mut Request) -> Result<Json<Vec<DiscoveredDeviceDto>>, 
 
 // -- Resolve --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct ResolveBody {
     /// The device-service `xaddr` from a `probe` response.
     pub xaddr: String,
@@ -72,7 +72,7 @@ pub struct ResolveBody {
     pub password: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ResolvedStreamsDto {
     pub main_rtsp_url: String,
     pub sub_rtsp_url: Option<String>,
@@ -91,7 +91,7 @@ impl From<ResolvedStreams> for ResolvedStreamsDto {
 ///
 /// `username`/`password` are optional. Most cameras require them for
 /// `GetProfiles`/`GetStreamUri`, but some test cameras have no auth configured.
-#[handler]
+#[endpoint(request_body = ResolveBody)]
 pub async fn resolve(req: &mut Request) -> Result<Json<ResolvedStreamsDto>, ApiError> {
     let body: ResolveBody = parse_body(req).await?;
     if body.xaddr.trim().is_empty() {

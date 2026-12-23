@@ -4,6 +4,7 @@ use sea_orm::{
     DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use uuid::Uuid;
+use vms_core::system_event::{Severity, Subject, SystemEvent, SystemEventKind};
 use vms_core::VmsError;
 
 use super::db_err;
@@ -26,6 +27,8 @@ pub const MAX_EVENT_PAGE: u64 = 200;
 pub struct EventFilter {
     pub camera_ids: Vec<Uuid>,
     pub event_types: Vec<String>,
+    /// `info`, `warning` or `error`.
+    pub severities: Vec<String>,
     pub from: Option<chrono::DateTime<chrono::FixedOffset>>,
     pub to: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// `Some(false)` lists only unacknowledged events.
@@ -90,7 +93,7 @@ impl EventsRepo {
     pub async fn record(&self, input: CreateEvent) -> Result<event::Model, VmsError> {
         ActiveModel {
             id: Set(Uuid::new_v4()),
-            camera_id: Set(input.camera_id),
+            camera_id: Set(Some(input.camera_id)),
             event_type: Set(input.event_type),
             payload: Set(input.payload),
             occurred_at: Set(input.occurred_at),
@@ -99,10 +102,59 @@ impl EventsRepo {
             acknowledged_by: NotSet,
             acknowledged_by_name: NotSet,
             acknowledge_note: NotSet,
+            severity: Set(Severity::Info.as_str().to_owned()),
+            message: Set(None),
+            subject_type: Set(Some("camera".to_owned())),
+            subject_id: Set(Some(input.camera_id)),
+            subject_name: Set(None),
         }
         .insert(&self.db)
         .await
         .map_err(db_err)
+    }
+
+    /// Stores a system event; one about a camera is listed with the camera's
+    /// events and goes when the camera is deleted.
+    pub async fn record_system(&self, event: &SystemEvent) -> Result<event::Model, VmsError> {
+        let (camera_id, subject_type, subject_id, subject_name) = match &event.subject {
+            Subject::Camera { id, name } => (Some(*id), Some("camera"), Some(*id), Some(name)),
+            Subject::Pipeline { id, name } => (None, Some("pipeline"), Some(*id), Some(name)),
+            Subject::None => (None, None, None, None),
+        };
+        ActiveModel {
+            id: Set(Uuid::new_v4()),
+            camera_id: Set(camera_id),
+            event_type: Set(event.kind.as_str().to_owned()),
+            payload: Set(event.details.clone()),
+            occurred_at: Set(event.occurred_at.fixed_offset()),
+            created_at: Set(super::now()),
+            acknowledged_at: NotSet,
+            acknowledged_by: NotSet,
+            acknowledged_by_name: NotSet,
+            acknowledge_note: NotSet,
+            severity: Set(event.severity().as_str().to_owned()),
+            message: Set(Some(event.message.clone())),
+            subject_type: Set(subject_type.map(str::to_owned)),
+            subject_id: Set(subject_id),
+            subject_name: Set(subject_name.cloned()),
+        }
+        .insert(&self.db)
+        .await
+        .map_err(db_err)
+    }
+
+    /// The newest event of any of `kinds`, so state such as a low disk
+    /// carries over a restart.
+    pub async fn latest_of(
+        &self,
+        kinds: &[SystemEventKind],
+    ) -> Result<Option<event::Model>, VmsError> {
+        event::Entity::find()
+            .filter(event::Column::EventType.is_in(kinds.iter().map(|k| k.as_str())))
+            .order_by_desc(event::Column::OccurredAt)
+            .one(&self.db)
+            .await
+            .map_err(db_err)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<event::Model>, VmsError> {
@@ -150,6 +202,9 @@ impl EventsRepo {
         }
         if !filter.event_types.is_empty() {
             query = query.filter(Column::EventType.is_in(filter.event_types.iter().cloned()));
+        }
+        if !filter.severities.is_empty() {
+            query = query.filter(Column::Severity.is_in(filter.severities.iter().cloned()));
         }
         if let Some(from) = filter.from {
             query = query.filter(Column::OccurredAt.gte(from));
@@ -303,7 +358,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recorded.camera_id, camera_id);
+        assert_eq!(recorded.camera_id, Some(camera_id));
+        assert_eq!(recorded.severity, "info");
+        assert_eq!(recorded.subject_id, Some(camera_id));
         assert_eq!(recorded.event_type, "motion_started");
         assert_eq!(recorded.payload, serde_json::json!({"score": 0.9}));
     }
@@ -505,5 +562,46 @@ mod tests {
             .await
             .unwrap();
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn system_events_are_listed_with_their_subject_and_severity() {
+        let db = test_db().await;
+        let camera_id = create_camera(&db).await;
+        let repo = EventsRepo::new(db);
+        let offline = SystemEvent::new(
+            SystemEventKind::CameraOffline,
+            Subject::Camera {
+                id: camera_id,
+                name: "Door".into(),
+            },
+            "Camera Door is offline: refused",
+        );
+        let stored = repo.record_system(&offline).await.unwrap();
+        assert_eq!(stored.camera_id, Some(camera_id));
+        assert_eq!(stored.event_type, "camera_offline");
+        assert_eq!(stored.severity, "error");
+        assert_eq!(stored.subject_name.as_deref(), Some("Door"));
+        let disk = SystemEvent::new(SystemEventKind::DiskLow, Subject::None, "Disk low");
+        let disk = repo.record_system(&disk).await.unwrap();
+        assert_eq!(disk.camera_id, None);
+        assert_eq!(disk.subject_type, None);
+
+        let warnings = repo
+            .list(&EventFilter {
+                severities: vec!["warning".into()],
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(warnings.events.len(), 1);
+        assert_eq!(warnings.events[0].id, disk.id);
+        let latest = repo
+            .latest_of(&[SystemEventKind::DiskLow, SystemEventKind::DiskRecovered])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, disk.id);
     }
 }

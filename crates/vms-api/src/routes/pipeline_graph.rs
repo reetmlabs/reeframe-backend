@@ -20,7 +20,7 @@ use crate::{
 
 // -- Request and response bodies --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct GraphBody {
     pub nodes: Vec<GraphNodeBody>,
     #[serde(default)]
@@ -29,7 +29,7 @@ pub struct GraphBody {
 
 /// `key` is the node's id for an existing node, or any client-chosen string
 /// for a new one. Existing nodes left out of the body are deleted.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct GraphNodeBody {
     pub key: String,
     #[serde(flatten)]
@@ -37,14 +37,14 @@ pub struct GraphNodeBody {
 }
 
 /// `from`/`to` are node keys from the same body.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct GraphEdgeBody {
     pub from: String,
     pub to: String,
     pub edge_type: Option<EdgeType>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct GraphResponse {
     pub nodes: Vec<PipelineNode>,
     pub edges: Vec<PipelineEdge>,
@@ -83,6 +83,12 @@ impl From<GraphSaveError> for GraphApiError {
     }
 }
 
+impl salvo::oapi::EndpointOutRegister for GraphApiError {
+    fn register(components: &mut salvo::oapi::Components, operation: &mut salvo::oapi::Operation) {
+        ApiError::register(components, operation);
+    }
+}
+
 #[async_trait]
 impl Writer for GraphApiError {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
@@ -102,7 +108,7 @@ impl Writer for GraphApiError {
 // -- Handlers --
 
 /// PUT /pipelines/{id}/graph
-#[handler]
+#[endpoint(request_body = GraphBody)]
 pub async fn save_graph(
     req: &mut Request,
     depot: &mut Depot,

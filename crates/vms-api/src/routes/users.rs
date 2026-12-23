@@ -22,12 +22,13 @@ use super::auth::{UserDto, MIN_PASSWORD_LEN};
 use crate::{
     access::caller_can,
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ApiKeyDto {
     pub id: Uuid,
     pub name: String,
@@ -48,7 +49,7 @@ impl From<api_key::Model> for ApiKeyDto {
 
 /// Returned only from `create_api_key`, the one time the raw key is available.
 /// Kept separate from `ApiKeyDto` so no other endpoint can return the raw key.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct CreatedApiKeyDto {
     pub id: Uuid,
     pub name: String,
@@ -56,12 +57,12 @@ pub struct CreatedApiKeyDto {
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateApiKeyBody {
     pub name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateUserBody {
     pub username: String,
     pub password: String,
@@ -70,7 +71,7 @@ pub struct CreateUserBody {
 
 /// Every field is optional. Without `users.manage` only `password` may be
 /// set, for one's own account, with `current_password`.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateUserBody {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -82,7 +83,7 @@ pub struct UpdateUserBody {
 // -- User handlers --
 
 /// GET /users
-#[handler]
+#[endpoint]
 pub async fn list_users(depot: &mut Depot) -> Result<Json<Vec<UserDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let users = state.user_repo.list().await?;
@@ -90,12 +91,11 @@ pub async fn list_users(depot: &mut Depot) -> Result<Json<Vec<UserDto>>, ApiErro
 }
 
 /// POST /users
-#[handler]
+#[endpoint(request_body = CreateUserBody)]
 pub async fn create_user(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<UserDto>, ApiError> {
+) -> Result<Created<UserDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateUserBody = parse_body(req).await?;
     let username = body.username.trim().to_owned();
@@ -116,12 +116,11 @@ pub async fn create_user(
             role: body.role.into(),
         })
         .await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(UserDto::from(user)))
+    Ok(Created(UserDto::from(user)))
 }
 
 /// GET /users/{id}
-#[handler]
+#[endpoint]
 pub async fn get_user(req: &mut Request, depot: &mut Depot) -> Result<Json<UserDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
@@ -137,7 +136,7 @@ pub async fn get_user(req: &mut Request, depot: &mut Depot) -> Result<Json<UserD
 }
 
 /// PATCH /users/{id}
-#[handler]
+#[endpoint(request_body = UpdateUserBody)]
 pub async fn update_user(req: &mut Request, depot: &mut Depot) -> Result<Json<UserDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
@@ -180,20 +179,15 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot) -> Result<Json<Us
 }
 
 /// DELETE /users/{id}
-#[handler]
-pub async fn delete_user(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_user(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     if is_self(depot, id) {
         return Err(ApiError::conflict("cannot delete your own account"));
     }
     state.user_repo.delete(id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// Whether the caller may make this edit: with `users.manage` any edit
@@ -231,12 +225,11 @@ fn is_self(depot: &Depot, id: Uuid) -> bool {
 // -- API key handlers --
 
 /// POST /users/{id}/api-keys
-#[handler]
+#[endpoint(request_body = CreateApiKeyBody)]
 pub async fn create_api_key(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<CreatedApiKeyDto>, ApiError> {
+) -> Result<Created<CreatedApiKeyDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let user_id = parse_id(req)?;
     require_self(depot, user_id)?;
@@ -250,8 +243,7 @@ pub async fn create_api_key(
         })
         .await?;
 
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(CreatedApiKeyDto {
+    Ok(Created(CreatedApiKeyDto {
         id: created.model.id,
         name: created.model.name,
         key: created.raw_key,
@@ -260,7 +252,7 @@ pub async fn create_api_key(
 }
 
 /// GET /users/{id}/api-keys
-#[handler]
+#[endpoint]
 pub async fn list_api_keys(
     req: &mut Request,
     depot: &mut Depot,
@@ -274,12 +266,8 @@ pub async fn list_api_keys(
 }
 
 /// DELETE /users/{id}/api-keys/{key_id}
-#[handler]
-pub async fn delete_api_key(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_api_key(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let user_id = parse_id(req)?;
     require_self(depot, user_id)?;
@@ -290,8 +278,7 @@ pub async fn delete_api_key(
         .map_err(|_| ApiError::bad_request("invalid key_id: expected UUID"))?;
 
     state.api_key_repo.delete(user_id, key_id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// Rejects the request unless the authenticated caller is managing their own keys.

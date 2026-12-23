@@ -1,7 +1,8 @@
 //! System health and the daemon's recent log (`health.read`: Admin, Auditor,
-//! Operator), and PTZ control (`ptz.control`: Admin, Operator).
+//! Operator), the license (any signed-in user), and PTZ control
+//! (`ptz.control`: Admin, Operator).
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use salvo::prelude::*;
@@ -21,42 +22,70 @@ static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// The most log lines one request returns.
 const MAX_LOG_LINES: usize = 1000;
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct SystemHealthDto {
     /// `ok`, or `degraded` when the database is unreachable or the recording
-    /// disk is nearly full.
+    /// disk has less free space than `events.disk_low_percent`.
     pub status: &'static str,
     pub version: &'static str,
     pub uptime_secs: u64,
     pub database: ComponentDto,
     pub storage: Option<StorageDto>,
+    /// The backend process; `null` when the platform can't tell.
+    pub process: Option<ProcessDto>,
+    pub memory: MemoryDto,
     pub cameras: Vec<CameraHealthDto>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct ProcessDto {
+    /// CPU use since the previous health request, as a share of the whole
+    /// host (all cores), 0 to 100.
+    pub cpu_percent: f64,
+    /// Resident memory.
+    pub rss_bytes: u64,
+}
+
+/// The host's memory.
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct MemoryDto {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ComponentDto {
     pub ok: bool,
     pub error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct StorageDto {
     pub recording_dir: String,
     pub total_bytes: u64,
     pub available_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct CameraHealthDto {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
-    /// The camera's media pipeline runs.
+    /// The camera's main stream is open.
     pub running: bool,
     pub recording: bool,
+    /// The last reason its stream failed, kept after it recovers; `null` if
+    /// it hasn't failed since the backend started.
+    pub last_error: Option<String>,
+    pub last_error_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Measured frames per second of the main stream; `null` when no video
+    /// flows or nothing holds the stream (live view alone doesn't).
+    pub fps: Option<f64>,
+    /// Measured video bitrate of the main stream, like `fps`.
+    pub bitrate_kbps: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct LogPageDto {
     /// Newest first.
     pub lines: Vec<LogLine>,
@@ -68,7 +97,7 @@ pub(crate) fn mark_started() {
 }
 
 /// GET /system/health
-#[handler]
+#[endpoint]
 pub async fn health(depot: &mut Depot) -> Result<Json<SystemHealthDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let database = match state.db.ping().await {
@@ -87,20 +116,32 @@ pub async fn health(depot: &mut Depot) -> Result<Json<SystemHealthDto>, ApiError
             .list()
             .await?
             .into_iter()
-            .map(|c| CameraHealthDto {
-                running: state.media_manager.is_running(c.id),
-                recording: state.media_manager.is_recording(c.id),
-                id: c.id,
-                name: c.name,
-                enabled: c.enabled,
+            .map(|c| {
+                let status = state.media_manager.camera_status(c.id);
+                CameraHealthDto {
+                    running: state.media_manager.is_running(c.id),
+                    recording: state.media_manager.is_recording(c.id),
+                    id: c.id,
+                    name: c.name,
+                    enabled: c.enabled,
+                    last_error: status.last_error,
+                    last_error_at: status.last_error_at,
+                    fps: status.fps,
+                    bitrate_kbps: status.bitrate_kbps,
+                }
             })
             .collect(),
         false => Vec::new(),
     };
-    let storage = storage(&state.media_recording_dir);
-    let disk_low = storage
-        .as_ref()
-        .is_some_and(|s| s.total_bytes > 0 && s.available_bytes < s.total_bytes / 20);
+    let dir = state.media_recording_dir.clone();
+    let (storage, (process, memory)) =
+        tokio::task::spawn_blocking(move || (storage(&dir), resources()))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    let disk_low = storage.as_ref().is_some_and(|s| {
+        s.total_bytes > 0
+            && (s.available_bytes as f64 * 100.0 / s.total_bytes as f64) < state.disk_low_percent
+    });
     Ok(Json(SystemHealthDto {
         status: if database.ok && !disk_low {
             "ok"
@@ -111,6 +152,8 @@ pub async fn health(depot: &mut Depot) -> Result<Json<SystemHealthDto>, ApiError
         uptime_secs: STARTED.elapsed().as_secs(),
         database,
         storage,
+        process,
+        memory,
         cameras,
     }))
 }
@@ -120,7 +163,11 @@ pub async fn health(depot: &mut Depot) -> Result<Json<SystemHealthDto>, ApiError
 /// The daemon's recent log lines, newest first. `level` defaults to `info`,
 /// `limit` to 200 (at most 1000); `after` gives only lines newer than that
 /// `seq`, for polling.
-#[handler]
+#[endpoint(parameters(
+    ("level" = Option<String>, Query, description = "The least severe level: error, warn, info (default), debug or trace."),
+    ("after" = Option<u64>, Query, description = "Only lines with a greater seq, for polling."),
+    ("limit" = Option<u32>, Query, description = "Most lines, 1 to 1000 (default 200)."),
+))]
 pub async fn logs(req: &mut Request) -> Result<Json<LogPageDto>, ApiError> {
     let level = match req.query::<String>("level") {
         None => tracing::Level::INFO,
@@ -152,11 +199,25 @@ pub async fn logs(req: &mut Request) -> Result<Json<LogPageDto>, ApiError> {
     }))
 }
 
+/// GET /system/license
+///
+/// The edition (`community` or `pro`), when the license ends (`null` on
+/// Community or for one that doesn't end), and the Pro features it unlocks.
+#[endpoint]
+pub async fn license(depot: &mut Depot) -> Json<vms_core::license::LicenseInfo> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    Json(state.license.info())
+}
+
 /// POST /cameras/{id}/ptz, with a `PtzCommand` body
 ///
 /// The route and its permission are in place for the desktop app; moving
 /// cameras over ONVIF isn't implemented yet, so a valid command answers 501.
-#[handler]
+#[endpoint(
+    request_body = PtzCommand,
+    status_codes(400, 401, 403, 404, 500, 501),
+    responses((status_code = 501, description = "PTZ control isn't implemented yet"))
+)]
 pub async fn ptz(req: &mut Request, res: &mut Response) -> Result<(), ApiError> {
     parse_id(req)?;
     let _command: PtzCommand = parse_body(req).await?;
@@ -168,21 +229,52 @@ pub async fn ptz(req: &mut Request, res: &mut Response) -> Result<(), ApiError> 
     Ok(())
 }
 
+/// Kept between requests: CPU use is measured from one refresh to the next.
+static SYSTEM: LazyLock<Mutex<(sysinfo::System, bool)>> =
+    LazyLock::new(|| Mutex::new((sysinfo::System::new(), false)));
+
+/// The process's CPU and memory, and the host's memory.
+fn resources() -> (Option<ProcessDto>, MemoryDto) {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
+    let mut guard = SYSTEM.lock().unwrap_or_else(|e| e.into_inner());
+    let (sys, measured) = &mut *guard;
+    let pid = sysinfo::get_current_pid().ok();
+    let refresh = |sys: &mut sysinfo::System| {
+        if let Some(pid) = pid {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                false,
+                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            );
+        }
+    };
+    refresh(sys);
+    if !*measured {
+        // The first CPU reading needs a second refresh a moment later.
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        refresh(sys);
+        *measured = true;
+    }
+    sys.refresh_memory();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let process = pid.and_then(|pid| sys.process(pid)).map(|p| ProcessDto {
+        cpu_percent: ((f64::from(p.cpu_usage()) / cores) * 10.0).round() / 10.0,
+        rss_bytes: p.memory(),
+    });
+    let memory = MemoryDto {
+        total_bytes: sys.total_memory(),
+        available_bytes: sys.available_memory(),
+    };
+    (process, memory)
+}
+
 /// Space on the filesystem that holds `dir`.
 fn storage(dir: &std::path::Path) -> Option<StorageDto> {
-    let path = std::fs::canonicalize(dir)
-        .or_else(|_| std::path::absolute(dir))
-        .ok()?;
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let disk = disks
-        .list()
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())?;
+    let (total_bytes, available_bytes) = vms_engine::system_events::disk_space(dir)?;
     Some(StorageDto {
         recording_dir: dir.display().to_string(),
-        total_bytes: disk.total_space(),
-        available_bytes: disk.available_space(),
+        total_bytes,
+        available_bytes,
     })
 }
 
@@ -194,5 +286,16 @@ mod tests {
     fn storage_is_found_for_an_existing_directory() {
         let s = storage(&std::env::temp_dir()).expect("a disk for the temp dir");
         assert!(s.total_bytes >= s.available_bytes);
+    }
+
+    #[test]
+    fn the_process_and_host_memory_are_measured() {
+        let (process, memory) = resources();
+        let process = process.expect("this process");
+        assert!(process.rss_bytes > 0);
+        assert!((0.0..=100.0).contains(&process.cpu_percent));
+        assert!(memory.total_bytes >= memory.available_bytes && memory.total_bytes > 0);
+        // The second reading measures from the first.
+        assert!(resources().0.is_some());
     }
 }

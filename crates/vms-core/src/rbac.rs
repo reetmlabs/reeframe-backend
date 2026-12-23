@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// A user's role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// Everything, including users and system settings.
@@ -22,6 +23,7 @@ pub enum Role {
 
 /// One thing a role may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub enum Permission {
     #[serde(rename = "cameras.read")]
     CamerasRead,
@@ -223,6 +225,7 @@ impl Permission {
 
 /// A role as the role editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct RoleInfo {
     /// `admin`, `auditor`, `operator`, `viewer`, or a custom role's id.
     pub id: String,
@@ -268,6 +271,7 @@ impl Role {
 
 /// A custom role to create, or the changes to one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct RoleRequest {
     pub name: String,
     #[serde(default)]

@@ -17,12 +17,13 @@ use vms_db::{
 use super::contacts::ContactDto;
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ContactListDto {
     pub id: Uuid,
     pub name: String,
@@ -43,14 +44,14 @@ impl From<contact_list::Model> for ContactListDto {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateContactListBody {
     pub name: String,
     pub description: Option<String>,
 }
 
 /// All fields are optional; only supplied fields are updated.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateContactListBody {
     pub name: Option<String>,
     pub description: Option<String>,
@@ -59,7 +60,7 @@ pub struct UpdateContactListBody {
 // -- Handlers: CRUD --
 
 /// GET /contact-lists
-#[handler]
+#[endpoint]
 pub async fn list_contact_lists(depot: &mut Depot) -> Result<Json<Vec<ContactListDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let lists = state.contact_list_repo.list().await?;
@@ -67,12 +68,11 @@ pub async fn list_contact_lists(depot: &mut Depot) -> Result<Json<Vec<ContactLis
 }
 
 /// POST /contact-lists
-#[handler]
+#[endpoint(request_body = CreateContactListBody)]
 pub async fn create_contact_list(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<ContactListDto>, ApiError> {
+) -> Result<Created<ContactListDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateContactListBody = parse_body(req).await?;
 
@@ -82,12 +82,11 @@ pub async fn create_contact_list(
     };
 
     let list = state.contact_list_repo.create(input).await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(ContactListDto::from(list)))
+    Ok(Created(ContactListDto::from(list)))
 }
 
 /// GET /contact-lists/{id}
-#[handler]
+#[endpoint]
 pub async fn get_contact_list(
     req: &mut Request,
     depot: &mut Depot,
@@ -103,7 +102,7 @@ pub async fn get_contact_list(
 }
 
 /// PATCH /contact-lists/{id}
-#[handler]
+#[endpoint(request_body = UpdateContactListBody)]
 pub async fn update_contact_list(
     req: &mut Request,
     depot: &mut Depot,
@@ -122,23 +121,21 @@ pub async fn update_contact_list(
 }
 
 /// DELETE /contact-lists/{id}
-#[handler]
+#[endpoint]
 pub async fn delete_contact_list(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     state.contact_list_repo.delete(id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Handlers: membership --
 
 /// GET /contact-lists/{id}/members
-#[handler]
+#[endpoint]
 pub async fn list_members(
     req: &mut Request,
     depot: &mut Depot,
@@ -150,37 +147,27 @@ pub async fn list_members(
 }
 
 /// POST /contact-lists/{id}/members/{contact_id}
-#[handler]
-pub async fn add_member(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn add_member(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (list_id, contact_id) = parse_list_and_contact_id(req)?;
     state
         .contact_list_repo
         .add_member(list_id, contact_id)
         .await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// DELETE /contact-lists/{id}/members/{contact_id}
-#[handler]
-pub async fn remove_member(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn remove_member(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (list_id, contact_id) = parse_list_and_contact_id(req)?;
     state
         .contact_list_repo
         .remove_member(list_id, contact_id)
         .await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Helpers --

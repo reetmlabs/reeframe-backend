@@ -14,12 +14,13 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ContactDto {
     pub id: Uuid,
     pub name: String,
@@ -46,7 +47,7 @@ impl From<contact::Model> for ContactDto {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateContactBody {
     pub name: String,
     pub email: Option<String>,
@@ -56,7 +57,7 @@ pub struct CreateContactBody {
 }
 
 /// All fields are optional; only supplied fields are updated.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateContactBody {
     pub name: Option<String>,
     pub email: Option<String>,
@@ -68,7 +69,7 @@ pub struct UpdateContactBody {
 // -- Handlers --
 
 /// GET /contacts
-#[handler]
+#[endpoint]
 pub async fn list_contacts(depot: &mut Depot) -> Result<Json<Vec<ContactDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let contacts = state.contact_repo.list().await?;
@@ -76,12 +77,11 @@ pub async fn list_contacts(depot: &mut Depot) -> Result<Json<Vec<ContactDto>>, A
 }
 
 /// POST /contacts
-#[handler]
+#[endpoint(request_body = CreateContactBody)]
 pub async fn create_contact(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<ContactDto>, ApiError> {
+) -> Result<Created<ContactDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateContactBody = parse_body(req).await?;
 
@@ -94,12 +94,11 @@ pub async fn create_contact(
     };
 
     let contact = state.contact_repo.create(input).await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(ContactDto::from(contact)))
+    Ok(Created(ContactDto::from(contact)))
 }
 
 /// GET /contacts/{id}
-#[handler]
+#[endpoint]
 pub async fn get_contact(
     req: &mut Request,
     depot: &mut Depot,
@@ -115,7 +114,7 @@ pub async fn get_contact(
 }
 
 /// PATCH /contacts/{id}
-#[handler]
+#[endpoint(request_body = UpdateContactBody)]
 pub async fn update_contact(
     req: &mut Request,
     depot: &mut Depot,
@@ -137,15 +136,10 @@ pub async fn update_contact(
 }
 
 /// DELETE /contacts/{id}
-#[handler]
-pub async fn delete_contact(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_contact(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     state.contact_repo.delete(id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }

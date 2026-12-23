@@ -284,6 +284,39 @@ impl Default for AuditConfig {
     }
 }
 
+/// When the backend raises system events.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventsConfig {
+    /// Seconds a camera stream stays down before `camera_offline`.
+    pub camera_offline_after_secs: u64,
+    /// `disk_low` below this percentage of free space on the recording disk.
+    pub disk_low_percent: f64,
+    /// `license_expiring` this many days before a Pro license ends.
+    pub license_warning_days: u32,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        let d = vms_engine::SystemEventSettings::default();
+        Self {
+            camera_offline_after_secs: d.offline_after.as_secs(),
+            disk_low_percent: d.disk_low_percent,
+            license_warning_days: d.license_warning_days,
+        }
+    }
+}
+
+impl EventsConfig {
+    pub fn settings(&self) -> vms_engine::SystemEventSettings {
+        vms_engine::SystemEventSettings {
+            offline_after: std::time::Duration::from_secs(self.camera_offline_after_secs),
+            disk_low_percent: self.disk_low_percent.clamp(0.0, 100.0),
+            license_warning_days: self.license_warning_days,
+        }
+    }
+}
+
 // -- Root config --
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -302,6 +335,8 @@ pub struct AppConfig {
     pub webrtc: WebRtcConfig,
     #[serde(default)]
     pub audit: AuditConfig,
+    #[serde(default)]
+    pub events: EventsConfig,
     /// Base64-encoded 32-byte AES-256-GCM encryption key.
     /// Set via config file or VMS_ENCRYPTION_KEY env var.
     /// Generate with: openssl rand -base64 32
@@ -325,6 +360,7 @@ impl Default for AppConfig {
             network: NetworkConfig::default(),
             webrtc: WebRtcConfig::default(),
             audit: AuditConfig::default(),
+            events: EventsConfig::default(),
             encryption_key: String::new(),
             log_level: "info".into(),
         }

@@ -6,7 +6,7 @@ use crate::state::AppState;
 
 /// GET /health (liveness). Only proves the HTTP server is up. It does no DB
 /// or downstream checks, so it never blocks behind a slow database.
-#[handler]
+#[endpoint(responses((status_code = 200, description = "The server is up: `{\"status\": \"ok\"}`")))]
 pub async fn health(res: &mut Response) {
     res.render(Json(serde_json::json!({"status": "ok"})));
 }
@@ -17,7 +17,10 @@ pub async fn health(res: &mut Response) {
 /// The daemon applies pending migrations at startup before serving requests,
 /// so the pending check mainly catches two daemon versions sharing one
 /// database.
-#[handler]
+#[endpoint(responses(
+    (status_code = 200, description = "Ready: `{\"status\": \"ready\"}`"),
+    (status_code = 503, description = "Not ready: `{\"status\": \"unavailable\", \"reason\": \"...\"}`"),
+))]
 pub async fn ready(depot: &mut Depot, res: &mut Response) {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
 

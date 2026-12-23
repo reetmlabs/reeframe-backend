@@ -12,12 +12,13 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{AcceptedEmpty, Created, NoContent},
     state::AppState,
 };
 
 // -- Response DTO --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct PipelineDto {
     pub id: Uuid,
     pub name: String,
@@ -61,7 +62,7 @@ impl From<pipeline::Model> for PipelineDto {
 
 /// One problem with a pipeline's current definition, as reported by
 /// `GET /pipelines/{id}/validation`.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ValidationIssueDto {
     pub node_id: Option<Uuid>,
     pub category: ValidationCategory,
@@ -82,7 +83,7 @@ impl From<ValidationIssue> for ValidationIssueDto {
 
 // -- Run / node-result DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct PipelineRunDto {
     pub id: Uuid,
     pub pipeline_id: Uuid,
@@ -107,7 +108,7 @@ impl From<pipeline_run::Model> for PipelineRunDto {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct NodeResultDto {
     pub id: Uuid,
     pub node_id: Uuid,
@@ -132,7 +133,7 @@ impl From<run_node_result::Model> for NodeResultDto {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct PipelineRunDetailDto {
     #[serde(flatten)]
     pub run: PipelineRunDto,
@@ -141,7 +142,7 @@ pub struct PipelineRunDetailDto {
 
 // -- Request bodies --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreatePipelineBody {
     pub name: String,
     pub description: Option<String>,
@@ -149,13 +150,13 @@ pub struct CreatePipelineBody {
     pub pipeline_type: Option<PipelineType>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdatePipelineBody {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct TriggerPipelineBody {
     pub params: Option<serde_json::Value>,
 }
@@ -163,7 +164,7 @@ pub struct TriggerPipelineBody {
 // -- Handlers --
 
 /// GET /pipelines
-#[handler]
+#[endpoint]
 pub async fn list_pipelines(depot: &mut Depot) -> Result<Json<Vec<PipelineDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let pipelines = state.pipeline_repo.list_all().await?;
@@ -171,12 +172,11 @@ pub async fn list_pipelines(depot: &mut Depot) -> Result<Json<Vec<PipelineDto>>,
 }
 
 /// POST /pipelines
-#[handler]
+#[endpoint(request_body = CreatePipelineBody)]
 pub async fn create_pipeline(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<PipelineDto>, ApiError> {
+) -> Result<Created<PipelineDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreatePipelineBody = parse_body(req).await?;
 
@@ -189,12 +189,11 @@ pub async fn create_pipeline(
         })
         .await?;
 
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(PipelineDto::from(pipeline)))
+    Ok(Created(PipelineDto::from(pipeline)))
 }
 
 /// GET /pipelines/{id}
-#[handler]
+#[endpoint]
 pub async fn get_pipeline(
     req: &mut Request,
     depot: &mut Depot,
@@ -212,7 +211,7 @@ pub async fn get_pipeline(
 }
 
 /// PATCH /pipelines/{id}
-#[handler]
+#[endpoint(request_body = UpdatePipelineBody)]
 pub async fn update_pipeline(
     req: &mut Request,
     depot: &mut Depot,
@@ -248,12 +247,8 @@ pub async fn update_pipeline(
 }
 
 /// DELETE /pipelines/{id}
-#[handler]
-pub async fn delete_pipeline(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_pipeline(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
 
@@ -268,12 +263,11 @@ pub async fn delete_pipeline(
     // Remove from registry if it was enabled.
     state.refresh_pipelines().await?;
 
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// POST /pipelines/{id}/enable
-#[handler]
+#[endpoint]
 pub async fn enable_pipeline(
     req: &mut Request,
     depot: &mut Depot,
@@ -283,7 +277,7 @@ pub async fn enable_pipeline(
 }
 
 /// POST /pipelines/{id}/disable
-#[handler]
+#[endpoint]
 pub async fn disable_pipeline(
     req: &mut Request,
     depot: &mut Depot,
@@ -293,7 +287,7 @@ pub async fn disable_pipeline(
 }
 
 /// Body returned instead of the pipeline when enabling is refused.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 struct EnableBlockedDto {
     error: &'static str,
     issues: Vec<ValidationIssueDto>,
@@ -336,12 +330,11 @@ async fn set_enabled(
 }
 
 /// POST /pipelines/{id}/trigger
-#[handler]
+#[endpoint(request_body = TriggerPipelineBody)]
 pub async fn trigger_pipeline(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+) -> Result<AcceptedEmpty, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     let body: TriggerPipelineBody = parse_body(req).await?;
@@ -351,12 +344,11 @@ pub async fn trigger_pipeline(
         .fire_manual(id, body.params)
         .map_err(ApiError::from)?;
 
-    res.status_code(StatusCode::ACCEPTED);
-    Ok(())
+    Ok(AcceptedEmpty)
 }
 
 /// GET /pipelines/{id}/validation
-#[handler]
+#[endpoint]
 pub async fn get_pipeline_validation(
     req: &mut Request,
     depot: &mut Depot,
@@ -379,7 +371,9 @@ pub async fn get_pipeline_validation(
 }
 
 /// GET /pipelines/{id}/runs
-#[handler]
+#[endpoint(parameters(
+    ("limit" = Option<u32>, Query, description = "Most runs to return, 1 to 200 (default 50)."),
+))]
 pub async fn list_runs(
     req: &mut Request,
     depot: &mut Depot,
@@ -397,7 +391,7 @@ pub async fn list_runs(
 }
 
 /// GET /pipelines/{id}/runs/{run_id}
-#[handler]
+#[endpoint]
 pub async fn get_run(
     req: &mut Request,
     depot: &mut Depot,

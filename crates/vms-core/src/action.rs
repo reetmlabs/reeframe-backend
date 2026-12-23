@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 /// Order in which clips are sorted when merging.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClipOrder {
     /// Oldest clip first.
@@ -44,6 +45,7 @@ pub enum ClipOrder {
 
 /// Strategy for filling time gaps between concatenated clips.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GapFill {
     /// Insert black frames for the duration of the gap.
@@ -60,6 +62,7 @@ pub enum GapFill {
 /// and audit traces. Video is already entropy-coded by its codec, so these
 /// algorithms do not shrink it; use `transcode` (H.265 / AV1) instead.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CompressionAlgorithm {
     /// Zstandard: best ratio/speed trade-off and the recommended default.
@@ -76,6 +79,7 @@ pub enum CompressionAlgorithm {
 /// etc.) that cannot be fully trusted, or for forensic evidence export where
 /// only the recipient holds the decryption key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionAlgorithm {
     /// AES-256 in Galois/Counter Mode (authenticated encryption).
@@ -84,6 +88,7 @@ pub enum EncryptionAlgorithm {
 
 /// Where the watermark text is rendered on the frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WatermarkPosition {
     /// Top-left corner.
@@ -100,6 +105,7 @@ pub enum WatermarkPosition {
 
 /// Output format for the `render_notification` action.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationFormat {
     /// Plain text.
@@ -117,6 +123,7 @@ pub enum NotificationFormat {
 /// Serialized with a `mode` tag to allow the three movement modes to share the
 /// same JSON envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PtzCommand {
     /// Move the camera to a preset position stored in the camera's firmware.
@@ -158,6 +165,7 @@ pub enum PtzCommand {
 /// resolution using GStreamer. Use this action, rather than `compress`, to
 /// reduce video file size. [`crate::video_encoding::check_transcode`] checks it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct TranscodeConfig {
     /// Target codec: `"h264"` or `"av1"`.
     pub codec: String,
@@ -192,6 +200,7 @@ pub const RING_BUFFER_EVICTION_SAFETY_SECS: u32 = 5;
 /// Cuts a time-bounded segment from the camera's ring-buffer centred on the
 /// event timestamp.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct ExtractClipConfig {
     /// Seconds of footage to include *before* the event timestamp.
     pub pre_event_secs: u32,
@@ -209,6 +218,7 @@ pub struct ExtractClipConfig {
 ///
 /// Captures a single still frame from a camera.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct SnapshotConfig {
     /// Image format (e.g. `"jpeg"`, `"png"`).
     pub format: String,
@@ -224,6 +234,7 @@ pub struct SnapshotConfig {
 ///
 /// Concatenates multiple clip artifacts from parent nodes into a single file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct MergeClipsConfig {
     /// Sort order applied to the input clips before concatenation.
     pub order: ClipOrder,
@@ -243,6 +254,7 @@ pub struct MergeClipsConfig {
 /// non-video artifacts (JSON, CSV, logs).  See [`CompressionAlgorithm`] for
 /// why this action should not be applied to video files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct CompressConfig {
     /// Compression algorithm to apply.
     pub algorithm: CompressionAlgorithm,
@@ -264,6 +276,7 @@ pub struct CompressConfig {
 /// The clip lands on S3 already encrypted, so a bucket breach does not expose
 /// footage without the key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct EncryptConfig {
     /// Encryption algorithm to use.
     pub algorithm: EncryptionAlgorithm,
@@ -279,6 +292,7 @@ pub struct EncryptConfig {
 ///
 /// Burns a text watermark onto every frame of a video or onto an image.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct WatermarkConfig {
     /// minijinja template evaluated at run-time with [`TriggerContext`] in scope.
     ///
@@ -305,6 +319,7 @@ pub struct WatermarkConfig {
 ///
 /// [`NodeOutput::text`]: crate::node::NodeOutput::text
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct RenderNotificationConfig {
     /// minijinja template rendered with [`TriggerContext`] variables in scope.
     ///
@@ -320,6 +335,7 @@ pub struct RenderNotificationConfig {
 /// Pauses the pipeline branch for a fixed duration.  Useful for rate-limiting
 /// or implementing a "wait N seconds before sending" pattern.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct DelayConfig {
     /// Number of seconds to sleep before the next node executes.
     pub duration_secs: u64,
@@ -327,6 +343,7 @@ pub struct DelayConfig {
 
 /// Configuration for the `ptz_move` action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct PtzMoveConfig {
     /// Target camera.  `None` inherits `camera_id` from the [`TriggerContext`].
     ///
@@ -338,6 +355,7 @@ pub struct PtzMoveConfig {
 
 /// Configuration for the `start_recording` action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct StartRecordingConfig {
     /// Target camera.  `None` inherits `camera_id` from the [`TriggerContext`].
     ///
@@ -352,6 +370,7 @@ pub struct StartRecordingConfig {
 
 /// Configuration for the `stop_recording` action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct StopRecordingConfig {
     /// Target camera.  `None` inherits `camera_id` from the [`TriggerContext`].
     ///
@@ -363,6 +382,7 @@ pub struct StopRecordingConfig {
 ///
 /// Switches a camera to a different streaming quality profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct SetStreamQualityConfig {
     /// Target camera.  `None` inherits `camera_id` from the [`TriggerContext`].
     ///
@@ -376,6 +396,7 @@ pub struct SetStreamQualityConfig {
 ///
 /// Pulses an alarm output relay on a camera or NVR for a fixed duration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct TriggerAlarmOutputConfig {
     /// Identifier of the alarm output channel on the camera or NVR.
     pub output_id: String,
@@ -400,6 +421,7 @@ pub struct TriggerAlarmOutputConfig {
 /// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(tag = "action_type", rename_all = "snake_case")]
 pub enum ActionConfig {
     /// Re-encode media to a different codec / bitrate / resolution.
@@ -472,6 +494,7 @@ impl ActionConfig {
 ///
 /// [`TriggerContext`]: crate::trigger::TriggerContext
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct TransportConfig {
     /// minijinja template for the remote directory path.
     ///

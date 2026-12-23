@@ -5,13 +5,13 @@ This product includes software developed as part of the Reeframe project
 (https://github.com/reetmlabs/reeframe-backend).
 
 The .deb packages and the Docker image include the reeflow SDK library
-(libreeflow, under the reeflow SDK licence) and the libraries it loads beside
+(libreeflow, under the reeflow SDK license) and the libraries it loads beside
 it, as unmodified shared libraries: FFmpeg (https://ffmpeg.org), under the
 GNU Lesser General Public License version 2.1 or later, with Opus
-(BSD-3-Clause), SVT-AV1 (BSD-3-Clause-Clear, with the AOM patent licence) and
+(BSD-3-Clause), SVT-AV1 (BSD-3-Clause-Clear, with the AOM patent license) and
 libva (MIT). FFmpeg's NVENC encoder is built with NVIDIA's nv-codec-headers
 (MIT); NVIDIA's driver libraries are loaded at run time and not included.
-Their licence texts and notices are in
+Their license texts and notices are in
 /usr/share/doc/reeframe-backend/reeflow, and the sources of the LGPL
 libraries as built, with the build script and options, are attached to each
 release.

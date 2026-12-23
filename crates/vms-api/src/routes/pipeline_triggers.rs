@@ -17,12 +17,13 @@ use vms_db::repos::pipeline::{CreateTrigger, UpdateTrigger};
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- Request bodies --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateTriggerBody {
     pub config: TriggerConfig,
     pub source_id: Option<Uuid>,
@@ -38,7 +39,7 @@ fn default_enabled() -> bool {
 /// All fields are optional; only supplied fields are updated. `config` may
 /// change a trigger's parameters but not its variant; see [`UpdateTrigger`]'s
 /// doc comment.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateTriggerBody {
     pub config: Option<TriggerConfig>,
     pub source_id: Option<Uuid>,
@@ -49,12 +50,11 @@ pub struct UpdateTriggerBody {
 // -- Handlers --
 
 /// POST /pipelines/{id}/triggers
-#[handler]
+#[endpoint(request_body = CreateTriggerBody)]
 pub async fn create_trigger(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<PipelineTrigger>, ApiError> {
+) -> Result<Created<PipelineTrigger>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let pipeline_id = parse_id(req)?;
     let body: CreateTriggerBody = parse_body(req).await?;
@@ -73,12 +73,11 @@ pub async fn create_trigger(
         .await?;
 
     state.refresh_pipelines().await?;
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(trigger))
+    Ok(Created(trigger))
 }
 
 /// GET /pipelines/{id}/triggers
-#[handler]
+#[endpoint]
 pub async fn list_triggers(
     req: &mut Request,
     depot: &mut Depot,
@@ -90,7 +89,7 @@ pub async fn list_triggers(
 }
 
 /// GET /pipelines/{id}/triggers/{trigger_id}
-#[handler]
+#[endpoint]
 pub async fn get_trigger(
     req: &mut Request,
     depot: &mut Depot,
@@ -109,7 +108,7 @@ pub async fn get_trigger(
 }
 
 /// PATCH /pipelines/{id}/triggers/{trigger_id}
-#[handler]
+#[endpoint(request_body = UpdateTriggerBody)]
 pub async fn update_trigger(
     req: &mut Request,
     depot: &mut Depot,
@@ -138,20 +137,15 @@ pub async fn update_trigger(
 }
 
 /// DELETE /pipelines/{id}/triggers/{trigger_id}
-#[handler]
-pub async fn delete_trigger(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_trigger(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (pipeline_id, trigger_id) = parse_pipeline_and_trigger_id(req)?;
 
     require_trigger_in_pipeline(state, pipeline_id, trigger_id).await?;
     state.pipeline_repo.delete_trigger(trigger_id).await?;
     state.refresh_pipelines().await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Helpers --

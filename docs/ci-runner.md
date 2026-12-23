@@ -1,6 +1,6 @@
 # CI
 
-The jobs of `.github/workflows/ci.yml` (fmt, clippy and the licence check,
+The jobs of `.github/workflows/ci.yml` (fmt, clippy and the license check,
 and the tests) and of `.github/workflows/release.yml` run on GitHub-hosted
 runners only: `ubuntu-24.04`, and Debian 12 containers on it for the release
 build and the package tests.

@@ -9,13 +9,14 @@ use vms_media::{MotionMode, StreamQuality};
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- Response DTO --
 
 /// Camera as returned by the API. `password_enc` is never exposed.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct CameraDto {
     pub id: Uuid,
     pub name: String,
@@ -106,7 +107,7 @@ impl CameraDto {
 
 // -- Request bodies --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateCameraBody {
     pub name: String,
     pub description: Option<String>,
@@ -128,7 +129,7 @@ pub struct CreateCameraBody {
 
 /// All fields are optional; only supplied fields are updated.
 /// Clearing a nullable field to `null` is not supported; omit a field to leave it unchanged.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateCameraBody {
     pub name: Option<String>,
     pub description: Option<String>,
@@ -175,7 +176,7 @@ fn resolve_camera_urls(camera: &camera::Model, password: Option<&str>) -> (Strin
 // -- Handlers --
 
 /// GET /cameras
-#[handler]
+#[endpoint]
 pub async fn list_cameras(depot: &mut Depot) -> Result<Json<Vec<CameraDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let cameras = state.camera_repo.list().await?;
@@ -201,12 +202,11 @@ pub async fn list_cameras(depot: &mut Depot) -> Result<Json<Vec<CameraDto>>, Api
 }
 
 /// POST /cameras
-#[handler]
+#[endpoint(request_body = CreateCameraBody)]
 pub async fn create_camera(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<CameraDto>, ApiError> {
+) -> Result<Created<CameraDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateCameraBody = parse_body(req).await?;
 
@@ -246,9 +246,8 @@ pub async fn create_camera(
         .media_manager
         .set_thumbnails_enabled(camera.id, camera.thumbnails_enabled)
         .await;
-    res.status_code(StatusCode::CREATED);
     let effective_motion_mode = state.media_manager.effective_motion_mode(camera.id);
-    Ok(Json(CameraDto::from_model(
+    Ok(Created(CameraDto::from_model(
         camera,
         false,
         false,
@@ -259,7 +258,7 @@ pub async fn create_camera(
 }
 
 /// GET /cameras/{id}
-#[handler]
+#[endpoint]
 pub async fn get_camera(req: &mut Request, depot: &mut Depot) -> Result<Json<CameraDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
@@ -283,7 +282,7 @@ pub async fn get_camera(req: &mut Request, depot: &mut Depot) -> Result<Json<Cam
 }
 
 /// PATCH /cameras/{id}
-#[handler]
+#[endpoint(request_body = UpdateCameraBody)]
 pub async fn update_camera(
     req: &mut Request,
     depot: &mut Depot,
@@ -361,12 +360,8 @@ pub async fn update_camera(
 }
 
 /// DELETE /cameras/{id}
-#[handler]
-pub async fn delete_camera(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_camera(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
 
@@ -375,15 +370,14 @@ pub async fn delete_camera(
     }
 
     state.camera_repo.delete(id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// POST /cameras/{id}/recording/start
 ///
 /// Starts recording, bringing the camera's live pipeline up first if it isn't
 /// running. No separate "go live" call is needed.
-#[handler]
+#[endpoint]
 pub async fn start_recording(
     req: &mut Request,
     depot: &mut Depot,
@@ -420,12 +414,8 @@ pub async fn start_recording(
 /// Detaches only the recording branch. The live pipeline and any active restream
 /// or motion detection keep running. Use `DELETE /cameras/{id}` or stop the
 /// restream separately to tear down live view.
-#[handler]
-pub async fn stop_recording(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn stop_recording(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
 
@@ -434,8 +424,7 @@ pub async fn stop_recording(
     state.camera_repo.set_desired_recording(id, false).await?;
 
     state.media_manager.stop_recording(id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// Parse the optional `?quality=main|sub` query parameter.
@@ -490,7 +479,9 @@ pub fn live_view_quality(
 /// Does not start recording (see `POST /cameras/{id}/recording/start`).
 /// Probes the codec on first use, assuming main and sub share one encoding,
 /// then registers the mount.
-#[handler]
+#[endpoint(parameters(
+    ("quality" = Option<String>, Query, description = "main or sub; the camera's live view stream when left out."),
+))]
 pub async fn start_restream(
     req: &mut Request,
     depot: &mut Depot,
@@ -542,12 +533,10 @@ pub async fn start_restream(
 }
 
 /// POST /cameras/{id}/restream/stop?quality=main|sub
-#[handler]
-pub async fn stop_restream(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint(parameters(
+    ("quality" = Option<String>, Query, description = "main or sub."),
+))]
+pub async fn stop_restream(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     let requested = parse_stream_quality(req)?;
@@ -558,8 +547,7 @@ pub async fn stop_restream(
         .ok_or_else(|| ApiError::not_found(format!("camera {id} not found")))?;
     let quality = live_view_quality(&camera, requested);
     state.media_manager.stop_restream(id, quality).await;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 /// which external source adapters so the Resource Manager can start/stop them
 /// using the Minimum Activation Principle.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "pipeline_source_refs")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]

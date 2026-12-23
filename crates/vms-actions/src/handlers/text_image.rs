@@ -3,7 +3,7 @@
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 
-/// DejaVu Sans; its licence is in `assets/DejaVuSans-LICENSE.txt`.
+/// DejaVu Sans; its license is in `assets/DejaVuSans-LICENSE.txt`.
 static FONT: &[u8] = include_bytes!("../../assets/DejaVuSans.ttf");
 
 /// An RGBA image, `width * height * 4` bytes, not premultiplied.

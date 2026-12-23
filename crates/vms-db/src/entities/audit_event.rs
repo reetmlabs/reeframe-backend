@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 /// One entry of the activity log: who did what, when, from where, and how it
 /// ended. `detail` never holds passwords, tokens or secrets.
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[sea_orm(table_name = "audit_events")]
 pub struct Model {
     #[sea_orm(primary_key)]

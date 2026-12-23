@@ -22,6 +22,7 @@ pub mod action;
 pub mod audit;
 pub mod error;
 pub mod event;
+pub mod license;
 pub mod net;
 pub mod node;
 pub mod pipeline;
@@ -32,6 +33,7 @@ pub mod recording_event;
 pub mod resource;
 pub mod settings;
 pub mod source;
+pub mod system_event;
 pub mod trigger;
 pub mod video_encoding;
 

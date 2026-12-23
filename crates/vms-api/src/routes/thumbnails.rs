@@ -17,7 +17,7 @@ use crate::{
 
 // -- Response DTO --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ThumbnailDto {
     pub timestamp: DateTime<Utc>,
     pub url: String,
@@ -29,7 +29,7 @@ pub struct ThumbnailDto {
 ///
 /// Thumbnails within that chunk's `[start_time, end_time)`. For a chunk still
 /// being written, the end is now.
-#[handler]
+#[endpoint]
 pub async fn list_thumbnails(
     req: &mut Request,
     depot: &mut Depot,
@@ -70,7 +70,7 @@ pub async fn list_thumbnails(
 ///
 /// Serves one thumbnail JPEG off disk. `filename` is validated as
 /// `{digits}.jpg` before touching the filesystem.
-#[handler]
+#[endpoint]
 pub async fn get_thumbnail(
     req: &mut Request,
     depot: &mut Depot,

@@ -11,19 +11,20 @@ use vms_media::{resolve_recording_file, ExportChunk};
 
 use crate::{
     error::{parse_id, ApiError},
+    reply::Accepted,
     state::AppState,
 };
 
 // -- Request / response types --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateExportBody {
     pub camera_id: Uuid,
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct ExportJobDto {
     pub id: Uuid,
     pub camera_id: Uuid,
@@ -62,12 +63,11 @@ impl From<export_job::Model> for ExportJobDto {
 /// `vms_media::export_range`); middle chunks are used in full. The job runs in
 /// the background: this returns `202` with a job id and the caller polls
 /// `GET /export-jobs/{id}` for progress.
-#[handler]
+#[endpoint(request_body = CreateExportBody)]
 pub async fn create_export(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<ExportJobDto>, ApiError> {
+) -> Result<Accepted<ExportJobDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateExportBody = crate::error::parse_body(req).await?;
 
@@ -92,12 +92,11 @@ pub async fn create_export(
 
     spawn_export_job(state.clone(), job.id, body.camera_id, body.from, body.to);
 
-    res.status_code(StatusCode::ACCEPTED);
-    Ok(Json(ExportJobDto::from(job)))
+    Ok(Accepted(ExportJobDto::from(job)))
 }
 
 /// GET /export-jobs/{id}
-#[handler]
+#[endpoint]
 pub async fn get_export_job(
     req: &mut Request,
     depot: &mut Depot,
@@ -109,7 +108,7 @@ pub async fn get_export_job(
 }
 
 /// GET /export-jobs/{id}/download
-#[handler]
+#[endpoint]
 pub async fn download_export(
     req: &mut Request,
     depot: &mut Depot,

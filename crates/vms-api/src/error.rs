@@ -133,6 +133,25 @@ impl Writer for ApiError {
     }
 }
 
+/// Every endpoint that can fail lists the shared error responses, which
+/// [`crate::openapi`] defines once under `components/responses`.
+impl salvo::oapi::EndpointOutRegister for ApiError {
+    fn register(_components: &mut salvo::oapi::Components, operation: &mut salvo::oapi::Operation) {
+        for (status, name) in [
+            ("400", "BadRequest"),
+            ("401", "Unauthorized"),
+            ("403", "ForbiddenOrPro"),
+            ("404", "NotFound"),
+            ("409", "Conflict"),
+            ("500", "Internal"),
+        ] {
+            operation
+                .responses
+                .insert(status, salvo::oapi::Ref::from_response_name(name));
+        }
+    }
+}
+
 impl From<VmsError> for ApiError {
     fn from(e: VmsError) -> Self {
         match e {

@@ -134,7 +134,7 @@ The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe
 
 The `.tar.gz` archives are for manual installs. Their `README.txt` puts the binary in `/usr/local/bin` and the unit in `/etc/systemd/system`, and the unit in the archive runs the binary from there.
 
-Both packages run cameras on the reeflow SDK, which decodes and encodes video with its own FFmpeg, built under the LGPL 2.1 or later without GPL or nonfree parts, with Opus, SVT-AV1 (AV1 encoding) and libva (H.264 encoding on Intel and AMD GPUs), in `/usr/lib/reeframe/reeflow`. The licences and notices are in `/usr/share/doc/reeframe-backend/reeflow`, and each release has the sources of the LGPL libraries as built. The packages need no GStreamer, and are built for amd64 only, like the SDK. The Docker image is based on Ubuntu 24.04 for the same glibc reason.
+Both packages run cameras on the reeflow SDK, which decodes and encodes video with its own FFmpeg, built under the LGPL 2.1 or later without GPL or nonfree parts, with Opus, SVT-AV1 (AV1 encoding) and libva (H.264 encoding on Intel and AMD GPUs), in `/usr/lib/reeframe/reeflow`. The licenses and notices are in `/usr/share/doc/reeframe-backend/reeflow`, and each release has the sources of the LGPL libraries as built. The packages need no GStreamer, and are built for amd64 only, like the SDK. The Docker image is based on Ubuntu 24.04 for the same glibc reason.
 
 H.264 encoding (`transcode`, and `watermark` and `merge_clips` when available) runs on the GPU when one has an H.264 encoder: VA-API through the host's libva driver (such as `intel-media-va-driver` or `mesa-va-drivers`), then NVENC with NVIDIA's driver 530.41 or newer. Otherwise it uses Cisco's OpenH264, which Reeframe never ships: the `.deb` downloads it from Cisco while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256. Run that script again any time; without a GPU encoder or OpenH264, `watermark` and `merge_clips` write AV1. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
@@ -175,7 +175,9 @@ Everything else has a default: the database (SQLite unless you point it at MySQL
 | Operator | live view, playback, export, acknowledge events, move PTZ cameras, run pipelines and read system health; no user or system administration |
 | Viewer | live view and playback only |
 
-Every endpoint checks the role and answers `403` when it isn't allowed. The activity log records who did what, when and from where (sign-ins, user, camera, recording, pipeline and settings changes, exports and more) for 90 days; Admins and Auditors read it with `GET /audit/events`. `GET /auth/me` lists the caller's permissions, and [docs/openapi.yaml](docs/openapi.yaml) has the full table and the error shapes, including the `pro_required` error a Pro feature answers with on Community.
+Every endpoint checks the role and answers `403` when it isn't allowed. The activity log records who did what, when and from where (sign-ins, user, camera, recording, pipeline and settings changes, exports and more) for 90 days; Admins and Auditors read it with `GET /audit/events`. `GET /auth/me` lists the caller's permissions.
+
+[docs/openapi.yaml](docs/openapi.yaml) describes the whole API: every endpoint with the permission it needs, its parameters, bodies and responses, the roles table, and the error shapes, including the `pro_required` error a Pro feature answers with on Community. It is generated from the code, and a test fails when it is out of date; after changing an endpoint, refresh it with `UPDATE_OPENAPI=1 cargo test -p vms-api --lib openapi`.
 
 ## Security
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Downloads Cisco's OpenH264 binary to this machine, which turns on H.264
-# encoding in Reeframe. Cisco's patent licence covers the binary only when it
+# encoding in Reeframe. Cisco's patent license covers the binary only when it
 # comes from Cisco, so Reeframe never ships it. The file is checked against
 # Cisco's published SHA-256 before it is put in place.
 #

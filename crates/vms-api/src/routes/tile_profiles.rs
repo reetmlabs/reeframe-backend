@@ -15,12 +15,13 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, parse_id, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 // -- Response DTOs --
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct TileProfileDto {
     pub id: Uuid,
     pub name: String,
@@ -43,7 +44,7 @@ impl From<tile_profile::Model> for TileProfileDto {
 
 /// `col`/`row` on the wire. The internal `grid_col`/`grid_row` names avoid a
 /// SeaORM macro collision; see `entities::tile_formation`.
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct TileFormationDto {
     pub id: Uuid,
     pub profile_id: Uuid,
@@ -66,7 +67,7 @@ impl From<tile_formation::Model> for TileFormationDto {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct TileCameraBindingDto {
     pub profile_id: Uuid,
     pub tile_id: Uuid,
@@ -87,7 +88,7 @@ impl From<tile_camera_binding::Model> for TileCameraBindingDto {
 
 // -- Request bodies --
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateTileProfileBody {
     pub name: String,
     pub site_id: Uuid,
@@ -95,17 +96,17 @@ pub struct CreateTileProfileBody {
 
 /// Rename only, matching the frontend's `renameTileProfile`. A profile has no
 /// other mutable fields apart from its formations, bindings and assignments.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateTileProfileBody {
     pub name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct AssignSiteBody {
     pub site_id: Uuid,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct CreateTileFormationBody {
     pub col: i32,
     pub row: i32,
@@ -114,7 +115,7 @@ pub struct CreateTileFormationBody {
 }
 
 /// All fields are optional; only supplied fields are updated.
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateTileFormationBody {
     pub col: Option<i32>,
     pub row: Option<i32>,
@@ -122,7 +123,7 @@ pub struct UpdateTileFormationBody {
     pub row_span: Option<i32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct SetBindingBody {
     pub camera_id: Uuid,
 }
@@ -130,7 +131,9 @@ pub struct SetBindingBody {
 // -- Handlers: profiles --
 
 /// GET /tile-profiles?site_id=<uuid>
-#[handler]
+#[endpoint(parameters(
+    ("site_id" = String, Query, description = "The site whose profiles to list."),
+))]
 pub async fn list_profiles(
     req: &mut Request,
     depot: &mut Depot,
@@ -147,12 +150,11 @@ pub async fn list_profiles(
 }
 
 /// POST /tile-profiles
-#[handler]
+#[endpoint(request_body = CreateTileProfileBody)]
 pub async fn create_profile(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<TileProfileDto>, ApiError> {
+) -> Result<Created<TileProfileDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateTileProfileBody = parse_body(req).await?;
 
@@ -164,12 +166,11 @@ pub async fn create_profile(
         })
         .await?;
 
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(profile.into()))
+    Ok(Created(profile.into()))
 }
 
 /// GET /tile-profiles/{id}
-#[handler]
+#[endpoint]
 pub async fn get_profile(
     req: &mut Request,
     depot: &mut Depot,
@@ -185,7 +186,7 @@ pub async fn get_profile(
 }
 
 /// PATCH /tile-profiles/{id}
-#[handler]
+#[endpoint(request_body = UpdateTileProfileBody)]
 pub async fn rename_profile(
     req: &mut Request,
     depot: &mut Depot,
@@ -201,29 +202,20 @@ pub async fn rename_profile(
 ///
 /// Cascades to this profile's formations, camera bindings, and site
 /// assignments.
-#[handler]
-pub async fn delete_profile(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_profile(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     state.tile_layout_repo.delete_profile(id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 /// POST /tile-profiles/{id}/site-assignments
 ///
 /// Idempotent, matching the frontend's `assignProfileToSite`. Neither side has
 /// an "unassign" operation.
-#[handler]
-pub async fn assign_to_site(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint(request_body = AssignSiteBody)]
+pub async fn assign_to_site(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     let body: AssignSiteBody = parse_body(req).await?;
@@ -231,14 +223,13 @@ pub async fn assign_to_site(
         .tile_layout_repo
         .assign_profile_to_site(id, body.site_id)
         .await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Handlers: tiles (formations) --
 
 /// GET /tile-profiles/{id}/tiles
-#[handler]
+#[endpoint]
 pub async fn list_tiles(
     req: &mut Request,
     depot: &mut Depot,
@@ -252,12 +243,11 @@ pub async fn list_tiles(
 }
 
 /// POST /tile-profiles/{id}/tiles
-#[handler]
+#[endpoint(request_body = CreateTileFormationBody)]
 pub async fn create_tile(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<Json<TileFormationDto>, ApiError> {
+) -> Result<Created<TileFormationDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let profile_id = parse_id(req)?;
     let body: CreateTileFormationBody = parse_body(req).await?;
@@ -275,12 +265,11 @@ pub async fn create_tile(
         )
         .await?;
 
-    res.status_code(StatusCode::CREATED);
-    Ok(Json(tile.into()))
+    Ok(Created(tile.into()))
 }
 
 /// GET /tile-profiles/{id}/tiles/{tile_id}
-#[handler]
+#[endpoint]
 pub async fn get_tile(
     req: &mut Request,
     depot: &mut Depot,
@@ -292,7 +281,7 @@ pub async fn get_tile(
 }
 
 /// PATCH /tile-profiles/{id}/tiles/{tile_id}
-#[handler]
+#[endpoint(request_body = UpdateTileFormationBody)]
 pub async fn update_tile(
     req: &mut Request,
     depot: &mut Depot,
@@ -323,24 +312,21 @@ pub async fn update_tile(
 /// DELETE /tile-profiles/{id}/tiles/{tile_id}
 ///
 /// Cascades to any camera bindings for this tile.
-#[handler]
-pub async fn delete_tile(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint]
+pub async fn delete_tile(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (profile_id, tile_id) = parse_profile_and_tile_id(req)?;
     require_tile_in_profile(state, profile_id, tile_id).await?;
     state.tile_layout_repo.delete_formation(tile_id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Handlers: camera bindings --
 
 /// GET /tile-profiles/{id}/bindings?site_id=<uuid>
-#[handler]
+#[endpoint(parameters(
+    ("site_id" = String, Query, description = "The site whose bindings to list."),
+))]
 pub async fn list_bindings(
     req: &mut Request,
     depot: &mut Depot,
@@ -363,7 +349,7 @@ pub async fn list_bindings(
 /// PUT /tile-profiles/{id}/tiles/{tile_id}/bindings/{site_id}
 ///
 /// Upsert, matching the frontend's `upsertTileCameraBinding`.
-#[handler]
+#[endpoint(request_body = SetBindingBody)]
 pub async fn set_binding(
     req: &mut Request,
     depot: &mut Depot,
@@ -383,20 +369,17 @@ pub async fn set_binding(
 /// DELETE /tile-profiles/{id}/tiles/{tile_id}/bindings/{site_id}
 ///
 /// Clears the binding. A missing row means "unassigned".
-#[handler]
-pub async fn clear_binding(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint(parameters(
+    ("site_id" = String, Query, description = "The site of the binding."),
+))]
+pub async fn clear_binding(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let (profile_id, tile_id, site_id) = parse_binding_path(req)?;
     state
         .tile_layout_repo
         .clear_binding(profile_id, tile_id, site_id)
         .await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 // -- Helpers --

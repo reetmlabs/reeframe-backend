@@ -74,6 +74,11 @@ pub struct AppState {
     /// Reverse proxies whose `Forwarded` and `X-Forwarded-For` headers name
     /// the client; empty unless `api.trusted_proxies` is set.
     pub trusted_proxies: Arc<vms_core::net::TrustedProxies>,
+    /// Health is `degraded` below this percentage of free recording disk
+    /// (`events.disk_low_percent`).
+    pub disk_low_percent: f64,
+    /// The edition and license; Community's `CommunityLicense` in this build.
+    pub license: Arc<dyn vms_core::license::License>,
     pub api_key_repo: ApiKeyRepo,
     pub auth_provider: LocalJwtAuthProvider,
     /// `None` unless `[auth] mode = "oidc"`; set once at boot. `AuthMiddleware`

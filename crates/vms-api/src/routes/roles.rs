@@ -7,11 +7,12 @@ use vms_core::rbac::{Role, RoleInfo, RoleRequest};
 
 use crate::{
     error::{parse_body, ApiError},
+    reply::{Created, NoContent},
     state::AppState,
 };
 
 /// GET /roles: the fixed roles, then any custom ones.
-#[handler]
+#[endpoint]
 pub async fn list_roles(depot: &mut Depot) -> Result<Json<Vec<RoleInfo>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let mut roles: Vec<RoleInfo> = Role::ALL.into_iter().map(Role::info).collect();
@@ -20,7 +21,7 @@ pub async fn list_roles(depot: &mut Depot) -> Result<Json<Vec<RoleInfo>>, ApiErr
 }
 
 /// GET /roles/{id}
-#[handler]
+#[endpoint(parameters(("id" = String, Path, description = "A role id: admin, auditor, operator, viewer, or a custom role's id.")))]
 pub async fn get_role(req: &mut Request, depot: &mut Depot) -> Result<Json<RoleInfo>, ApiError> {
     let id = role_id(req)?;
     if let Some(role) = Role::parse(&id) {
@@ -38,23 +39,20 @@ pub async fn get_role(req: &mut Request, depot: &mut Depot) -> Result<Json<RoleI
 }
 
 /// POST /roles
-#[handler]
+#[endpoint(request_body = RoleRequest)]
 pub async fn create_role(
     req: &mut Request,
     depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+) -> Result<Created<RoleInfo>, ApiError> {
     let body: RoleRequest = parse_body(req).await?;
     check(&body)?;
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let role = state.custom_roles.create(body).await?;
-    res.status_code(StatusCode::CREATED);
-    res.render(Json(role));
-    Ok(())
+    Ok(Created(role))
 }
 
 /// PATCH /roles/{id}
-#[handler]
+#[endpoint(request_body = RoleRequest, parameters(("id" = String, Path, description = "A role id: admin, auditor, operator, viewer, or a custom role's id.")))]
 pub async fn update_role(req: &mut Request, depot: &mut Depot) -> Result<Json<RoleInfo>, ApiError> {
     let id = changeable_id(req)?;
     let body: RoleRequest = parse_body(req).await?;
@@ -64,17 +62,12 @@ pub async fn update_role(req: &mut Request, depot: &mut Depot) -> Result<Json<Ro
 }
 
 /// DELETE /roles/{id}
-#[handler]
-pub async fn delete_role(
-    req: &mut Request,
-    depot: &mut Depot,
-    res: &mut Response,
-) -> Result<(), ApiError> {
+#[endpoint(parameters(("id" = String, Path, description = "A role id: admin, auditor, operator, viewer, or a custom role's id.")))]
+pub async fn delete_role(req: &mut Request, depot: &mut Depot) -> Result<NoContent, ApiError> {
     let id = changeable_id(req)?;
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     state.custom_roles.delete(&id).await?;
-    res.status_code(StatusCode::NO_CONTENT);
-    Ok(())
+    Ok(NoContent)
 }
 
 fn role_id(req: &Request) -> Result<String, ApiError> {
