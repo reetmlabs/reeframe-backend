@@ -49,7 +49,7 @@ Generate each with `openssl rand -base64 32`.
 | `audit.retention_days` | `90` | Days the activity log keeps an entry, 1 to 90. Longer needs Reeframe Pro: the API answers `pro_required`, and a longer value in the config file is capped at 90 with a warning. Takes effect without a restart. |
 | `events.camera_offline_after_secs` | `30` | Seconds a camera's stream stays down before the `camera_offline` event, so a short drop raises nothing. `camera_online` follows when it is back. |
 | `events.disk_low_percent` | `5` | The `disk_low` event when the recording disk has less free space than this percentage, once per crossing; `disk_recovered` when it is 1 point over it again. The health endpoint reports `degraded` under it too. |
-| `events.licence_warning_days` | `14` | The `licence_expiring` event this many days before a Pro licence ends. Never on Community. |
+| `events.license_warning_days` | `14` | The `license_expiring` event this many days before a Pro license ends. Never on Community. |
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
 | `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
 | `api.bind` | `0.0.0.0:8080` | REST API address |

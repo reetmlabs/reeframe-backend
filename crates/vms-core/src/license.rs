@@ -1,5 +1,5 @@
 //! The edition the backend runs as. The Pro build supplies its own
-//! [`Licence`]; Community has no licence and no Pro features.
+//! [`License`]; Community has no license and no Pro features.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -15,16 +15,17 @@ pub enum Edition {
 /// What the running backend is licensed for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
-pub struct LicenceInfo {
+pub struct LicenseInfo {
     pub edition: Edition,
-    /// When the licence ends; `null` on Community or for a licence that
+    /// When the license ends; `null` on Community or for a license that
     /// doesn't expire.
     pub valid_until: Option<DateTime<Utc>>,
-    /// The Pro feature ids it unlocks, such as `audit.export`.
+    /// The Pro feature ids it unlocks, such as `audit.export`. Multi-site
+    /// limits belong to the Coordinator and are never listed here.
     pub features: Vec<String>,
 }
 
-impl LicenceInfo {
+impl LicenseInfo {
     pub fn community() -> Self {
         Self {
             edition: Edition::Community,
@@ -34,18 +35,18 @@ impl LicenceInfo {
     }
 }
 
-/// The source of the licence, read whenever it is needed so a renewed
-/// licence shows without a restart.
-pub trait Licence: Send + Sync {
-    fn info(&self) -> LicenceInfo;
+/// The source of the license, read whenever it is needed so a renewed
+/// license shows without a restart.
+pub trait License: Send + Sync {
+    fn info(&self) -> LicenseInfo;
 }
 
-/// Community: no licence.
-pub struct CommunityLicence;
+/// Community: no license.
+pub struct CommunityLicense;
 
-impl Licence for CommunityLicence {
-    fn info(&self) -> LicenceInfo {
-        LicenceInfo::community()
+impl License for CommunityLicense {
+    fn info(&self) -> LicenseInfo {
+        LicenseInfo::community()
     }
 }
 
@@ -54,9 +55,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn community_has_no_licence_and_no_features() {
+    fn community_has_no_license_and_no_features() {
         assert_eq!(
-            serde_json::to_value(CommunityLicence.info()).unwrap(),
+            serde_json::to_value(CommunityLicense.info()).unwrap(),
             serde_json::json!({"edition": "community", "valid_until": null, "features": []})
         );
     }

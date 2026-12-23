@@ -386,7 +386,7 @@ fn guarded_routes() -> Router {
                 .push(Router::with_path("config-file").post(settings::upload_config_file))
                 .push(Router::with_path("health").get(system::health))
                 .push(Router::with_path("logs").get(system::logs))
-                .push(Router::with_path("licence").get(system::licence)),
+                .push(Router::with_path("license").get(system::license)),
         )
         .push(
             Router::with_path("discovery").push(

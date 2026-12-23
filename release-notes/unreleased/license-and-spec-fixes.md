@@ -1,6 +1,6 @@
 ### What's new
 
-- `GET /system/licence` tells any signed-in user the edition (`community` or `pro`), when the licence ends (`valid_until`, `null` on Community) and the Pro features it unlocks (`features`, empty on Community).
+- `GET /system/license` tells any signed-in user the edition (`community` or `pro`), when the license ends (`valid_until`, `null` on Community) and the Pro features it unlocks (`features`, empty on Community).
 
 ### Changes
 

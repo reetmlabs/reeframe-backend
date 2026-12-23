@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use vms_core::licence::{Edition, LicenceInfo};
+use vms_core::license::{Edition, LicenseInfo};
 use vms_core::system_event::{Subject, SystemEvent, SystemEventKind};
 use vms_db::EventsRepo;
 use vms_media::CameraStatus;
@@ -22,8 +22,8 @@ pub struct SystemEventSettings {
     pub offline_after: Duration,
     /// `disk_low` below this share of free space on the recording disk.
     pub disk_low_percent: f64,
-    /// `licence_expiring` this many days before a Pro licence ends.
-    pub licence_warning_days: u32,
+    /// `license_expiring` this many days before a Pro license ends.
+    pub license_warning_days: u32,
 }
 
 impl Default for SystemEventSettings {
@@ -31,7 +31,7 @@ impl Default for SystemEventSettings {
         Self {
             offline_after: Duration::from_secs(30),
             disk_low_percent: 5.0,
-            licence_warning_days: 14,
+            license_warning_days: 14,
         }
     }
 }
@@ -52,8 +52,8 @@ pub struct SystemMonitor {
     settings: SystemEventSettings,
     offline: HashSet<Uuid>,
     disk_low: bool,
-    /// The licence end date a warning was raised for.
-    licence_warned: Option<DateTime<Utc>>,
+    /// The license end date a warning was raised for.
+    license_warned: Option<DateTime<Utc>>,
 }
 
 impl SystemMonitor {
@@ -62,15 +62,15 @@ impl SystemMonitor {
             settings,
             offline: HashSet::new(),
             disk_low: false,
-            licence_warned: None,
+            license_warned: None,
         }
     }
 
-    /// Carries a low disk or a licence warning over a restart, from the
+    /// Carries a low disk or a license warning over a restart, from the
     /// newest stored events.
-    pub fn resume(&mut self, disk_low: bool, licence_warned: Option<DateTime<Utc>>) {
+    pub fn resume(&mut self, disk_low: bool, license_warned: Option<DateTime<Utc>>) {
         self.disk_low = disk_low;
-        self.licence_warned = licence_warned;
+        self.license_warned = license_warned;
     }
 
     pub fn settings(&self) -> &SystemEventSettings {
@@ -166,28 +166,28 @@ impl SystemMonitor {
         None
     }
 
-    /// `licence_expiring` once per licence end date, within the warning
+    /// `license_expiring` once per license end date, within the warning
     /// period. Never on Community.
-    pub fn licence(&mut self, now: DateTime<Utc>, licence: &LicenceInfo) -> Option<SystemEvent> {
-        let until = match (licence.edition, licence.valid_until) {
+    pub fn license(&mut self, now: DateTime<Utc>, license: &LicenseInfo) -> Option<SystemEvent> {
+        let until = match (license.edition, license.valid_until) {
             (Edition::Pro, Some(until)) => until,
             _ => return None,
         };
-        let warning = chrono::Duration::days(i64::from(self.settings.licence_warning_days));
-        if until - now > warning || self.licence_warned == Some(until) {
+        let warning = chrono::Duration::days(i64::from(self.settings.license_warning_days));
+        if until - now > warning || self.license_warned == Some(until) {
             return None;
         }
-        self.licence_warned = Some(until);
+        self.license_warned = Some(until);
         let days = (until - now).num_days();
         let message = if until <= now {
-            "The Reeframe Pro licence has expired".to_owned()
+            "The Reeframe Pro license has expired".to_owned()
         } else if days == 0 {
-            "The Reeframe Pro licence expires today".to_owned()
+            "The Reeframe Pro license expires today".to_owned()
         } else {
-            format!("The Reeframe Pro licence expires in {days} days")
+            format!("The Reeframe Pro license expires in {days} days")
         };
         Some(
-            SystemEvent::new(SystemEventKind::LicenceExpiring, Subject::None, message)
+            SystemEvent::new(SystemEventKind::LicenseExpiring, Subject::None, message)
                 .with_details(serde_json::json!({ "valid_until": until })),
         )
     }
@@ -314,23 +314,23 @@ mod tests {
     }
 
     #[test]
-    fn a_pro_licence_warns_once_within_the_period_and_community_never() {
+    fn a_pro_license_warns_once_within_the_period_and_community_never() {
         let mut m = SystemMonitor::new(SystemEventSettings::default());
         let now = Utc::now();
-        let pro = |days| LicenceInfo {
+        let pro = |days| LicenseInfo {
             edition: Edition::Pro,
             valid_until: Some(now + chrono::Duration::days(days)),
             features: vec![],
         };
-        assert!(m.licence(now, &LicenceInfo::community()).is_none());
-        assert!(m.licence(now, &pro(30)).is_none());
+        assert!(m.license(now, &LicenseInfo::community()).is_none());
+        assert!(m.license(now, &pro(30)).is_none());
         let soon = pro(10);
-        let e = m.licence(now, &soon).unwrap();
-        assert_eq!(e.kind, SystemEventKind::LicenceExpiring);
+        let e = m.license(now, &soon).unwrap();
+        assert_eq!(e.kind, SystemEventKind::LicenseExpiring);
         assert!(e.message.contains("expires in"));
-        assert!(m.licence(now, &soon).is_none());
-        // A renewed licence that ends soon again warns again.
-        assert!(m.licence(now, &pro(12)).is_some());
+        assert!(m.license(now, &soon).is_none());
+        // A renewed license that ends soon again warns again.
+        assert!(m.license(now, &pro(12)).is_some());
     }
 
     #[test]

@@ -77,8 +77,8 @@ pub struct AppState {
     /// Health is `degraded` below this percentage of free recording disk
     /// (`events.disk_low_percent`).
     pub disk_low_percent: f64,
-    /// The edition and licence; Community's `CommunityLicence` in this build.
-    pub licence: Arc<dyn vms_core::licence::Licence>,
+    /// The edition and license; Community's `CommunityLicense` in this build.
+    pub license: Arc<dyn vms_core::license::License>,
     pub api_key_repo: ApiKeyRepo,
     pub auth_provider: LocalJwtAuthProvider,
     /// `None` unless `[auth] mode = "oidc"`; set once at boot. `AuthMiddleware`

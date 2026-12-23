@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn roles_licence_acknowledge_and_audit_bodies_are_typed() {
+    fn roles_license_acknowledge_and_audit_bodies_are_typed() {
         let spec = spec();
         let paths = &spec["paths"];
         for method in ["get", "patch", "delete"] {
@@ -490,14 +490,14 @@ mod tests {
             paths["/events/{id}/acknowledge"]["post"]["requestBody"]["required"],
             json!(false)
         );
-        let licence = &paths["/system/licence"]["get"];
-        assert_eq!(licence["x-permission"], Value::Null);
-        assert!(licence["description"]
+        let license = &paths["/system/license"]["get"];
+        assert_eq!(license["x-permission"], Value::Null);
+        assert!(license["description"]
             .as_str()
             .unwrap()
             .starts_with("Any signed-in user."));
-        let schema = &licence["responses"]["200"]["content"]["application/json"]["schema"];
-        assert_eq!(schema["$ref"], "#/components/schemas/LicenceInfo");
+        let schema = &license["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["$ref"], "#/components/schemas/LicenseInfo");
         let export = &paths["/audit/export"]["post"]["responses"]["200"]["content"];
         assert!(export.get("text/csv").is_some());
         assert_eq!(

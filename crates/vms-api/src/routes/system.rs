@@ -1,5 +1,5 @@
 //! System health and the daemon's recent log (`health.read`: Admin, Auditor,
-//! Operator), the licence (any signed-in user), and PTZ control
+//! Operator), the license (any signed-in user), and PTZ control
 //! (`ptz.control`: Admin, Operator).
 
 use std::sync::{LazyLock, Mutex};
@@ -199,14 +199,14 @@ pub async fn logs(req: &mut Request) -> Result<Json<LogPageDto>, ApiError> {
     }))
 }
 
-/// GET /system/licence
+/// GET /system/license
 ///
-/// The edition (`community` or `pro`), when the licence ends (`null` on
+/// The edition (`community` or `pro`), when the license ends (`null` on
 /// Community or for one that doesn't end), and the Pro features it unlocks.
 #[endpoint]
-pub async fn licence(depot: &mut Depot) -> Json<vms_core::licence::LicenceInfo> {
+pub async fn license(depot: &mut Depot) -> Json<vms_core::license::LicenseInfo> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
-    Json(state.licence.info())
+    Json(state.license.info())
 }
 
 /// POST /cameras/{id}/ptz, with a `PtzCommand` body

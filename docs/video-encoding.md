@@ -13,7 +13,7 @@ The actions run on the reeflow SDK's file encode: the input is decoded, scaled, 
 
 There is no H.265 or VP9 encoder. Only H.264 and H.265 inputs are decoded; an AV1 input fails with an error saying so. Every output is MP4.
 
-Reeframe never ships OpenH264: Cisco's patent licence covers the binary only when it is downloaded from Cisco. The .deb downloads it while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256; run it again any time (in Docker: `docker exec <container> /usr/lib/reeframe/fetch-openh264`). It is found by the next job, without a restart. OpenH264 Video Codec provided by Cisco Systems, Inc.
+Reeframe never ships OpenH264: Cisco's patent license covers the binary only when it is downloaded from Cisco. The .deb downloads it while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256; run it again any time (in Docker: `docker exec <container> /usr/lib/reeframe/fetch-openh264`). It is found by the next job, without a restart. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
 Without a GPU encoder or OpenH264, `transcode` to H.264 fails with an error that names Cisco's file, and `watermark` and `merge_clips` write AV1 instead of H.264. Recording, live view, motion detection, thumbnails and snapshots never need it. The daemon logs at startup whether H.264 encoding is on.
 

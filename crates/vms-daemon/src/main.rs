@@ -632,8 +632,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // -- System events --
-    let licence: Arc<dyn vms_core::licence::Licence> =
-        Arc::new(vms_core::licence::CommunityLicence);
+    let license: Arc<dyn vms_core::license::License> =
+        Arc::new(vms_core::license::CommunityLicense);
     let system_events = system_events::start(
         cfg.events.settings(),
         system_events::Sources {
@@ -641,7 +641,7 @@ async fn main() -> anyhow::Result<()> {
             cameras: camera_repo.clone(),
             events: events_repo.clone(),
             recording_dir: cfg.media.recording_dir.clone(),
-            licence: licence.clone(),
+            license: license.clone(),
         },
     );
     tracing::info!("System events ready");
@@ -734,7 +734,7 @@ async fn main() -> anyhow::Result<()> {
         custom_roles: Arc::new(vms_core::rbac::FixedRoles),
         trusted_proxies,
         disk_low_percent: cfg.events.settings().disk_low_percent,
-        licence,
+        license,
         auth_provider,
         coordinator_auth_provider,
         media_manager: media_manager.clone(),

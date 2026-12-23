@@ -1,5 +1,5 @@
 //! Raises system events: checks the cameras, the recording disk and the
-//! licence every few seconds, and stores what the checks and the pipeline
+//! license every few seconds, and stores what the checks and the pipeline
 //! executor raise.
 
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use vms_core::licence::Licence;
+use vms_core::license::License;
 use vms_core::system_event::{SystemEvent, SystemEventKind};
 use vms_db::{CameraRepo, EventsRepo};
 use vms_engine::system_events::{disk_space, record, CameraObservation};
@@ -21,7 +21,7 @@ pub struct Sources {
     pub cameras: CameraRepo,
     pub events: EventsRepo,
     pub recording_dir: PathBuf,
-    pub licence: Arc<dyn Licence>,
+    pub license: Arc<dyn License>,
 }
 
 /// Starts the checks and the store; the sender takes events raised
@@ -56,11 +56,11 @@ async fn resume(monitor: &mut SystemMonitor, events: &EventsRepo) {
     let disk_low = latest(&[SystemEventKind::DiskLow, SystemEventKind::DiskRecovered])
         .await
         .is_some_and(|e| e.event_type == SystemEventKind::DiskLow.as_str());
-    let licence_warned = latest(&[SystemEventKind::LicenceExpiring])
+    let license_warned = latest(&[SystemEventKind::LicenseExpiring])
         .await
         .and_then(|e| e.payload.get("valid_until").cloned())
         .and_then(|v| serde_json::from_value(v).ok());
-    monitor.resume(disk_low, licence_warned);
+    monitor.resume(disk_low, license_warned);
 }
 
 async fn check(monitor: &mut SystemMonitor, s: &Sources) -> Vec<SystemEvent> {
@@ -89,6 +89,6 @@ async fn check(monitor: &mut SystemMonitor, s: &Sources) -> Vec<SystemEvent> {
     {
         events.extend(monitor.disk(total, available));
     }
-    events.extend(monitor.licence(now, &s.licence.info()));
+    events.extend(monitor.license(now, &s.license.info()));
     events
 }

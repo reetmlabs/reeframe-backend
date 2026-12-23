@@ -8,7 +8,7 @@
 
 # ── Stage 1: the reeflow SDK ─────────────────────────────────────────────────
 # The release archive, checked against the hash fetch-sdk.sh pins, and its
-# libraries with their licences collected by dist/sdk/package.sh.
+# libraries with their licenses collected by dist/sdk/package.sh.
 FROM debian:bookworm AS sdk
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -81,7 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         bzip2 \
     && rm -rf /var/lib/apt/lists/*
 
-# The reeflow SDK libraries (with its LGPL FFmpeg) and their licences. The
+# The reeflow SDK libraries (with its LGPL FFmpeg) and their licenses. The
 # image contains no GPL library and no OpenH264: run
 #   docker exec <container> /usr/lib/reeframe/fetch-openh264
 # to download Cisco's OpenH264 into the data volume and turn on H.264 encoding.

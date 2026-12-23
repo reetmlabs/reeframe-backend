@@ -46,7 +46,7 @@ pub struct EventDto {
     /// Camera events: what the detector reported. System events: the kind's
     /// fields, such as `error` for `camera_offline` and `pipeline_run_failed`,
     /// `available_bytes` and `total_bytes` for `disk_low`, `valid_until`
-    /// for `licence_expiring`.
+    /// for `license_expiring`.
     pub payload: serde_json::Value,
     /// `null` until someone acknowledges the event.
     pub acknowledgement: Option<AcknowledgementDto>,

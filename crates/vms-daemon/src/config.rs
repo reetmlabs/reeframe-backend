@@ -292,8 +292,8 @@ pub struct EventsConfig {
     pub camera_offline_after_secs: u64,
     /// `disk_low` below this percentage of free space on the recording disk.
     pub disk_low_percent: f64,
-    /// `licence_expiring` this many days before a Pro licence ends.
-    pub licence_warning_days: u32,
+    /// `license_expiring` this many days before a Pro license ends.
+    pub license_warning_days: u32,
 }
 
 impl Default for EventsConfig {
@@ -302,7 +302,7 @@ impl Default for EventsConfig {
         Self {
             camera_offline_after_secs: d.offline_after.as_secs(),
             disk_low_percent: d.disk_low_percent,
-            licence_warning_days: d.licence_warning_days,
+            license_warning_days: d.license_warning_days,
         }
     }
 }
@@ -312,7 +312,7 @@ impl EventsConfig {
         vms_engine::SystemEventSettings {
             offline_after: std::time::Duration::from_secs(self.camera_offline_after_secs),
             disk_low_percent: self.disk_low_percent.clamp(0.0, 100.0),
-            licence_warning_days: self.licence_warning_days,
+            license_warning_days: self.license_warning_days,
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Events the backend raises about itself: cameras going offline and back,
 //! the recording disk running low, failed pipeline runs and an expiring
-//! licence. They are stored with the camera events, so they appear in the
+//! license. They are stored with the camera events, so they appear in the
 //! events list and can be acknowledged.
 
 use chrono::{DateTime, Utc};
@@ -22,8 +22,8 @@ pub enum SystemEventKind {
     DiskRecovered,
     /// A pipeline run ended with an error.
     PipelineRunFailed,
-    /// The Pro licence expires within the warning period.
-    LicenceExpiring,
+    /// The Pro license expires within the warning period.
+    LicenseExpiring,
 }
 
 impl SystemEventKind {
@@ -33,7 +33,7 @@ impl SystemEventKind {
         Self::DiskLow,
         Self::DiskRecovered,
         Self::PipelineRunFailed,
-        Self::LicenceExpiring,
+        Self::LicenseExpiring,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -43,7 +43,7 @@ impl SystemEventKind {
             Self::DiskLow => "disk_low",
             Self::DiskRecovered => "disk_recovered",
             Self::PipelineRunFailed => "pipeline_run_failed",
-            Self::LicenceExpiring => "licence_expiring",
+            Self::LicenseExpiring => "license_expiring",
         }
     }
 
@@ -54,7 +54,7 @@ impl SystemEventKind {
     pub fn severity(self) -> Severity {
         match self {
             Self::CameraOffline | Self::PipelineRunFailed => Severity::Error,
-            Self::DiskLow | Self::LicenceExpiring => Severity::Warning,
+            Self::DiskLow | Self::LicenseExpiring => Severity::Warning,
             Self::CameraOnline | Self::DiskRecovered => Severity::Info,
         }
     }

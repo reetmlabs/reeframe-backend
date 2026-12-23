@@ -121,7 +121,7 @@ pub enum AnalyticsCapability {
     SceneChange,
     /// Identification of individuals by face.
     FacialRecognition,
-    /// Reading of vehicle licence plates.
+    /// Reading of vehicle license plates.
     LicensePlateRecognition,
     /// Counting the number of people in a region.
     PeopleCounting,

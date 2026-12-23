@@ -22,7 +22,7 @@ pub mod action;
 pub mod audit;
 pub mod error;
 pub mod event;
-pub mod licence;
+pub mod license;
 pub mod net;
 pub mod node;
 pub mod pipeline;

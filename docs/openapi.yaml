@@ -1392,7 +1392,7 @@ components:
             Camera events: what the detector reported. System events: the kind's
             fields, such as `error` for `camera_offline` and `pipeline_run_failed`,
             `available_bytes` and `total_bytes` for `disk_low`, `valid_until`
-            for `licence_expiring`.
+            for `license_expiring`.
         severity:
           $ref: '#/components/schemas/Severity'
         subject:
@@ -1594,19 +1594,21 @@ components:
       - edges
       - node_ids
       type: object
-    LicenceInfo:
+    LicenseInfo:
       description: What the running backend is licensed for.
       properties:
         edition:
           $ref: '#/components/schemas/Edition'
         features:
-          description: The Pro feature ids it unlocks, such as `audit.export`.
+          description: |-
+            The Pro feature ids it unlocks, such as `audit.export`. Multi-site
+            limits belong to the Coordinator and are never listed here.
           items:
             type: string
           type: array
         valid_until:
           description: |-
-            When the licence ends; `null` on Community or for a licence that
+            When the license ends; `null` on Community or for a license that
             doesn't expire.
           format: date-time
           type:
@@ -2697,7 +2699,7 @@ components:
       - disk_low
       - disk_recovered
       - pipeline_run_failed
-      - licence_expiring
+      - license_expiring
       type: string
     SystemHealth:
       properties:
@@ -6998,18 +7000,18 @@ paths:
           $ref: '#/components/responses/Internal'
       summary: Health
       x-permission: health.read
-  /system/licence:
+  /system/license:
     get:
       description: Any signed-in user.
-      operationId: licence
+      operationId: license
       responses:
         '200':
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/LicenceInfo'
+                $ref: '#/components/schemas/LicenseInfo'
           description: Response with json format data
-      summary: The edition (`community` or `pro`), when the licence ends (`null` on Community or for one that doesn't end), and the Pro features it unlocks.
+      summary: The edition (`community` or `pro`), when the license ends (`null` on Community or for one that doesn't end), and the Pro features it unlocks.
   /system/logs:
     get:
       description: Needs `health.read` (Admin, Auditor, Operator).

@@ -2,7 +2,7 @@
 # Collects the reeflow SDK's libraries for packaging, from the release ARCHIVE
 # that fetch-sdk.sh downloaded: libreeflow and the libraries beside it (LGPL
 # FFmpeg, libopus, SVT-AV1, libva) under OUT/root/usr/lib/reeframe/reeflow,
-# and the SDK licence, notices and third-party licences under
+# and the SDK license, notices and third-party licenses under
 # OUT/root/usr/share/doc/reeframe-backend/reeflow.
 set -euo pipefail
 umask 022
