@@ -512,6 +512,26 @@ mod tests {
     }
 
     #[test]
+    fn recording_coverage_is_documented_with_its_permission() {
+        let spec = spec();
+        let op = &spec["paths"]["/recordings/coverage"]["get"];
+        assert_eq!(op["x-permission"], "recordings.read");
+        let params: Vec<(&str, bool)> = op["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap(), p["required"] == json!(true)))
+            .collect();
+        assert_eq!(params, [("camera_id", false), ("from", true), ("to", true)]);
+        let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["$ref"], "#/components/schemas/RecordingCoverage");
+        let interval = &spec["components"]["schemas"]["RecordedInterval"]["properties"];
+        for field in ["start", "end", "open"] {
+            assert!(interval.get(field).is_some(), "{field}");
+        }
+    }
+
+    #[test]
     fn every_system_event_kind_is_in_the_spec() {
         let spec = spec();
         let kinds = &spec["components"]["schemas"]["SystemEventKind"]["enum"];

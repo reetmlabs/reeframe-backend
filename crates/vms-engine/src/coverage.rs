@@ -133,10 +133,88 @@ pub fn compute_day_coverage(chunks: &[recording::Model]) -> DailyCoverageResult 
     }
 }
 
+/// One merged stretch of recording, clipped to the requested window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordedInterval {
+    pub start: DateTime<FixedOffset>,
+    pub end: DateTime<FixedOffset>,
+    /// The chunk at the end is still being written, so `end` is now.
+    pub open: bool,
+}
+
+/// Merge one camera's chunks (oldest first) into intervals within
+/// `[from, to)`, joining gaps up to [`GAP_TOLERANCE_SECS`]. An open chunk
+/// counts up to `now` while the camera records and is left out otherwise,
+/// like playback, because its file can't be served.
+pub fn merge_intervals(
+    spans: impl IntoIterator<Item = (DateTime<FixedOffset>, Option<DateTime<FixedOffset>>)>,
+    from: DateTime<FixedOffset>,
+    to: DateTime<FixedOffset>,
+    now: DateTime<FixedOffset>,
+    recording: bool,
+) -> Vec<RecordedInterval> {
+    let mut out: Vec<RecordedInterval> = Vec::new();
+    for (start, end) in spans {
+        let (end, open) = match end {
+            Some(end) => (end, false),
+            None if recording => (now.max(start), true),
+            None => continue,
+        };
+        let (start, end) = (start.max(from), end.min(to));
+        if start >= end {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if (start - last.end).num_seconds() <= GAP_TOLERANCE_SECS => {
+                if end >= last.end {
+                    last.end = end;
+                    last.open = open;
+                }
+            }
+            _ => out.push(RecordedInterval { start, end, open }),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    #[test]
+    fn intervals_merge_small_gaps_clip_to_the_window_and_extend_open_chunks_to_now() {
+        let spans = vec![
+            (at(0), Some(at(300))),
+            (at(302), Some(at(600))),
+            (at(1000), Some(at(1300))),
+            (at(1300), None),
+        ];
+        let got = merge_intervals(spans.clone(), at(100), at(2000), at(1500), true);
+        assert_eq!(
+            got,
+            vec![
+                RecordedInterval {
+                    start: at(100),
+                    end: at(600),
+                    open: false
+                },
+                RecordedInterval {
+                    start: at(1000),
+                    end: at(1500),
+                    open: true
+                },
+            ]
+        );
+
+        let idle = merge_intervals(spans.clone(), at(100), at(2000), at(1500), false);
+        assert_eq!(idle.last().unwrap().end, at(1300));
+        assert!(!idle.last().unwrap().open);
+
+        let clipped = merge_intervals(spans, at(100), at(1200), at(1500), true);
+        assert_eq!(clipped.last().unwrap().end, at(1200));
+        assert!(merge_intervals(vec![], at(0), at(10), at(5), true).is_empty());
+    }
     use uuid::Uuid;
 
     fn chunk(

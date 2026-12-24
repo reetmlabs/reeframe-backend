@@ -19,6 +19,40 @@ pub struct OpenChunk {
     pub codec: Option<String>,
 }
 
+/// `(camera_id, start_time, end_time)` of one chunk; `end_time` is `None`
+/// while it is being written.
+pub type ChunkSpan = (Uuid, DateTimeWithTimeZone, Option<DateTimeWithTimeZone>);
+
+fn span_columns() -> sea_orm::Select<recording::Entity> {
+    recording::Entity::find().select_only().columns([
+        recording::Column::CameraId,
+        recording::Column::StartTime,
+        recording::Column::EndTime,
+    ])
+}
+
+fn spans_starting_in(
+    camera_ids: &[Uuid],
+    from: DateTimeWithTimeZone,
+    to: DateTimeWithTimeZone,
+) -> sea_orm::Select<recording::Entity> {
+    span_columns()
+        .filter(recording::Column::CameraId.is_in(camera_ids.iter().copied()))
+        .filter(recording::Column::StartTime.gte(from))
+        .filter(recording::Column::StartTime.lt(to))
+}
+
+fn last_span_before(
+    camera_id: Uuid,
+    from: DateTimeWithTimeZone,
+) -> sea_orm::Select<recording::Entity> {
+    span_columns()
+        .filter(recording::Column::CameraId.eq(camera_id))
+        .filter(recording::Column::StartTime.lt(from))
+        .order_by_desc(recording::Column::StartTime)
+        .limit(1)
+}
+
 // -- Repository --
 
 #[derive(Clone)]
@@ -205,6 +239,39 @@ impl RecordingRepo {
             .map_err(db_err)?;
 
         Ok((before, after))
+    }
+
+    /// Start and end of every chunk of `camera_ids` that overlaps `[from, to)`,
+    /// ordered by camera then start. Only the two times are read, through the
+    /// `(camera_id, start_time)` index: a range scan for chunks starting in
+    /// the window plus one lookup per camera for a chunk that began before it.
+    pub async fn spans_for_cameras(
+        &self,
+        camera_ids: &[Uuid],
+        from: DateTimeWithTimeZone,
+        to: DateTimeWithTimeZone,
+    ) -> Result<Vec<ChunkSpan>, VmsError> {
+        if camera_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut spans: Vec<ChunkSpan> = spans_starting_in(camera_ids, from, to)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(db_err)?;
+
+        for &camera_id in camera_ids {
+            let before: Option<ChunkSpan> = last_span_before(camera_id, from)
+                .into_tuple()
+                .one(&self.db)
+                .await
+                .map_err(db_err)?;
+            if let Some(span) = before.filter(|s| s.2.is_none_or(|end| end > from)) {
+                spans.push(span);
+            }
+        }
+        spans.sort_by_key(|&(camera_id, start, _)| (camera_id, start));
+        Ok(spans)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<recording::Model, VmsError> {
@@ -435,5 +502,93 @@ mod tests {
         let healed = repo.get(row.id).await.unwrap();
         assert_eq!(healed.end_time, Some(end_time));
         assert_eq!(healed.size_bytes, Some(4096));
+    }
+
+    fn t(secs: i64) -> DateTimeWithTimeZone {
+        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0)
+            .unwrap()
+            .fixed_offset()
+    }
+
+    async fn chunk(repo: &RecordingRepo, camera_id: Uuid, start: i64, end: Option<i64>) {
+        let row = repo
+            .open_chunk(OpenChunk {
+                camera_id,
+                file_path: format!("/rec/{camera_id}-{start}.mp4"),
+                chunk_index: 0,
+                start_time: t(start),
+                codec: None,
+            })
+            .await
+            .unwrap();
+        if let Some(end) = end {
+            repo.backfill_end_time(row, t(end), 1).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn spans_for_cameras_returns_overlapping_chunks_of_the_asked_cameras() {
+        let db = test_db().await;
+        let a = create_camera(&db).await;
+        let b = create_camera(&db).await;
+        let other = create_camera(&db).await;
+        let repo = RecordingRepo::new(db);
+
+        chunk(&repo, a, 0, Some(300)).await; // ends before the window
+        chunk(&repo, a, 300, Some(600)).await; // straddles `from`
+        chunk(&repo, a, 600, Some(900)).await;
+        chunk(&repo, a, 2000, Some(2300)).await; // starts at `to`
+        chunk(&repo, b, 0, Some(100)).await; // last before, but closed before `from`
+        chunk(&repo, b, 1200, None).await; // open
+        chunk(&repo, other, 500, Some(800)).await;
+
+        let spans = repo
+            .spans_for_cameras(&[b, a], t(400), t(2000))
+            .await
+            .unwrap();
+        let mut want = vec![
+            (a, t(300), Some(t(600))),
+            (a, t(600), Some(t(900))),
+            (b, t(1200), None),
+        ];
+        want.sort_by_key(|&(c, s, _)| (c, s));
+        assert_eq!(spans, want);
+        assert!(repo
+            .spans_for_cameras(&[], t(0), t(9000))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn coverage_queries_use_the_camera_time_index() {
+        use sea_orm::{ConnectionTrait, DbBackend, QueryTrait, Statement};
+
+        let db = test_db().await;
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        for stmt in [
+            spans_starting_in(&ids, t(0), t(10)).build(DbBackend::Sqlite),
+            last_span_before(ids[0], t(0)).build(DbBackend::Sqlite),
+        ] {
+            let plan = db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    format!("EXPLAIN QUERY PLAN {}", stmt.sql),
+                    stmt.values.unwrap(),
+                ))
+                .await
+                .unwrap();
+            let detail: Vec<String> = plan
+                .iter()
+                .map(|row| row.try_get::<String>("", "detail").unwrap())
+                .collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.contains("idx_recordings_camera_time") && d.contains("start_time")),
+                "{} -> {detail:?}",
+                stmt.sql
+            );
+        }
     }
 }
