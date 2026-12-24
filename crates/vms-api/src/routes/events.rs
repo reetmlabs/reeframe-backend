@@ -290,7 +290,7 @@ async fn optional_body<T: serde::de::DeserializeOwned + Default>(
 }
 
 /// A query parameter given repeatedly or as a comma list.
-fn list_query(req: &Request, name: &str) -> Vec<String> {
+pub(crate) fn list_query(req: &Request, name: &str) -> Vec<String> {
     req.queries()
         .get_vec(name)
         .map(|v| {

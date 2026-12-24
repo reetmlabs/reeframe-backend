@@ -364,6 +364,7 @@ fn guarded_routes() -> Router {
             Router::with_path("recordings")
                 .push(Router::with_path("export").post(export_jobs::create_export))
                 .push(Router::with_path("daily-summary").get(recordings::list_daily_summary_bulk))
+                .push(Router::with_path("coverage").get(recordings::list_recording_coverage))
                 .push(
                     Router::with_path("{id}")
                         .push(Router::with_path("stream").get(recordings::stream_recording)),
@@ -572,6 +573,7 @@ mod tests {
             ("DELETE", format!("{p}/triggers/{ID}"), P(PipelinesWrite)),
             ("POST", "recordings/export".into(), P(RecordingsExport)),
             ("GET", "recordings/daily-summary".into(), P(RecordingsRead)),
+            ("GET", "recordings/coverage".into(), P(RecordingsRead)),
             ("GET", format!("recordings/{ID}/stream"), P(RecordingsRead)),
             ("GET", format!("export-jobs/{ID}"), P(RecordingsExport)),
             (

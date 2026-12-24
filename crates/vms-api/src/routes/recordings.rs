@@ -5,6 +5,7 @@ use salvo::fs::NamedFile;
 use salvo::prelude::*;
 use serde::Serialize;
 use uuid::Uuid;
+use vms_engine::coverage::merge_intervals;
 use vms_media::resolve_recording_file;
 
 use crate::{
@@ -311,6 +312,119 @@ pub async fn list_daily_summary_bulk(
         .await?;
 
     Ok(Json(rows.into_iter().map(DailyCoverageDto::from).collect()))
+}
+
+/// The longest window `GET /recordings/coverage` answers; use the daily
+/// summary for longer ranges.
+const MAX_COVERAGE_WINDOW: chrono::Duration = chrono::Duration::days(7);
+
+/// One merged stretch of recording within the requested window.
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct RecordedIntervalDto {
+    pub start: DateTime<FixedOffset>,
+    pub end: DateTime<FixedOffset>,
+    /// The camera is still recording into it; `end` is the time of the reply.
+    pub open: bool,
+}
+
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct CameraCoverageDto {
+    pub camera_id: Uuid,
+    /// Whether the camera is recording now.
+    pub recording: bool,
+    /// Oldest first; gaps of up to 5 seconds are joined.
+    pub intervals: Vec<RecordedIntervalDto>,
+}
+
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct RecordingCoverageDto {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    /// One entry per requested camera, in the order asked for.
+    pub cameras: Vec<CameraCoverageDto>,
+}
+
+/// GET /recordings/coverage?camera_id=<uuid,uuid,...>&from=<rfc3339>&to=<rfc3339>
+///
+/// Merged recording intervals of several cameras in one request, for a
+/// timeline. Without `camera_id` it covers every camera. Reads only chunk
+/// start and end times through an index, so polling it is cheap; the window
+/// is at most 7 days.
+#[endpoint(parameters(
+    ("camera_id" = Option<String>, Query, description = "Camera ids, repeated or separated by commas; all cameras when left out."),
+    ("from" = String, Query, description = "Start of the window (RFC 3339)."),
+    ("to" = String, Query, description = "End of the window (RFC 3339)."),
+))]
+pub async fn list_recording_coverage(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<RecordingCoverageDto>, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let from = parse_query_datetime(req, "from")?;
+    let to = parse_query_datetime(req, "to")?;
+    if from >= to {
+        return Err(ApiError::bad_request("'from' must be earlier than 'to'"));
+    }
+    if to - from > MAX_COVERAGE_WINDOW {
+        return Err(ApiError::bad_request(
+            "the window is at most 7 days; use /recordings/daily-summary for longer",
+        ));
+    }
+
+    let requested = super::events::list_query(req, "camera_id");
+    let camera_ids: Vec<Uuid> = if requested.is_empty() {
+        state
+            .camera_repo
+            .list()
+            .await?
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    } else {
+        let mut ids = Vec::with_capacity(requested.len());
+        for raw in &requested {
+            let id = raw
+                .parse::<Uuid>()
+                .map_err(|_| ApiError::bad_request("camera_id: expected UUIDs"))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    };
+
+    let spans = state
+        .recording_repo
+        .spans_for_cameras(&camera_ids, from.fixed_offset(), to.fixed_offset())
+        .await?;
+    let mut by_camera: std::collections::HashMap<Uuid, Vec<_>> = std::collections::HashMap::new();
+    for (camera_id, start, end) in spans {
+        by_camera.entry(camera_id).or_default().push((start, end));
+    }
+    let now = Utc::now().fixed_offset();
+    let cameras = camera_ids
+        .into_iter()
+        .map(|camera_id| {
+            let recording = state.media_manager.is_recording(camera_id);
+            let mine = by_camera.remove(&camera_id).unwrap_or_default();
+            let intervals =
+                merge_intervals(mine, from.fixed_offset(), to.fixed_offset(), now, recording)
+                    .into_iter()
+                    .map(|i| RecordedIntervalDto {
+                        start: i.start,
+                        end: i.end,
+                        open: i.open,
+                    })
+                    .collect();
+            CameraCoverageDto {
+                camera_id,
+                recording,
+                intervals,
+            }
+        })
+        .collect();
+
+    Ok(Json(RecordingCoverageDto { from, to, cameras }))
 }
 
 #[cfg(test)]

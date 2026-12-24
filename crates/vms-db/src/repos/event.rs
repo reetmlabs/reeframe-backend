@@ -194,42 +194,8 @@ impl EventsRepo {
 
     /// Events across cameras for the Events inbox, newest first.
     pub async fn list(&self, filter: &EventFilter) -> Result<EventPage, VmsError> {
-        use event::Column;
         let limit = filter.limit.clamp(1, MAX_EVENT_PAGE);
-        let mut query = event::Entity::find();
-        if !filter.camera_ids.is_empty() {
-            query = query.filter(Column::CameraId.is_in(filter.camera_ids.iter().copied()));
-        }
-        if !filter.event_types.is_empty() {
-            query = query.filter(Column::EventType.is_in(filter.event_types.iter().cloned()));
-        }
-        if !filter.severities.is_empty() {
-            query = query.filter(Column::Severity.is_in(filter.severities.iter().cloned()));
-        }
-        if let Some(from) = filter.from {
-            query = query.filter(Column::OccurredAt.gte(from));
-        }
-        if let Some(to) = filter.to {
-            query = query.filter(Column::OccurredAt.lt(to));
-        }
-        if let Some(ack) = filter.acknowledged {
-            query = query.filter(acknowledged_is(ack));
-        }
-        if let Some(c) = filter.before {
-            query = query.filter(
-                Condition::any()
-                    .add(Column::OccurredAt.lt(c.occurred_at))
-                    .add(
-                        Condition::all()
-                            .add(Column::OccurredAt.eq(c.occurred_at))
-                            .add(Column::Id.lt(c.id)),
-                    ),
-            );
-        }
-        let mut events = query
-            .order_by_desc(Column::OccurredAt)
-            .order_by_desc(Column::Id)
-            .limit(limit + 1)
+        let mut events = inbox_query(filter, limit)
             .all(&self.db)
             .await
             .map_err(db_err)?;
@@ -293,6 +259,45 @@ fn acknowledged_is(ack: bool) -> sea_orm::sea_query::SimpleExpr {
 }
 
 // -- Tests --
+
+/// The inbox query for one page of `limit` events plus one to detect more.
+fn inbox_query(filter: &EventFilter, limit: u64) -> sea_orm::Select<event::Entity> {
+    use event::Column;
+    let mut query = event::Entity::find();
+    if !filter.camera_ids.is_empty() {
+        query = query.filter(Column::CameraId.is_in(filter.camera_ids.iter().copied()));
+    }
+    if !filter.event_types.is_empty() {
+        query = query.filter(Column::EventType.is_in(filter.event_types.iter().cloned()));
+    }
+    if !filter.severities.is_empty() {
+        query = query.filter(Column::Severity.is_in(filter.severities.iter().cloned()));
+    }
+    if let Some(from) = filter.from {
+        query = query.filter(Column::OccurredAt.gte(from));
+    }
+    if let Some(to) = filter.to {
+        query = query.filter(Column::OccurredAt.lt(to));
+    }
+    if let Some(ack) = filter.acknowledged {
+        query = query.filter(acknowledged_is(ack));
+    }
+    if let Some(c) = filter.before {
+        query = query.filter(
+            Condition::any()
+                .add(Column::OccurredAt.lt(c.occurred_at))
+                .add(
+                    Condition::all()
+                        .add(Column::OccurredAt.eq(c.occurred_at))
+                        .add(Column::Id.lt(c.id)),
+                ),
+        );
+    }
+    query
+        .order_by_desc(Column::OccurredAt)
+        .order_by_desc(Column::Id)
+        .limit(limit + 1)
+}
 
 #[cfg(test)]
 mod tests {
@@ -603,5 +608,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, disk.id);
+    }
+
+    #[tokio::test]
+    async fn timeline_filter_by_cameras_and_window_uses_the_camera_time_index() {
+        use sea_orm::{ConnectionTrait, DbBackend, QueryTrait, Statement};
+
+        let db = test_db().await;
+        let now = Utc::now().fixed_offset();
+        let filter = EventFilter {
+            camera_ids: vec![Uuid::new_v4(), Uuid::new_v4()],
+            from: Some(now - chrono::Duration::hours(3)),
+            to: Some(now),
+            limit: MAX_EVENT_PAGE,
+            ..Default::default()
+        };
+        let stmt = inbox_query(&filter, MAX_EVENT_PAGE).build(DbBackend::Sqlite);
+        let plan = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {}", stmt.sql),
+                stmt.values.unwrap(),
+            ))
+            .await
+            .unwrap();
+        let detail: Vec<String> = plan
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect();
+        assert!(
+            detail
+                .iter()
+                .any(|d| d.contains("idx_events_camera_time") && d.contains("occurred_at")),
+            "{detail:?}"
+        );
     }
 }

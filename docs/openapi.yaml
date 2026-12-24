@@ -642,6 +642,24 @@ components:
       - created_at
       - updated_at
       type: object
+    CameraCoverage:
+      properties:
+        camera_id:
+          format: uuid
+          type: string
+        intervals:
+          description: Oldest first; gaps of up to 5 seconds are joined.
+          items:
+            $ref: '#/components/schemas/RecordedInterval'
+          type: array
+        recording:
+          description: Whether the camera is recording now.
+          type: boolean
+      required:
+      - camera_id
+      - recording
+      - intervals
+      type: object
     CameraHealth:
       properties:
         bitrate_kbps:
@@ -2250,6 +2268,23 @@ components:
       required:
       - command
       type: object
+    RecordedInterval:
+      description: One merged stretch of recording within the requested window.
+      properties:
+        end:
+          format: date-time
+          type: string
+        open:
+          description: The camera is still recording into it; `end` is the time of the reply.
+          type: boolean
+        start:
+          format: date-time
+          type: string
+      required:
+      - start
+      - end
+      - open
+      type: object
     Recording:
       description: |-
         A recording chunk as returned by the API. The on-disk `file_path` is not
@@ -2282,6 +2317,24 @@ components:
       - id
       - chunk_index
       - start_time
+      type: object
+    RecordingCoverage:
+      properties:
+        cameras:
+          description: One entry per requested camera, in the order asked for.
+          items:
+            $ref: '#/components/schemas/CameraCoverage'
+          type: array
+        from:
+          format: date-time
+          type: string
+        to:
+          format: date-time
+          type: string
+      required:
+      - from
+      - to
+      - cameras
       type: object
     RedactionRequest:
       additionalProperties: false
@@ -6512,6 +6565,50 @@ paths:
           $ref: '#/components/responses/Internal'
       summary: Get pipeline validation
       x-permission: pipelines.read
+  /recordings/coverage:
+    get:
+      description: Needs `recordings.read` (Admin, Auditor, Operator, Viewer).
+      operationId: listRecordingCoverage
+      parameters:
+      - description: Camera ids, repeated or separated by commas; all cameras when left out.
+        in: query
+        name: camera_id
+        required: false
+        schema:
+          type: string
+      - description: Start of the window (RFC 3339).
+        in: query
+        name: from
+        required: true
+        schema:
+          type: string
+      - description: End of the window (RFC 3339).
+        in: query
+        name: to
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingCoverage'
+          description: Response with json format data
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: Merged recording intervals of several cameras in one request, for a timeline. Without `camera_id` it covers every camera. Reads only chunk start and end times through an index, so polling it is cheap; the window is at most 7 days.
+      x-permission: recordings.read
   /recordings/daily-summary:
     get:
       description: Needs `recordings.read` (Admin, Auditor, Operator, Viewer).
