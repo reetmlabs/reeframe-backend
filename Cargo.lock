@@ -5982,6 +5982,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "chrono-tz",
  "ed25519-dalek",
  "jsonwebtoken",
  "rand 0.8.6",
