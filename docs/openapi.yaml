@@ -2779,6 +2779,11 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/Storage'
+        timezone:
+          description: |-
+            The host's time zone as an IANA name, such as `Europe/Berlin`; `UTC`
+            when none is configured. Recordings use `recordings.timezone`.
+          type: string
         uptime_secs:
           format: uint64
           minimum: 0
@@ -2791,6 +2796,7 @@ components:
       - uptime_secs
       - database
       - memory
+      - timezone
       - cameras
       type: object
     SystemSignal:

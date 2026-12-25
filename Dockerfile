@@ -67,7 +67,7 @@ RUN cargo build --release --locked --bin vms-daemon
 # Debian 12 has 2.36. The binary is built on Debian 12 and runs on either.
 FROM ubuntu:24.04 AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         # TLS + CA trust store (RTSPS, outbound HTTPS transports)
         libssl3t64 \
         ca-certificates \
@@ -79,6 +79,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         # The HEALTHCHECK below, and fetch-openh264
         curl \
         bzip2 \
+        # Time zone data (public domain), so TZ or a mounted /etc/localtime sets the zone
+        tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # The reeflow SDK libraries (with its LGPL FFmpeg) and their licenses. The

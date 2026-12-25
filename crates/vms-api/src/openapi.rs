@@ -532,6 +532,17 @@ mod tests {
     }
 
     #[test]
+    fn health_reports_the_host_timezone() {
+        let spec = spec();
+        let health = &spec["components"]["schemas"]["SystemHealth"];
+        assert_eq!(health["properties"]["timezone"]["type"], "string");
+        assert!(health["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("timezone")));
+    }
+
+    #[test]
     fn every_system_event_kind_is_in_the_spec() {
         let spec = spec();
         let kinds = &spec["components"]["schemas"]["SystemEventKind"]["enum"];
