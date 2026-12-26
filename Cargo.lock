@@ -3783,16 +3783,16 @@ dependencies = [
 
 [[package]]
 name = "reeflow"
-version = "0.5.1"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=9c224d6d7bb37ed1147f849ccbdf0f886be7ac5c#9c224d6d7bb37ed1147f849ccbdf0f886be7ac5c"
+version = "0.5.2"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=0c0315ce6514643eba76618967235069da2c475f#0c0315ce6514643eba76618967235069da2c475f"
 dependencies = [
  "reeflow-sys",
 ]
 
 [[package]]
 name = "reeflow-sys"
-version = "0.5.1"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=9c224d6d7bb37ed1147f849ccbdf0f886be7ac5c#9c224d6d7bb37ed1147f849ccbdf0f886be7ac5c"
+version = "0.5.2"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=0c0315ce6514643eba76618967235069da2c475f#0c0315ce6514643eba76618967235069da2c475f"
 dependencies = [
  "minisign-verify",
  "sha2",
