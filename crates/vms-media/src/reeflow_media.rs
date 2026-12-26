@@ -41,6 +41,14 @@ const RING_QUEUE_BYTES: u64 = 16 << 20;
 /// What the frame-rate meter's tap may have waiting.
 const METER_QUEUE_BYTES: u64 = 1 << 20;
 
+/// A held stream's camera connection, from its hold's last state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    Connecting,
+    Live,
+    Down,
+}
+
 /// One open camera stream.
 struct Open {
     url: String,
@@ -53,6 +61,8 @@ struct Open {
     meter: Option<Tap>,
     /// The codec of the stream's video, once it sent some.
     codec: watch::Sender<Option<String>>,
+    /// Where the held stream's camera connection is now.
+    link: watch::Sender<Link>,
     recorder: Option<Recording>,
     ring: Option<Tap>,
     motion: Option<Analysis>,
@@ -219,6 +229,7 @@ impl ReeflowMedia {
             hold: None,
             meter: None,
             codec: watch::Sender::new(None),
+            link: watch::Sender::new(Link::Connecting),
             recorder: None,
             ring: None,
             motion: None,
@@ -246,6 +257,7 @@ impl ReeflowMedia {
             return;
         }
         let codec = o.codec.clone();
+        let link = o.link.clone();
         let codecs = (quality == StreamQuality::Main).then(|| self.codecs.clone());
         let live_tx = (quality == StreamQuality::Main).then(|| self.live_tx.clone());
         let reported = AtomicBool::new(false);
@@ -256,6 +268,7 @@ impl ReeflowMedia {
                     s.live(camera_id);
                 }
                 codec.send_replace(Some(name.clone()));
+                link.send_replace(Link::Live);
                 if let Some(codecs) = &codecs {
                     codecs.lock().unwrap().insert(camera_id, name);
                 }
@@ -267,12 +280,15 @@ impl ReeflowMedia {
                 }
             }
             HoldState::Down { reason } => {
+                link.send_replace(Link::Down);
                 if let Some(s) = &statuses {
                     s.down(camera_id, &reason, chrono::Utc::now());
                 }
                 tracing::warn!(camera_id = %camera_id, ?quality, reason, "Camera stream not available");
             }
-            HoldState::Connecting => {}
+            HoldState::Connecting => {
+                link.send_replace(Link::Connecting);
+            }
         });
         if quality == StreamQuality::Main {
             o.meter = self.meter(camera_id, &o.stream);
@@ -600,24 +616,13 @@ impl ReeflowMedia {
             .contains_key(&(camera_id, quality))
     }
 
-    /// Waits until the stream has sent video, and returns its codec ("H264",
-    /// "H265"...). `None` when the stream closed or `limit` passed first.
-    pub(crate) async fn codec(
-        &self,
-        camera_id: Uuid,
-        quality: StreamQuality,
-        limit: Duration,
-    ) -> Option<String> {
-        let mut rx = self
-            .open
+    /// Where the held stream's camera connection is; `None` when not open.
+    pub(crate) fn link(&self, camera_id: Uuid, quality: StreamQuality) -> Option<Link> {
+        self.open
             .lock()
             .unwrap()
-            .get(&(camera_id, quality))?
-            .codec
-            .subscribe();
-        let wait = rx.wait_for(Option::is_some);
-        let codec = tokio::time::timeout(limit, wait).await.ok()?.ok()?.clone();
-        codec
+            .get(&(camera_id, quality))
+            .map(|o| *o.link.borrow())
     }
 
     /// The codec of a stream that already sent video.

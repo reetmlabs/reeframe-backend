@@ -28,7 +28,7 @@ pub mod ring_buffer;
 pub use camera_status::CameraStatus;
 pub use engine::running as reeflow_engine;
 pub use export::{export_range, has_video, video_info, ExportChunk, VideoInfo};
-pub use manager::{MediaConfig, MediaManager};
+pub use manager::{MediaConfig, MediaManager, RestreamStart};
 pub use motion::{MotionAnalyzer, MotionMode, MotionSignal};
 pub use onvif::{discover, resolve_streams, DiscoveredDevice, ResolvedStreams};
 pub use recording_path::resolve_recording_file;

@@ -186,8 +186,20 @@ fn resolve_timezone(
         .into_iter()
         .flatten()
         .find(|name| name.parse::<chrono_tz::Tz>().is_ok())
+        .filter(|name| !UTC_ALIASES.contains(name))
         .map_or_else(|| "UTC".to_owned(), str::to_owned)
 }
+
+/// IANA names of UTC itself, reported as `UTC`.
+const UTC_ALIASES: [&str; 7] = [
+    "Etc/UTC",
+    "Etc/UCT",
+    "Etc/Universal",
+    "Etc/Zulu",
+    "UCT",
+    "Universal",
+    "Zulu",
+];
 
 /// `Europe/Berlin` out of `/usr/share/zoneinfo/Europe/Berlin` (also the
 /// `posix/` and `right/` trees); anything else unchanged.
@@ -353,6 +365,13 @@ mod tests {
         );
         assert_eq!(resolve_timezone(None, None, Some("nowhere\n")), "UTC");
         assert_eq!(resolve_timezone(None, None, None), "UTC");
+        for alias in UTC_ALIASES {
+            assert_eq!(resolve_timezone(Some(alias), None, None), "UTC", "{alias}");
+        }
+        assert_eq!(
+            resolve_timezone(None, Some(Path::new("/usr/share/zoneinfo/Etc/UTC")), None),
+            "UTC"
+        );
     }
 
     #[test]
