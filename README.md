@@ -114,6 +114,8 @@ curl -X POST localhost:8080/cameras/$CAM/restream/start -H "authorization: Beare
 
 With `media.engine = "reeflow"` the restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
 
+For a quick live start, set the camera's sub stream to a keyframe every 1 s ([docs/configuration.md](docs/configuration.md#camera-settings-for-live-view)).
+
 In Docker, set `VMS_RTSP__PUBLIC_HOST` to the Docker host's address so `restream_url` is playable from another machine. Otherwise it contains the container's address.
 
 The container runs in UTC unless you set its time zone, either with `TZ` (`-e TZ=Europe/Berlin`, or `TZ: Europe/Berlin` under `environment` in `docker-compose.yml`) or by mounting the host's zone read-only (`-v /etc/localtime:/etc/localtime:ro`). `GET /system/health` reports it as `timezone`.

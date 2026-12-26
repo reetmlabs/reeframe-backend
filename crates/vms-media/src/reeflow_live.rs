@@ -227,6 +227,7 @@ pub(crate) async fn start(
         talk_permit: Some(Box::new(move |who, camera: &str| talk.permit(who, camera))),
         talk_event: Some(Box::new(move |event| talk_events.event(event))),
         ended: None,
+        live_event: None,
     };
     let live = LiveSessions::start(media.engine(), webrtc, callbacks, viewers).map_err(|e| {
         VmsError::Media(format!(

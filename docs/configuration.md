@@ -108,3 +108,7 @@ Changes apply right away to a running camera. Changing `rtsp_url`, `sub_rtsp_url
 While a camera's keyframes are more than 4 s apart, `keyframes` decodes every frame instead and logs a warning. The read-only `effective_motion_mode` field on the camera shows the mode in use, or `null` while motion detection is not running. Changing the mode rebuilds only the motion detection branch; the camera's streams keep running.
 
 Retention and time zone can be overridden per camera with `PATCH /cameras/{id}/retention-policy` and `PATCH /cameras/{id}/timezone`.
+
+### Camera settings for live view
+
+Set the keyframe interval (GOP) of each camera's sub stream to 1 s, in the camera's own web page or app. A new viewer starts at the stream's latest keyframe, so a short interval makes a cold live start quicker: it takes the camera's connect time plus the wait for its first keyframe. The backend never changes camera settings itself.
