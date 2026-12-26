@@ -31,8 +31,8 @@ pub struct CameraDto {
     pub ring_buffer_duration_secs: i32,
     pub ring_buffer_storage: RingBufferStorage,
     pub enabled: bool,
-    /// `true` if the camera's live GStreamer pipeline is currently running
-    /// (live does not imply recording; see `recording`).
+    /// `true` if the camera's main stream is open (live does not imply
+    /// recording; see `recording`).
     pub live: bool,
     /// `true` if a recording branch is currently attached and writing to
     /// disk. Implies `live`.

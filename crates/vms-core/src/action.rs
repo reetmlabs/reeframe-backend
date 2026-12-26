@@ -162,7 +162,7 @@ pub enum PtzCommand {
 /// Configuration for the `transcode` action.
 ///
 /// Re-encodes the upstream artifact to a different codec, bitrate, or
-/// resolution using GStreamer. Use this action, rather than `compress`, to
+/// resolution on the reeflow engine. Use this action, rather than `compress`, to
 /// reduce video file size. [`crate::video_encoding::check_transcode`] checks it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]

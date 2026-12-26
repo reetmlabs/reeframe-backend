@@ -554,8 +554,8 @@ components:
           type: string
         live:
           description: |-
-            `true` if the camera's live GStreamer pipeline is currently running
-            (live does not imply recording; see `recording`).
+            `true` if the camera's main stream is open (live does not imply
+            recording; see `recording`).
           type: boolean
         live_view_stream:
           allOf:
@@ -2932,7 +2932,7 @@ components:
         Configuration for the `transcode` action.
 
         Re-encodes the upstream artifact to a different codec, bitrate, or
-        resolution using GStreamer. Use this action, rather than `compress`, to
+        resolution on the reeflow engine. Use this action, rather than `compress`, to
         reduce video file size. [`crate::video_encoding::check_transcode`] checks it.
       properties:
         bitrate_kbps:
