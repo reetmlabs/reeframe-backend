@@ -1162,9 +1162,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recording_and_restream_resume_after_a_camera_is_down_for_10_s() {
+    async fn chunks_stay_on_one_timeline_through_a_stall_and_a_10_s_outage() {
         use std::time::Duration;
-        use vms_core::RecordingChunkEvent::Opened;
+        use vms_core::RecordingChunkEvent::{Closed, Discarded, Opened};
 
         let dir = ScratchDir::new("reeflow-camera-down");
         let (media, mut chunks) = reeflow_recorder(&dir.0);
@@ -1177,28 +1177,105 @@ mod tests {
             .await
             .unwrap();
         let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        let mut events = Vec::new();
+        let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<_>, out: &mut Vec<_>| {
+            while let Ok(e) = rx.try_recv() {
+                out.push(e);
+            }
+        };
 
         // Past 30 s a session counts as stable, so a drop no longer opens
         // reeflow's 300 s circuit.
         tokio::time::sleep(Duration::from_secs(32)).await;
         proxy.down();
         tokio::time::sleep(Duration::from_secs(10)).await;
-        while chunks.try_recv().is_ok() {}
+        drain(&mut chunks, &mut events);
+        let before = events.len();
         proxy.up();
-
         let resumed = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(Opened { .. }) = chunks.recv().await {
+            while let Some(e) = chunks.recv().await {
+                let opened = matches!(e, Opened { .. });
+                events.push(e);
+                if opened {
                     return;
                 }
             }
         })
         .await;
         assert!(resumed.is_ok(), "recording did not resume after the drop");
+        assert!(events.len() > before);
         assert!(
             rtsp_frames(restream, 2).await > 0,
             "the restream did not play after the drop"
         );
+
+        // Then the frames around a Chunk's end arrive 2 s late and catch up,
+        // so the next Chunk's first frame comes late.
+        for _ in 0..2 {
+            loop {
+                let e = chunks.recv().await.unwrap();
+                let opened = matches!(e, Opened { .. });
+                events.push(e);
+                if opened {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(3300)).await;
+            proxy.stall_ms(2000).await;
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        media.stop_recording(cam).await.unwrap();
+        drain(&mut chunks, &mut events);
+
+        let mut timeline: Vec<(
+            String,
+            chrono::DateTime<chrono::Utc>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        )> = Vec::new();
+        for event in events {
+            match event {
+                Opened {
+                    file_path,
+                    start_time,
+                    ..
+                } => timeline.push((file_path, start_time, None)),
+                Closed {
+                    file_path,
+                    end_time,
+                    ..
+                } => {
+                    let chunk = timeline.iter_mut().find(|c| c.0 == file_path).unwrap();
+                    chunk.2 = Some(end_time);
+                }
+                Discarded { file_path, .. } => timeline.retain(|c| c.0 != file_path),
+            }
+        }
+        assert!(timeline.len() >= 6, "{} chunks", timeline.len());
+        let mut gaps = Vec::new();
+        for pair in timeline.windows(2) {
+            let (prev_end, next_start) = (pair[0].2.unwrap(), pair[1].1);
+            let gap = (next_start - prev_end).num_milliseconds();
+            assert!(
+                gap >= 0,
+                "{} overlaps the chunk before by {} ms",
+                pair[1].0,
+                -gap
+            );
+            if gap > 0 {
+                gaps.push(gap);
+            }
+        }
+        // The outage shows as a gap; late frames don't.
+        assert!(gaps.iter().any(|g| *g >= 9_000), "gaps of {gaps:?} ms");
+        assert_eq!(gaps.len(), 1, "gaps of {gaps:?} ms");
+        for (path, start, end) in &timeline {
+            let end = end.unwrap_or_else(|| panic!("{path} never closed"));
+            let media_us = reeflow::mp4_inspect(std::path::Path::new(path))
+                .unwrap()
+                .duration
+                .as_micros() as i64;
+            assert_eq!((end - *start).num_microseconds(), Some(media_us), "{path}");
+        }
         media.shutdown().await.unwrap();
     }
 
@@ -1218,7 +1295,6 @@ mod tests {
         .await
         .is_ok()
     }
-
     #[tokio::test]
     async fn every_branch_resumes_after_the_camera_was_gone_for_10_s() {
         use std::time::Duration;
@@ -1274,7 +1350,10 @@ mod tests {
             }
         })
         .await;
-        assert!(resumed.is_ok(), "recording did not resume after the drop");
+        assert!(
+            resumed.is_ok(),
+            "recording did not resume after the drop: {events:#?}"
+        );
         assert!(
             motion_event(&mut events, cam, 20).await,
             "motion did not resume"
@@ -1590,6 +1669,8 @@ mod tests {
         refusing: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Connections closed at once because `limit` were already open.
         over_limit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Holds back what the camera sends, like a stalled network.
+        paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl CuttableProxy {
@@ -1612,6 +1693,8 @@ mod tests {
             let over_limit = Arc::new(AtomicUsize::new(0));
             let over = over_limit.clone();
             let live = Arc::new(AtomicUsize::new(0));
+            let paused = Arc::new(AtomicBool::new(false));
+            let pause = paused.clone();
             std::thread::spawn(move || {
                 for client in listener.incoming().flatten() {
                     if refuse.load(Ordering::SeqCst) {
@@ -1632,8 +1715,23 @@ mod tests {
                         let mut from = from.try_clone().unwrap();
                         let mut to = to.try_clone().unwrap();
                         let live = live.clone();
+                        let pause = pause.clone();
                         std::thread::spawn(move || {
-                            std::io::copy(&mut from, &mut to).ok();
+                            use std::io::{Read, Write};
+                            let mut buf = [0u8; 16 * 1024];
+                            loop {
+                                while i == 1 && pause.load(Ordering::SeqCst) {
+                                    std::thread::sleep(std::time::Duration::from_millis(10));
+                                }
+                                match from.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if to.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             to.shutdown(std::net::Shutdown::Both).ok();
                             if i == 0 {
                                 live.fetch_sub(1, Ordering::SeqCst);
@@ -1648,7 +1746,16 @@ mod tests {
                 open,
                 refusing,
                 over_limit,
+                paused,
             }
+        }
+
+        /// Holds back the camera's data for `ms`, then lets it through at once.
+        async fn stall_ms(&self, ms: u64) {
+            use std::sync::atomic::Ordering;
+            self.paused.store(true, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            self.paused.store(false, Ordering::SeqCst);
         }
 
         /// Cuts every connection and closes new ones at once until `up`.

@@ -26,6 +26,11 @@ use vms_db::entities::recording;
 /// `sessions(5)` call so precomputed and on-demand values agree.
 const GAP_TOLERANCE_SECS: i64 = 5;
 
+/// Chunks of one recording abut, so [`merge_intervals`] joins only gaps up
+/// to this, which older chunks' start times can be off by. A camera that was
+/// gone for a few seconds shows as a gap.
+const INTERVAL_GAP_TOLERANCE_MS: i64 = 1_000;
+
 #[derive(Serialize)]
 pub struct SessionRange {
     pub start: DateTime<FixedOffset>,
@@ -143,7 +148,7 @@ pub struct RecordedInterval {
 }
 
 /// Merge one camera's chunks (oldest first) into intervals within
-/// `[from, to)`, joining gaps up to [`GAP_TOLERANCE_SECS`]. An open chunk
+/// `[from, to)`, joining gaps up to [`INTERVAL_GAP_TOLERANCE_MS`]. An open chunk
 /// counts up to `now` while the camera records and is left out otherwise,
 /// like playback, because its file can't be served.
 pub fn merge_intervals(
@@ -165,7 +170,7 @@ pub fn merge_intervals(
             continue;
         }
         match out.last_mut() {
-            Some(last) if (start - last.end).num_seconds() <= GAP_TOLERANCE_SECS => {
+            Some(last) if (start - last.end).num_milliseconds() <= INTERVAL_GAP_TOLERANCE_MS => {
                 if end >= last.end {
                     last.end = end;
                     last.open = open;
@@ -186,7 +191,7 @@ mod tests {
     fn intervals_merge_small_gaps_clip_to_the_window_and_extend_open_chunks_to_now() {
         let spans = vec![
             (at(0), Some(at(300))),
-            (at(302), Some(at(600))),
+            (at(300), Some(at(600))),
             (at(1000), Some(at(1300))),
             (at(1300), None),
         ];
@@ -214,6 +219,21 @@ mod tests {
         let clipped = merge_intervals(spans, at(100), at(1200), at(1500), true);
         assert_eq!(clipped.last().unwrap().end, at(1200));
         assert!(merge_intervals(vec![], at(0), at(10), at(5), true).is_empty());
+    }
+
+    #[test]
+    fn intervals_show_a_gap_of_a_few_seconds_and_join_up_to_a_second() {
+        let ms = |t: i64| at(0) + Duration::milliseconds(t);
+        let spans = vec![
+            (ms(0), Some(ms(300_000))),
+            (ms(300_800), Some(ms(600_000))),
+            (ms(603_000), Some(ms(900_000))),
+        ];
+        let got = merge_intervals(spans, at(0), at(1000), at(1000), false);
+        assert_eq!(
+            got.iter().map(|i| (i.start, i.end)).collect::<Vec<_>>(),
+            vec![(ms(0), ms(600_000)), (ms(603_000), ms(900_000))]
+        );
     }
     use uuid::Uuid;
 
