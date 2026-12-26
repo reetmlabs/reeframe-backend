@@ -58,9 +58,20 @@ Drop to first picture, all on the SDK 0.3.0 backend.
 - Earlier builds took 10 to 17 s, because a stall watchdog restarted opens that were slow.
 - With its own decoder, the app opens the RTSP stream in 25 to 90 ms. It decodes within 5 ms of the keyframe arriving, so nearly all of the remaining time is the keyframe wait.
 
+## WebRTC results
+
+A WebRTC viewer joining a stream that is already running (the backend's RTSP restream of the camera), from its live request to the first frame after the first keyframe. It was measured with the SDK's `TestViewer` on loopback, in a session like the backend's: cameras picked over `ctl`, sub quality. 5 joins each.
+
+| SDK | First moving picture |
+|---|---|
+| 0.5.1 | 1.3, 2.1, 2.8, 2.9, 6.6 s |
+| 0.5.2 | 1.4, 1.6, 3.3, 3.5 s; one join had no moving picture within 8 s |
+
+0.5.2 makes no difference here, because its GOP start covers WHEP sessions only. The wait is up to one keyframe interval, plus whatever the session's quality ladder adds at the start.
+
 ## Causes and fixes
 
-- **Keyframe wait.** A new RTSP reader used to get the stream from the next keyframe on, up to one interval (about 4 s here) later. Since reeflow SDK 0.5.1, a new RTSP reader starts at the stream's current GOP: the whole GOP from its last keyframe, restamped, then live. WebRTC viewers get the same in the next SDK. Cameras' sub streams should send a keyframe every 1 s (see [docs/configuration.md](../../docs/configuration.md#camera-settings-for-live-view)), which bounds a cold start to the camera's connect time plus about 1 s.
+- **Keyframe wait.** A new RTSP reader used to get the stream from the next keyframe on, up to one interval (about 4 s here) later. Since reeflow SDK 0.5.1, a new RTSP reader starts at the stream's current GOP: the whole GOP from its last keyframe, restamped, then live. SDK 0.5.2 starts WHEP viewers (one stream per session) the same way. The backend's WebRTC sessions, which pick cameras over `ctl` with a transceiver per camera, still start a camera at its next keyframe. Cameras' sub streams should send a keyframe every 1 s (see [docs/configuration.md](../../docs/configuration.md#camera-settings-for-live-view)), which bounds a cold start to the camera's connect time plus about 1 s.
 - **Stream analysis in Qt Multimedia.** Qt Multimedia's FFmpeg backend analyzes the start of a stream for up to 5 s before it plays. The app now decodes with its own FFmpeg decoder, over TCP with `nobuffer` and a short analysis.
 - **Early 404s.** The 404s on DESCRIBE came from the camera's sub stream refusing. The restream path is now served before the start reply, so DESCRIBE waits for the camera. A start while the camera is known to be down answers an error.
 - **Stall watchdog restarts.** The app restarted opens it thought were stalled, which turned slow starts into 10 to 17 s. Fixed in the app.
