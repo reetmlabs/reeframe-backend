@@ -1202,6 +1202,138 @@ mod tests {
         media.shutdown().await.unwrap();
     }
 
+    /// The first motion event for `cam` within `secs` seconds.
+    async fn motion_event(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<vms_core::event::Event>,
+        cam: Uuid,
+        secs: u64,
+    ) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(secs), async {
+            while let Some(event) = events.recv().await {
+                if event.camera_id == Some(cam) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn every_branch_resumes_after_the_camera_was_gone_for_10_s() {
+        use std::time::Duration;
+        use vms_core::RecordingChunkEvent::Opened;
+
+        let dir = ScratchDir::new("reeflow-all-branches-down");
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            chunk_duration_secs: 4,
+            rtsp_bind: "127.0.0.1:0".into(),
+            rtsp_public_host: Some("127.0.0.1".into()),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera_with("h264_320x240_snow_3s.mp4"));
+        let main = format!("rtsp://127.0.0.1:{}/main", proxy.port);
+        let sub = format!("rtsp://127.0.0.1:{}/sub", proxy.port);
+
+        media.set_motion_detection_enabled(cam, true).await;
+        media.hold_live(cam, &main, Some(&sub)).await.unwrap();
+        media.start_recording(cam, &main, Some(&sub)).await.unwrap();
+        for quality in [StreamQuality::Main, StreamQuality::Sub] {
+            media
+                .start_restream(cam, quality, &main, Some(&sub))
+                .await
+                .unwrap();
+        }
+        let restreams =
+            [StreamQuality::Main, StreamQuality::Sub].map(|q| media.restream_url(cam, q).unwrap());
+        assert!(
+            motion_event(&mut events, cam, 15).await,
+            "no motion before the drop"
+        );
+
+        // Past 30 s a session counts as stable, so a drop no longer opens
+        // reeflow's 300 s circuit.
+        tokio::time::sleep(Duration::from_secs(32)).await;
+        proxy.down();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        while chunks.try_recv().is_ok() {}
+        while events.try_recv().is_ok() {}
+        proxy.up();
+
+        let resumed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(Opened { .. }) = chunks.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(resumed.is_ok(), "recording did not resume after the drop");
+        assert!(
+            motion_event(&mut events, cam, 20).await,
+            "motion did not resume"
+        );
+        for restream in restreams {
+            assert!(
+                rtsp_frames(restream.clone(), 2).await > 0,
+                "{restream} did not play after the drop"
+            );
+        }
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restreams_start_and_play_on_a_camera_that_takes_two_sessions() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-two-sessions");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::limited(tcp_camera(), 2);
+        let main = format!("rtsp://127.0.0.1:{}/main", proxy.port);
+        let sub = format!("rtsp://127.0.0.1:{}/sub", proxy.port);
+
+        // Motion detection holds the sub stream beside the held main one.
+        media.set_motion_detection_enabled(cam, true).await;
+        media.hold_live(cam, &main, Some(&sub)).await.unwrap();
+        for quality in [StreamQuality::Main, StreamQuality::Sub] {
+            assert_eq!(
+                media
+                    .wait_for_codec(cam, quality, Duration::from_secs(10))
+                    .await
+                    .as_deref(),
+                Some("H264"),
+                "{quality:?} never connected"
+            );
+        }
+
+        for quality in [StreamQuality::Sub, StreamQuality::Main] {
+            let started = media
+                .start_restream(cam, quality, &main, Some(&sub))
+                .await
+                .unwrap();
+            assert_eq!(started.codec.as_deref(), Some("H264"), "{quality:?}");
+            let restream = media.restream_url(cam, quality).unwrap();
+            assert!(
+                rtsp_frames(restream, 2).await > 0,
+                "{quality:?} did not play"
+            );
+        }
+        assert_eq!(
+            proxy.over_limit.load(Ordering::SeqCst),
+            0,
+            "the camera refused a session"
+        );
+        media.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_reeflow_restream_plays_only_with_the_site_credentials() {
         use crate::RestreamCredentials;
@@ -1456,29 +1588,56 @@ mod tests {
         port: u16,
         open: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
         refusing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Connections closed at once because `limit` were already open.
+        over_limit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl CuttableProxy {
         fn new(target: u16) -> Self {
+            Self::limited(target, usize::MAX)
+        }
+
+        /// A proxy that, like many cameras, accepts at most `limit`
+        /// connections at a time.
+        fn limited(target: u16, limit: usize) -> Self {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::Arc;
+
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let open = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let open = Arc::new(std::sync::Mutex::new(Vec::new()));
             let accepted = open.clone();
-            let refusing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let refusing = Arc::new(AtomicBool::new(false));
             let refuse = refusing.clone();
+            let over_limit = Arc::new(AtomicUsize::new(0));
+            let over = over_limit.clone();
+            let live = Arc::new(AtomicUsize::new(0));
             std::thread::spawn(move || {
                 for client in listener.incoming().flatten() {
-                    if refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                    if refuse.load(Ordering::SeqCst) {
                         client.shutdown(std::net::Shutdown::Both).ok();
                         continue;
                     }
+                    if live.load(Ordering::SeqCst) >= limit {
+                        over.fetch_add(1, Ordering::SeqCst);
+                        client.shutdown(std::net::Shutdown::Both).ok();
+                        continue;
+                    }
+                    live.fetch_add(1, Ordering::SeqCst);
                     let server = std::net::TcpStream::connect(("127.0.0.1", target)).unwrap();
-                    for (from, to) in [(&client, &server), (&server, &client)] {
+                    for (i, (from, to)) in [(&client, &server), (&server, &client)]
+                        .into_iter()
+                        .enumerate()
+                    {
                         let mut from = from.try_clone().unwrap();
                         let mut to = to.try_clone().unwrap();
+                        let live = live.clone();
                         std::thread::spawn(move || {
                             std::io::copy(&mut from, &mut to).ok();
                             to.shutdown(std::net::Shutdown::Both).ok();
+                            if i == 0 {
+                                live.fetch_sub(1, Ordering::SeqCst);
+                            }
                         });
                     }
                     accepted.lock().unwrap().extend([client, server]);
@@ -1488,6 +1647,7 @@ mod tests {
                 port,
                 open,
                 refusing,
+                over_limit,
             }
         }
 
