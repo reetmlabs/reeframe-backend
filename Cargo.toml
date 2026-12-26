@@ -127,6 +127,14 @@ serde_json_path = "0.7"
 # Async traits (object-safe dyn Trait with async fn)
 async-trait = "0.1"
 
+# File and line numbers in backtraces without full debug info, and none for
+# dependencies, to keep target/ small.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Smaller, faster release binary. Panics still unwind so graceful shutdown runs.
 [profile.release]
 strip = true

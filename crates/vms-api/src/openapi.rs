@@ -532,6 +532,18 @@ mod tests {
     }
 
     #[test]
+    fn restream_start_reply_is_typed() {
+        let spec = spec();
+        let op = &spec["paths"]["/cameras/{id}/restream/start"]["post"];
+        let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["$ref"], "#/components/schemas/RestreamStart");
+        let props = &spec["components"]["schemas"]["RestreamStart"]["properties"];
+        for field in ["restream_url", "quality", "codec", "live"] {
+            assert!(props.get(field).is_some(), "{field}");
+        }
+    }
+
+    #[test]
     fn health_reports_the_host_timezone() {
         let spec = spec();
         let health = &spec["components"]["schemas"]["SystemHealth"];

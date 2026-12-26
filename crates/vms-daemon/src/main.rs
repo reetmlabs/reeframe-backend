@@ -527,16 +527,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Resource manager ready");
 
     // -- Auto-start restreams for cameras that have a cached codec --
-    // These start instantly (no probe needed). A restream feeds from its
-    // camera pipeline's tee and could bring that pipeline up itself, but at
-    // boot we only pre-warm restreams for cameras whose pipeline
-    // `resource_manager.recover()` already started. Other cameras start
-    // their restream on demand when a client first requests it.
+    // Only for cameras `resource_manager.recover()` already started; each
+    // start runs in its own task, since it waits for that camera's video.
     {
         let all_cameras = camera_repo.list().await.unwrap_or_default();
         let cached: Vec<_> = all_cameras
             .into_iter()
-            .filter(|c| c.enabled && c.codec.is_some())
+            .filter(|c| c.enabled && c.codec.as_deref().is_some_and(|c| !c.is_empty()))
             .collect();
 
         if !cached.is_empty() {
@@ -576,26 +573,25 @@ async fn main() -> anyhow::Result<()> {
                 // Start only the stream live view will request, so a camera
                 // viewed through its sub stream doesn't hold its main restream.
                 let quality = vms_api::routes::live_view_quality(&decrypted, None);
-                match media_manager
-                    .start_restream(
-                        id,
-                        quality,
-                        &rtsp_url,
-                        sub_rtsp_url.as_deref(),
-                        Some(&codec),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        tracing::info!(camera_id = %id, codec, ?quality, "Live view restream auto-started")
+                // Each start waits for its camera's video, so one slow
+                // camera doesn't hold up the others or the startup.
+                let media_manager = media_manager.clone();
+                tokio::spawn(async move {
+                    match media_manager
+                        .start_restream(id, quality, &rtsp_url, sub_rtsp_url.as_deref())
+                        .await
+                    {
+                        Ok(_) => {
+                            tracing::info!(camera_id = %id, codec, ?quality, "Live view restream auto-started")
+                        }
+                        Err(e) => tracing::warn!(
+                            camera_id = %id,
+                            error = %e,
+                            ?quality,
+                            "Failed to auto-start live view restream",
+                        ),
                     }
-                    Err(e) => tracing::warn!(
-                        camera_id = %id,
-                        error = %e,
-                        ?quality,
-                        "Failed to auto-start live view restream",
-                    ),
-                }
+                });
             }
         }
     }
