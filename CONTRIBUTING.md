@@ -16,8 +16,10 @@ Install the build dependencies listed in the README, then:
 
 ```bash
 cargo build
-cargo test --all-targets
+CARGO_INCREMENTAL=0 cargo test --workspace --all-targets
 ```
+
+Run tests with `CARGO_INCREMENTAL=0`: the incremental cache of every test binary takes several GB and doesn't speed up a full test run. The dev profile keeps only line tables for the workspace crates and no debug info for dependencies, which keeps `target/` small and still gives file and line numbers in backtraces. The release profile is unchanged.
 
 The GStreamer tests need the `good`, `bad`, `ugly` and `libav` plugin sets installed.
 
@@ -34,7 +36,7 @@ CI runs these, and all of them must pass:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
+CARGO_INCREMENTAL=0 cargo test --workspace --all-targets
 ```
 
 - Keep a pull request to one change. Put a fix and its regression test in separate commits.

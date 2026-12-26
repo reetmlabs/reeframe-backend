@@ -62,7 +62,7 @@ async fn recording_motion_and_snapshots_work_without_openh264() {
 
     media.start_recording(cam, &url, None).await.unwrap();
     media
-        .start_restream(cam, StreamQuality::Main, &url, None, Some("H264"))
+        .start_restream(cam, StreamQuality::Main, &url, None)
         .await
         .unwrap();
     media.require_motion(cam).await;
@@ -116,7 +116,7 @@ async fn a_restream_viewer_gets_data() {
     let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
     let cam = Uuid::new_v4();
     media
-        .start_restream(cam, StreamQuality::Main, &url, None, Some("H264"))
+        .start_restream(cam, StreamQuality::Main, &url, None)
         .await
         .unwrap();
     let restream_url = media.restream_url(cam, StreamQuality::Main).unwrap();

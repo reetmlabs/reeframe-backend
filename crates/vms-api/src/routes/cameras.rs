@@ -470,22 +470,37 @@ pub fn live_view_quality(
     }
 }
 
+/// The reply of `POST /cameras/{id}/restream/start`.
+#[derive(serde::Serialize, salvo::oapi::ToSchema)]
+pub struct RestreamStartDto {
+    /// The RTSP URL to play over TCP. It is served when this reply arrives;
+    /// a DESCRIBE waits for the camera's answer. `null` when the backend
+    /// can't tell its own address.
+    pub restream_url: Option<String>,
+    /// `main` or `sub`, the stream actually served.
+    pub quality: &'static str,
+    /// The video codec, such as `H264` or `H265`: the stream's, or the one
+    /// last seen on this camera while it connects; `null` if never seen.
+    pub codec: Option<String>,
+    /// Video flows now. `false` while the camera is connecting; DESCRIBE
+    /// then answers once it does, and 404 if the camera refuses.
+    pub live: bool,
+}
+
 /// POST /cameras/{id}/restream/start?quality=main|sub
 ///
-/// Starts an RTSP restream mount for live view, bridged from the camera's main or
-/// sub-stream pipeline, which is started on demand if needed. Defaults to the
-/// sub stream and falls back to main if there is none; a camera whose
-/// `live_view_stream` is `main` always gets main (see [`live_view_quality`]).
-/// Does not start recording (see `POST /cameras/{id}/recording/start`).
-/// Probes the codec on first use, assuming main and sub share one encoding,
-/// then registers the mount.
+/// Starts the RTSP restream for live view and serves `restream_url` before
+/// replying, so a viewer can open it at once and catch the camera's first
+/// keyframe. A camera known to be down answers an error instead. Defaults to
+/// the sub stream, falling back to main (see [`live_view_quality`]). Does not
+/// start recording. Viewers use RTSP over TCP; UDP SETUP gets 461.
 #[endpoint(parameters(
     ("quality" = Option<String>, Query, description = "main or sub; the camera's live view stream when left out."),
 ))]
 pub async fn start_restream(
     req: &mut Request,
     depot: &mut Depot,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<RestreamStartDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     let requested = parse_stream_quality(req)?;
@@ -503,22 +518,33 @@ pub async fn start_restream(
     let quality = live_view_quality(&camera, requested);
     let (rtsp_url, sub_rtsp_url) = resolve_camera_urls(&camera, password.as_deref());
 
-    let had_cached_codec = camera.codec.is_some();
-    let codec = state
+    let started = state
         .media_manager
-        .start_restream(
-            id,
-            quality,
-            &rtsp_url,
-            sub_rtsp_url.as_deref(),
-            camera.codec.as_deref(),
-        )
+        .start_restream(id, quality, &rtsp_url, sub_rtsp_url.as_deref())
         .await?;
 
-    // Persist the detected codec so future daemon restarts can skip the probe.
-    if !had_cached_codec {
-        if let Err(e) = state.camera_repo.set_codec(id, &codec).await {
-            tracing::warn!(camera_id = %id, error = %e, "Failed to persist detected codec");
+    // The stored codec marks the cameras whose restream starts at boot.
+    let stored = camera.codec.filter(|c| !c.is_empty());
+    match started.codec.clone() {
+        Some(codec) if stored.as_deref() != Some(codec.as_str()) => {
+            if let Err(e) = state.camera_repo.set_codec(id, &codec).await {
+                tracing::warn!(camera_id = %id, error = %e, "Failed to persist detected codec");
+            }
+        }
+        Some(_) => {}
+        None => {
+            let (media, repo) = (state.media_manager.clone(), state.camera_repo.clone());
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let wait = std::time::Duration::from_secs(15);
+                if let Some(codec) = media.wait_for_codec(id, quality, wait).await {
+                    if stored.as_deref() != Some(codec.as_str()) {
+                        if let Err(e) = repo.set_codec(id, &codec).await {
+                            tracing::warn!(camera_id = %id, error = %e, "Failed to persist detected codec");
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -527,9 +553,12 @@ pub async fn start_restream(
         StreamQuality::Main => "main",
         StreamQuality::Sub => "sub",
     };
-    Ok(Json(
-        serde_json::json!({ "restream_url": restream_url, "quality": quality }),
-    ))
+    Ok(Json(RestreamStartDto {
+        restream_url,
+        quality,
+        codec: started.codec.or(stored),
+        live: started.live,
+    }))
 }
 
 /// POST /cameras/{id}/restream/stop?quality=main|sub

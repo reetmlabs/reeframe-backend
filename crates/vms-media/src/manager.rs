@@ -11,7 +11,7 @@ use vms_core::event::Event;
 use vms_core::{RecordingChunkEvent, VmsError};
 
 use crate::motion::MotionMode;
-use crate::reeflow_media::{ReeflowMedia, ReeflowSettings, Use};
+use crate::reeflow_media::{Link, ReeflowMedia, ReeflowSettings, Use};
 use crate::restream::StreamQuality;
 use crate::ring_buffer::RingBuffer;
 
@@ -75,8 +75,13 @@ fn thumbnails_wanted(enabled: Option<bool>, recording: bool) -> bool {
     enabled.unwrap_or(false) && recording
 }
 
-/// How long a restream waits for the camera's first video to learn its codec.
-const CODEC_WAIT: Duration = Duration::from_secs(10);
+/// A started restream: the codec once the camera sent video, and whether
+/// video flows now (else the camera is still connecting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestreamStart {
+    pub codec: Option<String>,
+    pub live: bool,
+}
 
 /// Suffixes of temp files that are renamed or deleted once their write
 /// finishes, so any still present at startup are partial writes.
@@ -282,64 +287,83 @@ impl MediaManager {
         self.reeflow.is_recording(camera_id)
     }
 
-    /// Start the RTSP restream of a camera's main or sub stream, opening that
-    /// stream if needed. The restream never opens another connection to the
-    /// camera.
-    ///
-    /// `StreamQuality::Sub` needs `sub_rtsp_url`. With `cached_codec` set,
-    /// the restream doesn't wait for the camera's first video to learn the
-    /// codec. Returns the codec in use so the caller can persist it. Main and
-    /// sub streams are assumed to share one encoding, matching the camera's
-    /// single `codec` DB column.
+    /// Start the RTSP restream of a camera's stream and serve its path at
+    /// once: a viewer's DESCRIBE waits for the camera's answer, so it can
+    /// catch the camera's first keyframe. Fails at once when the camera is
+    /// known to be down.
     pub async fn start_restream(
         &self,
         camera_id: Uuid,
         quality: StreamQuality,
         rtsp_url: &str,
         sub_rtsp_url: Option<&str>,
-        cached_codec: Option<&str>,
-    ) -> Result<String, VmsError> {
+    ) -> Result<RestreamStart, VmsError> {
         let r = &self.reeflow;
-        if r.uses(camera_id, quality, Use::Restream) {
-            return Ok(r.current_codec(camera_id, quality).unwrap_or_default());
+        let already = r.uses(camera_id, quality, Use::Restream);
+        if !already {
+            r.set_urls(camera_id, rtsp_url, sub_rtsp_url).await;
+            let url = match quality {
+                StreamQuality::Main => rtsp_url,
+                StreamQuality::Sub => sub_rtsp_url.ok_or_else(|| {
+                    VmsError::Media(format!(
+                        "camera {camera_id} has no sub-stream configured, cannot start sub restream"
+                    ))
+                })?,
+            };
+            r.open(camera_id, quality, url, Use::Restream);
         }
-        r.set_urls(camera_id, rtsp_url, sub_rtsp_url).await;
-        let url = match quality {
-            StreamQuality::Main => rtsp_url,
-            StreamQuality::Sub => sub_rtsp_url.ok_or_else(|| {
-                VmsError::Media(format!(
-                    "camera {camera_id} has no sub-stream configured, cannot start sub restream"
-                ))
-            })?,
-        };
-        r.open(camera_id, quality, url, Use::Restream);
-        let codec = match cached_codec {
-            Some(c) => Some(c.to_owned()),
-            None => r.codec(camera_id, quality, CODEC_WAIT).await,
-        };
-        let published = match codec {
-            Some(codec) => r.publish(camera_id, quality).map(|()| codec),
+        let started = match r.link(camera_id, quality) {
             None => Err(VmsError::Media(format!(
-                "camera {camera_id} sent no video within {} s",
-                CODEC_WAIT.as_secs()
+                "camera {camera_id} {quality:?} can't be opened"
             ))),
+            Some(Link::Down) => Err(VmsError::Media(format!(
+                "camera {camera_id} {quality:?} is not available"
+            ))),
+            Some(link) => r.publish(camera_id, quality).map(|()| RestreamStart {
+                codec: r.current_codec(camera_id, quality),
+                live: link == Link::Live,
+            }),
         };
-        match published {
-            Ok(codec) => {
-                tracing::info!(
-                    camera_id = %camera_id,
-                    ?quality,
-                    codec,
-                    restream = %r.restream_url(camera_id, quality).unwrap_or_default(),
-                    "Restream registered",
-                );
-                self.reconcile_analytics(camera_id).await;
-                Ok(codec)
+        match started {
+            Ok(started) => {
+                if !already {
+                    tracing::info!(
+                        camera_id = %camera_id,
+                        ?quality,
+                        live = started.live,
+                        restream = %r.restream_url(camera_id, quality).unwrap_or_default(),
+                        "Restream registered",
+                    );
+                    self.reconcile_analytics(camera_id).await;
+                }
+                Ok(started)
             }
+            // A camera that is down gives its restream up, so nothing keeps
+            // dialing it after the viewer got the error.
             Err(e) => {
                 r.release(camera_id, quality, Use::Restream).await;
                 Err(e)
             }
+        }
+    }
+
+    /// Waits up to `limit` for the stream's first video and returns its codec.
+    pub async fn wait_for_codec(
+        &self,
+        camera_id: Uuid,
+        quality: StreamQuality,
+        limit: Duration,
+    ) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(codec) = self.reeflow.current_codec(camera_id, quality) {
+                return Some(codec);
+            }
+            if tokio::time::Instant::now() >= deadline || !self.reeflow.is_open(camera_id, quality)
+            {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -729,7 +753,7 @@ mod tests {
 
         media.start_recording(cam, &url, None).await.unwrap();
         media
-            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .start_restream(cam, StreamQuality::Main, &url, None)
             .await
             .unwrap();
         assert!(media.is_recording(cam));
@@ -993,11 +1017,12 @@ mod tests {
         assert_eq!(media.main_codec(cam).as_deref(), Some("H264"));
         assert_eq!(media.restream_url(cam, StreamQuality::Main), None);
 
-        let codec = media
-            .start_restream(cam, StreamQuality::Main, &url, None, None)
+        let started = media
+            .start_restream(cam, StreamQuality::Main, &url, None)
             .await
             .unwrap();
-        assert_eq!(codec, "H264");
+        assert_eq!(started.codec.as_deref(), Some("H264"));
+        assert!(started.live);
         assert_eq!(
             media.restream_codec(cam, StreamQuality::Main).as_deref(),
             Some("H264")
@@ -1041,6 +1066,71 @@ mod tests {
         media.shutdown().await.unwrap();
     }
 
+    /// The status line of a bare DESCRIBE on `url`.
+    async fn describe(url: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = url_port(url);
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!("DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n");
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0; 1024];
+        let n = conn.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_restream_is_served_when_start_returns_and_refused_while_the_camera_is_down() {
+        use std::time::{Duration, Instant};
+
+        let dir = ScratchDir::new("reeflow-restream-ready");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+
+        let started = Instant::now();
+        let first = media
+            .start_restream(cam, StreamQuality::Main, &url, None)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!first.live, "live before the camera answered");
+        // DESCRIBE waits for the camera instead of answering 404.
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        assert_eq!(describe(&restream).await, "RTSP/1.0 200 OK");
+        assert_eq!(
+            media
+                .wait_for_codec(cam, StreamQuality::Main, Duration::from_secs(10))
+                .await
+                .as_deref(),
+            Some("H264")
+        );
+        let again = media
+            .start_restream(cam, StreamQuality::Main, &url, None)
+            .await
+            .unwrap();
+        assert!(again.live);
+
+        proxy.down();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while media.reeflow.link(cam, StreamQuality::Main) != Some(crate::reeflow_media::Link::Down)
+        {
+            assert!(Instant::now() < deadline, "the camera never went down");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(media
+            .start_restream(cam, StreamQuality::Main, &url, None)
+            .await
+            .is_err());
+        media.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_reeflow_restream_plays_again_after_the_camera_connection_drops() {
         use std::time::Duration;
@@ -1052,7 +1142,7 @@ mod tests {
         let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
 
         media
-            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .start_restream(cam, StreamQuality::Main, &url, None)
             .await
             .unwrap();
         let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
@@ -1083,7 +1173,7 @@ mod tests {
         let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
         media.start_recording(cam, &url, None).await.unwrap();
         media
-            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .start_restream(cam, StreamQuality::Main, &url, None)
             .await
             .unwrap();
         let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
@@ -1136,7 +1226,7 @@ mod tests {
         let cam = Uuid::new_v4();
         let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
         media
-            .start_restream(cam, StreamQuality::Main, &url, None, None)
+            .start_restream(cam, StreamQuality::Main, &url, None)
             .await
             .unwrap();
         let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
@@ -1162,7 +1252,7 @@ mod tests {
         let old_url = format!("rtsp://127.0.0.1:{}/cam", old.port);
         let new_url = format!("rtsp://127.0.0.1:{}/cam", new.port);
         media
-            .start_restream(cam, StreamQuality::Main, &old_url, None, None)
+            .start_restream(cam, StreamQuality::Main, &old_url, None)
             .await
             .unwrap();
         let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
@@ -1189,15 +1279,14 @@ mod tests {
         let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
 
         assert!(media
-            .start_restream(cam, StreamQuality::Sub, &url, None, None)
+            .start_restream(cam, StreamQuality::Sub, &url, None)
             .await
             .is_err());
 
-        let codec = media
-            .start_restream(cam, StreamQuality::Sub, &url, Some(&url), None)
+        media
+            .start_restream(cam, StreamQuality::Sub, &url, Some(&url))
             .await
             .unwrap();
-        assert_eq!(codec, "H264");
         let restream = media.restream_url(cam, StreamQuality::Sub).unwrap();
         assert!(restream.ends_with("/sub"), "{restream}");
         assert!(rtsp_frames(restream, 2).await > 0);
@@ -1253,29 +1342,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reeflow_restream_of_a_camera_that_sends_nothing_fails_and_leaves_nothing_open() {
+    async fn a_reeflow_restream_of_an_unreachable_camera_fails_once_it_is_down_and_leaves_nothing_open(
+    ) {
+        use std::time::{Duration, Instant};
+
         let dir = ScratchDir::new("reeflow-unreachable");
         let (media, _live_rx) = reeflow_manager(&dir);
         let cam = Uuid::new_v4();
-        let started = std::time::Instant::now();
-        assert!(media
-            .start_restream(cam, StreamQuality::Main, UNREACHABLE, None, None)
+        let first = media
+            .start_restream(cam, StreamQuality::Main, UNREACHABLE, None)
             .await
-            .is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            .unwrap();
+        assert!(!first.live);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match media
+                .start_restream(cam, StreamQuality::Main, UNREACHABLE, None)
+                .await
+            {
+                Err(_) => break,
+                Ok(_) => assert!(Instant::now() < deadline, "start never failed"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         assert!(!media.is_running(cam));
         assert_eq!(media.restream_url(cam, StreamQuality::Main), None);
     }
 
+    /// A restream needs video before it starts, so it uses a test camera.
     async fn start_main_restream(media: &MediaManager, camera_id: Uuid) {
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
         media
-            .start_restream(
-                camera_id,
-                StreamQuality::Main,
-                UNREACHABLE,
-                None,
-                Some("H264"),
-            )
+            .start_restream(camera_id, StreamQuality::Main, &url, None)
             .await
             .unwrap();
     }
@@ -1299,7 +1397,8 @@ mod tests {
         let media = manager(&dir);
         let cam = Uuid::new_v4();
 
-        media.hold_live(cam, UNREACHABLE, None).await.unwrap();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media.hold_live(cam, &url, None).await.unwrap();
         start_main_restream(&media, cam).await;
 
         media.release_live(cam).await;

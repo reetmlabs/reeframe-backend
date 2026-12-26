@@ -2418,6 +2418,36 @@ components:
       - username
       - password
       type: object
+    RestreamStart:
+      description: The reply of `POST /cameras/{id}/restream/start`.
+      properties:
+        codec:
+          description: |-
+            The video codec, such as `H264` or `H265`: the stream's, or the one
+            last seen on this camera while it connects; `null` if never seen.
+          type:
+          - string
+          - 'null'
+        live:
+          description: |-
+            Video flows now. `false` while the camera is connecting; DESCRIBE
+            then answers once it does, and 404 if the camera refuses.
+          type: boolean
+        quality:
+          description: '`main` or `sub`, the stream actually served.'
+          type: string
+        restream_url:
+          description: |-
+            The RTSP URL to play over TCP. It is served when this reply arrives;
+            a DESCRIBE waits for the camera's answer. `null` when the backend
+            can't tell its own address.
+          type:
+          - string
+          - 'null'
+      required:
+      - quality
+      - live
+      type: object
     RetentionPolicy:
       description: |-
         Per-camera override of the global `[recordings]` retention settings.
@@ -4549,7 +4579,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
+                $ref: '#/components/schemas/RestreamStart'
           description: Response with json format data
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -4563,7 +4593,7 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Internal'
-      summary: Starts an RTSP restream mount for live view, bridged from the camera's main or sub-stream pipeline, which is started on demand if needed. Defaults to the sub stream and falls back to main if there is none; a camera whose `live_view_stream` is `main` always gets main (see [`live_view_quality`]). Does not start recording (see `POST /cameras/{id}/recording/start`). Probes the codec on first use, assuming main and sub share one encoding, then registers the mount.
+      summary: Starts the RTSP restream for live view and serves `restream_url` before replying, so a viewer can open it at once and catch the camera's first keyframe. A camera known to be down answers an error instead. Defaults to the sub stream, falling back to main (see [`live_view_quality`]). Does not start recording. Viewers use RTSP over TCP; UDP SETUP gets 461.
       x-permission: live.view
   /cameras/{id}/restream/stop:
     post:
