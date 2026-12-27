@@ -17,6 +17,12 @@ use vms_core::RecordingChunkEvent;
 /// How long stopping a recording waits for its last Chunk to close.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
+/// A Chunk that follows the last one without a gap starts where it ended,
+/// unless the wall clock is further ahead than this. A camera's frames can't
+/// arrive that late without the stream stalling and the recorder noting a gap,
+/// so it means the camera's clock drifted.
+const REANCHOR_US: i64 = 10_000_000;
+
 /// The camera streams' codecs, from their holds, by camera.
 pub(crate) type Codecs = Arc<Mutex<HashMap<Uuid, String>>>;
 
@@ -38,11 +44,23 @@ struct State {
     close_waiters: Mutex<HashMap<Uuid, Vec<oneshot::Sender<()>>>>,
 }
 
-/// One recording session's names.
+/// One recording session's names and timeline.
 struct Naming {
     session: String,
     next: u32,
     indexes: HashMap<PathBuf, i32>,
+    /// Start times given to the open Chunks, Unix microseconds.
+    starts: HashMap<PathBuf, i64>,
+    /// The end of the last closed Chunk.
+    last: Option<Last>,
+}
+
+/// The end of a session's last closed Chunk.
+#[derive(Clone, Copy, Debug)]
+struct Last {
+    end_us: i64,
+    /// The recorder noted missing footage after it.
+    gap: bool,
 }
 
 impl Naming {
@@ -51,8 +69,35 @@ impl Naming {
             session: Utc::now().format("%Y%m%dT%H%M%S").to_string(),
             next: 0,
             indexes: HashMap::new(),
+            starts: HashMap::new(),
+            last: None,
         }
     }
+}
+
+/// The start time of a Chunk whose first frame arrived at `wall_us`.
+///
+/// The recorder stamps a Chunk with the wall clock when its first frame
+/// arrives, while the frames inside follow the camera's clock. A frame that
+/// arrives late would start its Chunk late and make it overlap the next one.
+/// So a Chunk that continues the last one starts where that one ended, and
+/// after a gap it starts at the wall clock, never before the last one ended.
+fn chunk_start(last: Option<Last>, wall_us: i64) -> i64 {
+    match last {
+        None => wall_us,
+        Some(l) if l.gap => wall_us.max(l.end_us),
+        Some(l) if wall_us > l.end_us.saturating_add(REANCHOR_US) => wall_us,
+        Some(l) => l.end_us,
+    }
+}
+
+/// The media duration of the Chunk at `path`, from its first frame to the
+/// end of its last, in microseconds.
+fn media_duration_us(path: &Path) -> Option<i64> {
+    let info = reeflow::mp4_inspect(path).ok()?;
+    i64::try_from(info.duration.as_micros())
+        .ok()
+        .filter(|d| *d > 0)
 }
 
 impl Disk {
@@ -159,20 +204,24 @@ impl State {
                 let Ok(camera_id) = camera.parse::<Uuid>() else {
                     return;
                 };
-                let chunk_index = self
-                    .naming
-                    .lock()
-                    .unwrap()
-                    .get(&camera_id)
-                    .and_then(|n| n.indexes.get(path).copied())
-                    .unwrap_or(0);
+                let (chunk_index, start_us) = {
+                    let mut naming = self.naming.lock().unwrap();
+                    match naming.get_mut(&camera_id) {
+                        Some(n) => {
+                            let start_us = chunk_start(n.last, *started_us);
+                            n.starts.insert(path.clone(), start_us);
+                            (n.indexes.get(path).copied().unwrap_or(0), start_us)
+                        }
+                        None => (0, *started_us),
+                    }
+                };
                 let codec = self.codecs.lock().unwrap().get(&camera_id).cloned();
                 self.open_chunks.lock().unwrap().insert(camera_id);
                 let _ = tx.send(RecordingChunkEvent::Opened {
                     camera_id,
                     file_path: path.to_string_lossy().into_owned(),
                     chunk_index,
-                    start_time: unix_us(*started_us),
+                    start_time: unix_us(start_us),
                     codec,
                 });
             }
@@ -187,14 +236,25 @@ impl State {
                 let Ok(camera_id) = camera.parse::<Uuid>() else {
                     return;
                 };
+                let duration_us = media_duration_us(path).unwrap_or(*duration_us);
+                let mut start_us = *started_us;
                 if let Some(n) = self.naming.lock().unwrap().get_mut(&camera_id) {
                     n.indexes.remove(path);
+                    if let Some(s) = n.starts.remove(path) {
+                        start_us = s;
+                    }
+                    if *frames > 0 {
+                        n.last = Some(Last {
+                            end_us: start_us.saturating_add(duration_us),
+                            gap: false,
+                        });
+                    }
                 }
                 let closed = Closed {
                     path,
-                    started_us: *started_us,
+                    started_us: start_us,
                     frames: *frames,
-                    duration_us: *duration_us,
+                    duration_us,
                     bytes: *bytes,
                 };
                 let _ = tx.send(closed_event(camera_id, &closed));
@@ -211,6 +271,12 @@ impl State {
             }
             RecorderEvent::Gap { camera, cause } => {
                 tracing::warn!(camera_id = %camera, ?cause, "Gap in the recording");
+                if let Ok(camera_id) = camera.parse::<Uuid>() {
+                    let mut naming = self.naming.lock().unwrap();
+                    if let Some(last) = naming.get_mut(&camera_id).and_then(|n| n.last.as_mut()) {
+                        last.gap = true;
+                    }
+                }
             }
             RecorderEvent::QueueHigh { camera } => {
                 tracing::warn!(camera_id = %camera, "Recording disk falling behind");
@@ -340,5 +406,24 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_chunk_continues_the_last_one_and_starts_at_the_wall_clock_only_after_a_gap() {
+        let ended = |gap| {
+            Some(Last {
+                end_us: 1_000_000_000,
+                gap,
+            })
+        };
+        assert_eq!(chunk_start(None, 5), 5);
+        // A first frame that arrived 4 s late, or early, still continues the last Chunk.
+        assert_eq!(chunk_start(ended(false), 1_004_000_000), 1_000_000_000);
+        assert_eq!(chunk_start(ended(false), 996_000_000), 1_000_000_000);
+        // Further behind than a stall allows: the camera's clock drifted.
+        assert_eq!(chunk_start(ended(false), 1_011_000_000), 1_011_000_000);
+        // After missing footage the wall clock shows the gap, but never an overlap.
+        assert_eq!(chunk_start(ended(true), 1_003_000_000), 1_003_000_000);
+        assert_eq!(chunk_start(ended(true), 999_000_000), 1_000_000_000);
     }
 }

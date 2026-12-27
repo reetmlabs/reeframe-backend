@@ -648,7 +648,9 @@ components:
           format: uuid
           type: string
         intervals:
-          description: Oldest first; gaps of up to 5 seconds are joined.
+          description: |-
+            Oldest first; gaps of up to 1 second are joined, so an outage of a few
+            seconds shows.
           items:
             $ref: '#/components/schemas/RecordedInterval'
           type: array

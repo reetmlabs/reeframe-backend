@@ -332,7 +332,8 @@ pub struct CameraCoverageDto {
     pub camera_id: Uuid,
     /// Whether the camera is recording now.
     pub recording: bool,
-    /// Oldest first; gaps of up to 5 seconds are joined.
+    /// Oldest first; gaps of up to 1 second are joined, so an outage of a few
+    /// seconds shows.
     pub intervals: Vec<RecordedIntervalDto>,
 }
 
