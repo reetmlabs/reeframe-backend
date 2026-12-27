@@ -112,7 +112,7 @@ curl -X POST localhost:8080/cameras/$CAM/restream/start -H "authorization: Beare
 # {"quality":"sub","restream_url":"rtsp://<host>:8554/<camera>/sub"}
 ```
 
-With `media.engine = "reeflow"` the restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
+The restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
 
 For a quick live start, set the camera's sub stream to a keyframe every 1 s ([docs/configuration.md](docs/configuration.md#camera-settings-for-live-view)).
 
@@ -126,7 +126,7 @@ To connect the backend to a Reeframe Coordinator, create an enrollment code for 
 
 ## Installing a package
 
-Each release has a `.deb` for Ubuntu 24.04 (amd64), a `.tar.gz` archive, and `SHA256SUMS` covering them. Both need glibc 2.38 or newer, which the reeflow SDK libraries require, so Debian 12 (glibc 2.36) isn't supported for now. The service reads its secrets from `/etc/reeframe/env`, so write that file first:
+Supported systems: Ubuntu 24.04 natively, and Debian 12 through the Docker image (`install.sh --docker` from the Reeframe installer, from 0.4.0). Each release has a `.deb` for Ubuntu 24.04 (amd64), a `.tar.gz` archive, and `SHA256SUMS` covering them. Both need glibc 2.38 or newer, which the reeflow SDK libraries require; Debian 12 has glibc 2.36, so it runs the backend in the Docker image, which is based on Ubuntu 24.04. The service reads its secrets from `/etc/reeframe/env`, so write that file first:
 
 ```bash
 sudo install -d -m 0755 /etc/reeframe

@@ -3,9 +3,9 @@
 //! The Resource Manager applies a *Minimum Activation Principle*: a shared
 //! resource (camera pipeline, ring-buffer, analytics branch, destination pool)
 //! is started the first time its reference count goes from 0 -> 1 and stopped
-//! when it drops back from 1 -> 0. This avoids duplicate GStreamer
-//! pipelines or connection pools when multiple VMS pipelines reference the
-//! same camera or destination.
+//! when it drops back from 1 -> 0. This avoids opening a camera or a
+//! connection pool twice when multiple VMS pipelines reference the same
+//! camera or destination.
 //!
 //! [`ResourceId`] is the key into the Resource Manager's [`DashMap`].
 //! [`ResourceEntry`] holds the mutable state for each resource.
@@ -35,11 +35,11 @@ pub enum RingBufferMode {
 pub enum ResourceId {
     /// An external source adapter (MQTT, Home Assistant WebSocket, HTTP poller, etc.).
     Source(Uuid),
-    /// The GStreamer pipeline for a camera (`rtspsrc -> rtph264depay -> tee`).
+    /// A camera's streams, opened once on the reeflow engine and shared.
     CameraPipeline(Uuid),
-    /// The ring-buffer `appsink` branch and its drain task for a camera.
+    /// The ring buffer fed from a camera's main stream.
     RingBuffer(Uuid),
-    /// The analytics `appsink` branch for a camera (feeds the `AnalyticsProvider`).
+    /// The decoded frames of a camera that feed the `AnalyticsProvider`.
     AnalyticsBranch(Uuid),
     /// A destination connection pool (S3 client, SMTP transport, webhook client, etc.).
     DestinationPool(Uuid),

@@ -11,7 +11,7 @@
 //! - [`std::io::Error`] -> [`VmsError::Io`]
 //! - [`serde_json::Error`] -> [`VmsError::Serialization`]
 //!
-//! Other conversions (SeaORM, GStreamer, etc.) live in the crates that introduce
+//! Other conversions (SeaORM, reeflow, etc.) live in the crates that introduce
 //! those dependencies, which keeps them out of `vms-core`.
 
 use uuid::Uuid;
@@ -91,7 +91,7 @@ pub enum VmsError {
     #[error("DAG validation failed: {0}")]
     DagValidation(String),
 
-    /// An error occurred in the media pipeline (GStreamer, FFmpeg, etc.).
+    /// An error occurred in the media engine (reeflow) or a media file.
     #[error("media error: {0}")]
     Media(String),
 

@@ -14,7 +14,7 @@
 //!
 //! | Entity module | Table | Notes |
 //! |---|---|---|
-//! | [`entities::camera`] | `cameras` | GStreamer pipeline source; stores encrypted RTSP password |
+//! | [`entities::camera`] | `cameras` | RTSP cameras opened on the reeflow engine; stores encrypted RTSP password |
 //! | [`entities::source`] | `sources` | External source adapters (MQTT, webhook, HA WS, etc.) |
 //! | [`entities::destination`] | `destinations` | Transport targets (S3, SFTP, Telegram, Email, etc.) |
 //! | [`entities::contact`] | `contacts` | Individual notification recipients |
