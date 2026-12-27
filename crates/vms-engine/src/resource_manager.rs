@@ -26,7 +26,7 @@ const DEFAULT_RING_BUFFER_SECS: u32 = 30;
 ///
 /// A resource is started when its ref count goes 0 -> 1 and stopped when it
 /// drops back 1 -> 0, so multiple VMS pipelines referencing the same camera or
-/// destination share one GStreamer pipeline or connection pool.
+/// destination share one camera session or connection pool.
 pub struct ResourceManager {
     entries: DashMap<ResourceId, ResourceEntry>,
     /// Per-resource watch channel used to park concurrent `acquire` callers while

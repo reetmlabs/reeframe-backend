@@ -102,11 +102,11 @@ impl RingBuffer {
 
 // -- RingBufferManager --
 
-/// Manages one [`RingBuffer`] per camera, backed by GStreamer appsink branches.
+/// Manages one [`RingBuffer`] per camera, fed from its main stream.
 ///
-/// Each `start` call creates a buffer and attaches an appsink branch to the
-/// camera's live tee via [`MediaManager`]. Each `stop` call detaches the branch
-/// and drops the buffer.
+/// Each `start` call creates a buffer and feeds the camera's main stream into
+/// it via [`MediaManager`]. Each `stop` call stops the feed and drops the
+/// buffer.
 pub struct RingBufferManager {
     buffers: DashMap<Uuid, Arc<Mutex<RingBuffer>>>,
     media: Arc<crate::MediaManager>,
@@ -123,7 +123,7 @@ impl RingBufferManager {
     /// Start buffering frames for `camera_id`.
     ///
     /// Creates a [`RingBuffer`] sized to hold `duration_secs` of footage and
-    /// attaches an appsink branch to the camera's live GStreamer tee. If the
+    /// feeds the camera's main stream into it. If the
     /// camera is already being buffered, its capacity is grown to
     /// `duration_secs` instead. It is never shrunk, so one caller's smaller
     /// `duration_secs` cannot discard history another caller needs.
@@ -161,7 +161,7 @@ impl RingBufferManager {
 
     /// Stop buffering frames for `camera_id` and drop the stored frames.
     ///
-    /// Detaches the appsink branch from the GStreamer tee. No-op if no buffer
+    /// Stops the feed from the camera's main stream. No-op if no buffer
     /// exists for this camera.
     pub fn stop(&self, camera_id: Uuid) -> Result<(), VmsError> {
         if self.buffers.remove(&camera_id).is_none() {

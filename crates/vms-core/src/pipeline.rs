@@ -192,7 +192,7 @@ pub struct PipelineTrigger {
 #[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 pub struct PipelineCameraRef {
     pub camera_id: Uuid,
-    /// Pipeline has an `extract_clip` node, so it needs the ring-buffer appsink branch.
+    /// Pipeline has an `extract_clip` node, so it needs the camera's ring buffer.
     pub needs_ring_buffer: bool,
     /// Seconds the ring buffer must hold to satisfy every `extract_clip`
     /// node referencing this camera: `pre_event_secs +
