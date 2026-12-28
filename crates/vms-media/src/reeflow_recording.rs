@@ -23,6 +23,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// so it means the camera's clock drifted.
 const REANCHOR_US: i64 = 10_000_000;
 
+/// A Chunk start moved further than this from the recorder's is logged. The
+/// recorder keeps rotated Chunks on one timeline, so it should not happen.
+const MOVED_US: i64 = 1_000;
+
 /// The camera streams' codecs, from their holds, by camera.
 pub(crate) type Codecs = Arc<Mutex<HashMap<Uuid, String>>>;
 
@@ -42,6 +46,8 @@ struct State {
     codecs: Codecs,
     /// Waiting for a camera's open Chunk to close.
     close_waiters: Mutex<HashMap<Uuid, Vec<oneshot::Sender<()>>>>,
+    /// Chunk starts moved off the recorder's by more than [`MOVED_US`].
+    moved_starts: std::sync::atomic::AtomicUsize,
 }
 
 /// One recording session's names and timeline.
@@ -75,13 +81,12 @@ impl Naming {
     }
 }
 
-/// The start time of a Chunk whose first frame arrived at `wall_us`.
+/// The start time of a Chunk the recorder stamped `wall_us`.
 ///
-/// The recorder stamps a Chunk with the wall clock when its first frame
-/// arrives, while the frames inside follow the camera's clock. A frame that
-/// arrives late would start its Chunk late and make it overlap the next one.
-/// So a Chunk that continues the last one starts where that one ended, and
-/// after a gap it starts at the wall clock, never before the last one ended.
+/// A Chunk that continues the last one starts where that one ended, and after
+/// a gap it starts at the wall clock, never before the last one ended. The
+/// recorder already keeps rotated Chunks on one timeline, so this only guards
+/// against overlaps, and moving a start is logged.
 fn chunk_start(last: Option<Last>, wall_us: i64) -> i64 {
     match last {
         None => wall_us,
@@ -101,6 +106,14 @@ fn media_duration_us(path: &Path) -> Option<i64> {
 }
 
 impl Disk {
+    /// How many Chunk starts were moved off the recorder's.
+    #[cfg(test)]
+    pub(crate) fn moved_starts(&self) -> usize {
+        self.state
+            .moved_starts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Starts the recorder for `dir` and recovers Chunks a crash left open,
     /// before anything records into it.
     pub(crate) fn start(
@@ -209,6 +222,15 @@ impl State {
                     match naming.get_mut(&camera_id) {
                         Some(n) => {
                             let start_us = chunk_start(n.last, *started_us);
+                            if (start_us - *started_us).abs() > MOVED_US {
+                                self.moved_starts
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                tracing::warn!(
+                                    camera_id = %camera_id,
+                                    moved_ms = (start_us - *started_us) / 1_000,
+                                    "Moved a recording Chunk's start to keep it from overlapping the last one"
+                                );
+                            }
                             n.starts.insert(path.clone(), start_us);
                             (n.indexes.get(path).copied().unwrap_or(0), start_us)
                         }

@@ -1164,7 +1164,7 @@ mod tests {
     #[tokio::test]
     async fn chunks_stay_on_one_timeline_through_a_stall_and_a_10_s_outage() {
         use std::time::Duration;
-        use vms_core::RecordingChunkEvent::{Closed, Discarded, Opened};
+        use vms_core::RecordingChunkEvent::Opened;
 
         let dir = ScratchDir::new("reeflow-camera-down");
         let (media, mut chunks) = reeflow_recorder(&dir.0);
@@ -1227,11 +1227,72 @@ mod tests {
         media.stop_recording(cam).await.unwrap();
         drain(&mut chunks, &mut events);
 
-        let mut timeline: Vec<(
-            String,
-            chrono::DateTime<chrono::Utc>,
-            Option<chrono::DateTime<chrono::Utc>>,
-        )> = Vec::new();
+        let timeline = chunk_timeline(events);
+        assert!(timeline.len() >= 6, "{} chunks", timeline.len());
+        let gaps = chunk_gaps(&timeline);
+        // The outage shows as a gap; late frames don't.
+        assert!(gaps.iter().any(|g| *g >= 9_000), "gaps of {gaps:?} ms");
+        assert_eq!(gaps.len(), 1, "gaps of {gaps:?} ms");
+        // The recorder keeps rotated Chunks on one timeline itself, so the
+        // overlap guard has nothing to move.
+        assert_eq!(media.reeflow.moved_chunk_starts(), 0);
+        media.shutdown().await.unwrap();
+    }
+
+    /// A camera that skips 2 s of frames in the middle of a Chunk leaves a
+    /// gap in the recording longer than coverage joins up (1 s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jump_inside_a_chunk_shows_as_a_gap() {
+        use std::time::Duration;
+        use vms_core::RecordingChunkEvent::Opened;
+
+        let dir = ScratchDir::new("reeflow-jump");
+        let (media, mut chunks) = reeflow_recorder(&dir.0);
+        let cam = Uuid::new_v4();
+        let proxy = CuttableProxy::new(tcp_camera());
+        let url = format!("rtsp://127.0.0.1:{}/cam", proxy.port);
+        media.start_recording(cam, &url, None).await.unwrap();
+
+        let mut events = Vec::new();
+        let mut opened = 0;
+        while opened < 2 {
+            let e = next_chunk_event(&mut chunks, 30).await;
+            opened += usize::from(matches!(e, Opened { .. }));
+            events.push(e);
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        proxy.drop_ms(2000).await;
+        while opened < 4 {
+            let e = next_chunk_event(&mut chunks, 30).await;
+            opened += usize::from(matches!(e, Opened { .. }));
+            events.push(e);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        media.stop_recording(cam).await.unwrap();
+        while let Ok(e) = chunks.try_recv() {
+            events.push(e);
+        }
+
+        let timeline = chunk_timeline(events);
+        let gaps = chunk_gaps(&timeline);
+        assert_eq!(gaps.len(), 1, "gaps of {gaps:?} ms");
+        assert!((1_500..5_000).contains(&gaps[0]), "gaps of {gaps:?} ms");
+        assert_eq!(media.reeflow.moved_chunk_starts(), 0);
+        media.shutdown().await.unwrap();
+    }
+
+    /// A Chunk's path, start and end, from its events.
+    type TimelineChunk = (
+        String,
+        chrono::DateTime<chrono::Utc>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    );
+
+    /// The Chunks in `events` as (path, start, end), in order, without the
+    /// discarded ones.
+    fn chunk_timeline(events: Vec<vms_core::RecordingChunkEvent>) -> Vec<TimelineChunk> {
+        use vms_core::RecordingChunkEvent::{Closed, Discarded, Opened};
+        let mut timeline = Vec::new();
         for event in events {
             match event {
                 Opened {
@@ -1250,7 +1311,25 @@ mod tests {
                 Discarded { file_path, .. } => timeline.retain(|c| c.0 != file_path),
             }
         }
-        assert!(timeline.len() >= 6, "{} chunks", timeline.len());
+        timeline
+    }
+
+    /// The gaps between consecutive Chunks in ms, after checking that none
+    /// overlap, that each one's times match its media, and that no Chunk
+    /// hides a jump of more than 500 ms (its media longer than its frames).
+    fn chunk_gaps(timeline: &[TimelineChunk]) -> Vec<i64> {
+        for (path, start, end) in timeline {
+            let end = end.unwrap_or_else(|| panic!("{path} never closed"));
+            let info = reeflow::mp4_inspect(std::path::Path::new(path)).unwrap();
+            let media_us = info.duration.as_micros() as i64;
+            assert_eq!((end - *start).num_microseconds(), Some(media_us), "{path}");
+            let (num, den) = info.fps.unwrap();
+            let frames_us = info.frames as i64 * 1_000_000 * i64::from(den) / i64::from(num);
+            assert!(
+                media_us - frames_us < 500_000,
+                "{path} has {media_us} us of media for {frames_us} us of frames"
+            );
+        }
         let mut gaps = Vec::new();
         for pair in timeline.windows(2) {
             let (prev_end, next_start) = (pair[0].2.unwrap(), pair[1].1);
@@ -1265,18 +1344,7 @@ mod tests {
                 gaps.push(gap);
             }
         }
-        // The outage shows as a gap; late frames don't.
-        assert!(gaps.iter().any(|g| *g >= 9_000), "gaps of {gaps:?} ms");
-        assert_eq!(gaps.len(), 1, "gaps of {gaps:?} ms");
-        for (path, start, end) in &timeline {
-            let end = end.unwrap_or_else(|| panic!("{path} never closed"));
-            let media_us = reeflow::mp4_inspect(std::path::Path::new(path))
-                .unwrap()
-                .duration
-                .as_micros() as i64;
-            assert_eq!((end - *start).num_microseconds(), Some(media_us), "{path}");
-        }
-        media.shutdown().await.unwrap();
+        gaps
     }
 
     /// The first motion event for `cam` within `secs` seconds.
@@ -1671,6 +1739,9 @@ mod tests {
         over_limit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Holds back what the camera sends, like a stalled network.
         paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Drops whole frames from the camera's RTP over TCP and renumbers
+        /// the packets after them, like a camera that skips frames.
+        dropping: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl CuttableProxy {
@@ -1695,6 +1766,8 @@ mod tests {
             let live = Arc::new(AtomicUsize::new(0));
             let paused = Arc::new(AtomicBool::new(false));
             let pause = paused.clone();
+            let dropping = Arc::new(AtomicBool::new(false));
+            let drop_rtp = dropping.clone();
             std::thread::spawn(move || {
                 for client in listener.incoming().flatten() {
                     if refuse.load(Ordering::SeqCst) {
@@ -1716,20 +1789,40 @@ mod tests {
                         let mut to = to.try_clone().unwrap();
                         let live = live.clone();
                         let pause = pause.clone();
+                        let drop_rtp = drop_rtp.clone();
                         std::thread::spawn(move || {
                             use std::io::{Read, Write};
                             let mut buf = [0u8; 16 * 1024];
+                            // What the camera sent, cut into RTSP messages and
+                            // interleaved packets so whole packets can be dropped.
+                            let mut pending = Vec::new();
+                            let mut skip = FrameSkip::default();
                             loop {
                                 while i == 1 && pause.load(Ordering::SeqCst) {
                                     std::thread::sleep(std::time::Duration::from_millis(10));
                                 }
-                                match from.read(&mut buf) {
+                                let n = match from.read(&mut buf) {
                                     Ok(0) | Err(_) => break,
-                                    Ok(n) => {
-                                        if to.write_all(&buf[..n]).is_err() {
-                                            break;
-                                        }
+                                    Ok(n) => n,
+                                };
+                                if i == 0 {
+                                    if to.write_all(&buf[..n]).is_err() {
+                                        break;
                                     }
+                                    continue;
+                                }
+                                pending.extend_from_slice(&buf[..n]);
+                                let mut failed = false;
+                                while let Some(len) = interleaved_unit_len(&pending) {
+                                    let mut unit: Vec<u8> = pending.drain(..len).collect();
+                                    let want = drop_rtp.load(Ordering::SeqCst);
+                                    if skip.pass(&mut unit, want) && to.write_all(&unit).is_err() {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                if failed {
+                                    break;
                                 }
                             }
                             to.shutdown(std::net::Shutdown::Both).ok();
@@ -1747,7 +1840,16 @@ mod tests {
                 refusing,
                 over_limit,
                 paused,
+                dropping,
             }
+        }
+
+        /// Skips the camera's frames for about `ms`, so its stream jumps ahead.
+        async fn drop_ms(&self, ms: u64) {
+            use std::sync::atomic::Ordering;
+            self.dropping.store(true, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            self.dropping.store(false, Ordering::SeqCst);
         }
 
         /// Holds back the camera's data for `ms`, then lets it through at once.
@@ -1775,6 +1877,59 @@ mod tests {
                 stream.shutdown(std::net::Shutdown::Both).ok();
             }
         }
+    }
+
+    /// Drops whole frames from interleaved RTP while asked to, and renumbers
+    /// the packets after them so no packet looks lost.
+    #[derive(Default)]
+    struct FrameSkip {
+        /// Per RTP channel: dropping now, packets dropped so far, and whether
+        /// the last packet ended a frame.
+        channels: std::collections::HashMap<u8, (bool, u16, bool)>,
+    }
+
+    impl FrameSkip {
+        /// Whether to send `unit`, renumbered.
+        fn pass(&mut self, unit: &mut [u8], want: bool) -> bool {
+            // RTCP is on odd channels; RTP headers are 12 bytes.
+            if unit[0] != b'$' || unit[1] % 2 == 1 || unit.len() < 16 {
+                return true;
+            }
+            let (dropping, dropped, frame_start) =
+                self.channels.entry(unit[1]).or_insert((false, 0, true));
+            if *frame_start {
+                *dropping = want;
+            }
+            *frame_start = unit[5] & 0x80 != 0;
+            if *dropping {
+                *dropped = dropped.wrapping_add(1);
+                return false;
+            }
+            let seq = u16::from_be_bytes([unit[6], unit[7]]).wrapping_sub(*dropped);
+            unit[6..8].copy_from_slice(&seq.to_be_bytes());
+            true
+        }
+    }
+
+    /// The length of the first whole unit in what an RTSP server sent over
+    /// TCP: a `$` interleaved packet, or a message with its body. `None` until
+    /// it has all arrived.
+    fn interleaved_unit_len(data: &[u8]) -> Option<usize> {
+        if data.first()? == &b'$' {
+            let len = u16::from_be_bytes([*data.get(2)?, *data.get(3)?]) as usize;
+            return (data.len() >= 4 + len).then_some(4 + len);
+        }
+        let head = data.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let body = String::from_utf8_lossy(&data[..head])
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        (data.len() >= head + body).then_some(head + body)
     }
 
     /// Loops a 160x120 H.264 clip, 10 fps with a keyframe per second, over

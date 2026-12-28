@@ -625,6 +625,12 @@ impl ReeflowMedia {
             .map(|o| *o.link.borrow())
     }
 
+    /// How many recording Chunk starts were moved off the recorder's.
+    #[cfg(test)]
+    pub(crate) fn moved_chunk_starts(&self) -> usize {
+        self.disk.moved_starts()
+    }
+
     /// The codec of a stream that already sent video.
     pub(crate) fn current_codec(&self, camera_id: Uuid, quality: StreamQuality) -> Option<String> {
         self.open
