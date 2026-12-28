@@ -11,6 +11,7 @@ mod reconnect;
 mod system_events;
 #[cfg(test)]
 mod test_ca;
+mod tls;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use vms_sources::SourceManager;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tls::install_default();
     // A subcommand (`token ...` or `enroll ...`) does one thing and exits. With no subcommand the full daemon starts, which is
     // how systemd and docker invoke the binary.
     if let Some(command) = cli::Cli::parse().command {

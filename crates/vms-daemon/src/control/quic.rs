@@ -120,9 +120,7 @@ pub(super) fn client_config(
         rcgen::CertificateParams::new(vec!["reeframe-backend".into()])?.self_signed(&key_pair)?;
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()));
 
-    // Chosen explicitly because the dependency tree also enables aws-lc-rs,
-    // and rustls refuses to guess between two installed providers.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)

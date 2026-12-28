@@ -5,7 +5,7 @@ use minijinja::Environment;
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path as OsPath,
-    MultipartUpload, ObjectStore, PutPayload,
+    MultipartUpload, ObjectStoreExt, PutPayload,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::UnboundedSender;
