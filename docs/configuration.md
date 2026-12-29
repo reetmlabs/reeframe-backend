@@ -80,7 +80,7 @@ Generate it with `openssl rand -base64 32`.
 | `data_dir` | `.` | Directory for files the backend makes itself: the generated API certificate and key (`tls/`) and the first-run `setup-token`. Relative to the working directory, which is `/var/lib/reeframe` for the Debian package and the Docker image. Set it (`VMS_DATA_DIR`) to run the backend as a normal user from elsewhere. |
 | `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. Changes apply on restart. |
 
-Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are always available at `/metrics`.
+Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are at `/metrics`, open to the same machine and behind an API key or bearer token for everyone else.
 
 ## Changing settings at runtime
 

@@ -62,7 +62,8 @@ fn body_content_type(format: Option<&NotificationFormat>) -> &'static str {
 /// If the upstream node produced an **artifact file** and no text is available,
 /// the raw file bytes are posted with `Content-Type: application/octet-stream`.
 ///
-/// On success `NodeOutput::metadata` contains `url` and the HTTP status code.
+/// On success `NodeOutput::metadata` contains the HTTP status code. The URL is
+/// left out of logs and metadata, since it can carry a token.
 pub async fn deliver(
     node_id: NodeId,
     dest: &destination::Model,
@@ -152,10 +153,9 @@ pub async fn deliver(
         Ok(r) => {
             let status = r.status();
             if status.is_success() {
-                tracing::info!(node_id = %node_id, dest_id = %dest.id, %url, http_status = %status, "Webhook: delivered");
-                NodeOutput::success(node_id).with_metadata(
-                    serde_json::json!({ "url": url, "http_status": status.as_u16() }),
-                )
+                tracing::info!(node_id = %node_id, dest_id = %dest.id, http_status = %status, "Webhook: delivered");
+                NodeOutput::success(node_id)
+                    .with_metadata(serde_json::json!({ "http_status": status.as_u16() }))
             } else {
                 let body = r.text().await.unwrap_or_default();
                 NodeOutput::failure(node_id, format!("webhook: HTTP {status}: {body}"))
