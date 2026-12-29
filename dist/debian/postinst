@@ -39,6 +39,9 @@ case "$1" in
 # VMS_DATABASE__URL=sqlite:///var/lib/reeframe/reeframe.db?mode=rwc
 # VMS_MEDIA__RECORDING_DIR=/var/lib/reeframe/recordings
 # VMS_API__BIND=0.0.0.0:8080
+# Serve your own certificate instead of the generated self-signed one:
+# VMS_API__TLS_CERT_FILE=/etc/reeframe/api.crt
+# VMS_API__TLS_KEY_FILE=/etc/reeframe/api.key
 # VMS_RTSP__BIND=0.0.0.0:8554
 # VMS_LOG_LEVEL=info
 EOF
@@ -74,6 +77,15 @@ EOF
                 echo "reeframe: set them (openssl rand -base64 32), then run: systemctl restart reeframe.service"
             elif ! systemctl restart reeframe.service || ! { sleep 3; systemctl is-active --quiet reeframe.service; }; then
                 echo "reeframe: the service did not start, see: journalctl -u reeframe.service"
+            else
+                # The API certificate is made on the first start; clients pin its fingerprint.
+                fingerprint=$(cd /var/lib/reeframe && set -a && . /etc/reeframe/env && set +a \
+                    && /usr/bin/vms-daemon fingerprint 2>/dev/null) || fingerprint=""
+                if [ -n "$fingerprint" ]; then
+                    echo "reeframe: the API serves HTTPS on port 8080. Certificate SHA-256 fingerprint:"
+                    echo "reeframe:   $fingerprint"
+                    echo "reeframe: check that your app shows the same fingerprint before you accept it."
+                fi
             fi
         fi
         ;;

@@ -91,28 +91,30 @@ docker compose exec vms /usr/lib/reeframe/fetch-openh264   # optional, for H.264
 
 Keep both keys. The encryption key protects stored camera credentials, and changing it makes them unreadable.
 
-The API listens on `:8080` and the RTSP restream on `:8554`. Create the first admin, then log in:
+The API serves HTTPS on `:8080` and the RTSP restream listens on `:8554`. Unless you configure a certificate, the backend makes a self-signed one on its first start and logs its SHA-256 fingerprint; `docker compose exec vms vms-daemon fingerprint` prints it again. Compare it with what your client shows before trusting the connection. The examples below use `curl -k`, which skips that check, so only run them on the backend's own machine.
+
+Create the first admin, then log in:
 
 ```bash
-curl -X POST localhost:8080/auth/setup -H 'content-type: application/json' \
+curl -k -X POST https://localhost:8080/auth/setup -H 'content-type: application/json' \
   -d '{"username":"admin","password":"change-me-please"}'
-TOKEN=$(curl -s -X POST localhost:8080/auth/login -H 'content-type: application/json' \
+TOKEN=$(curl -ks -X POST https://localhost:8080/auth/login -H 'content-type: application/json' \
   -d '{"username":"admin","password":"change-me-please"}' | jq -r .access_token)
 ```
 
 Add a camera, record it, and get a live view URL:
 
 ```bash
-CAM=$(curl -s -X POST localhost:8080/cameras -H "authorization: Bearer $TOKEN" \
+CAM=$(curl -ks -X POST https://localhost:8080/cameras -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"name":"Front door","rtsp_url":"rtsp://192.168.1.10/stream1","sub_rtsp_url":"rtsp://192.168.1.10/stream2","username":"admin","password":"camera-password"}' \
   | jq -r .id)
-curl -X POST localhost:8080/cameras/$CAM/recording/start -H "authorization: Bearer $TOKEN"
-curl -X POST localhost:8080/cameras/$CAM/restream/start -H "authorization: Bearer $TOKEN"
+curl -k -X POST https://localhost:8080/cameras/$CAM/recording/start -H "authorization: Bearer $TOKEN"
+curl -k -X POST https://localhost:8080/cameras/$CAM/restream/start -H "authorization: Bearer $TOKEN"
 # {"quality":"sub","restream_url":"rtsp://<host>:8554/<camera>/sub"}
 ```
 
-The restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
+The restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl -k https://localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
 
 For a quick live start, set the camera's sub stream to a keyframe every 1 s ([docs/configuration.md](docs/configuration.md#camera-settings-for-live-view)).
 

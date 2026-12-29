@@ -33,6 +33,8 @@ pub enum Command {
     },
     /// Register this backend with a Coordinator using a one-time enrollment code.
     Enroll(EnrollArgs),
+    /// Print the SHA-256 fingerprint of the API's TLS certificate, which clients pin.
+    Fingerprint,
 }
 
 #[derive(Args)]
@@ -80,6 +82,16 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     let cfg = config::load().map_err(|e| anyhow::anyhow!(e))?;
     match command {
         Command::Token { action } => run_token(&cfg.database.url, action).await,
+        Command::Fingerprint => {
+            let cert = crate::api_tls::load(&cfg.api, &cfg.data_dir)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no API certificate yet; the daemon generates one on first start in {}",
+                    cfg.data_dir.join(crate::api_tls::GENERATED_CERT).display()
+                )
+            })?;
+            println!("{}", cert.fingerprint);
+            Ok(())
+        }
         Command::Enroll(args) => {
             let coordinator = args.coordinator.clone();
             let result = enroll::run(
