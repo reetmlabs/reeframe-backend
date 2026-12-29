@@ -93,7 +93,7 @@ curl -k -X PATCH https://localhost:8080/system/settings -H "authorization: Beare
 
 The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned or stored in the database. `database.url` and `encryption_key` can only be set in a file or the environment.
 
-`POST /system/config-file` replaces `./reeframe.toml` with an uploaded TOML file, after backing up the old one. The upload is rejected unchanged if it doesn't parse.
+`POST /system/config-file` takes a TOML file in the shape of `reeframe.toml` that holds only the dynamic settings above, and stores them like `PATCH /system/settings`. Settings the file leaves out keep their value. It is rejected unchanged if it doesn't parse or has any other key, such as `encryption_key`, `database` or `network`; those can only be changed on the machine itself. The file on disk is never written.
 
 ## Per-camera settings
 

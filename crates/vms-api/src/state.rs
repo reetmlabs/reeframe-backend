@@ -18,8 +18,8 @@ use crate::auth::LocalJwtAuthProvider;
 use crate::coordinator_auth::CoordinatorJwksAuthProvider;
 
 /// Parses raw uploaded config-file bytes (`POST /system/config-file`) into
-/// `(key, value)` pairs for every known dynamic setting, or an error message
-/// if the upload doesn't deserialize onto `AppConfig`. Implemented in
+/// `(key, value)` pairs for the dynamic settings it holds, or an error
+/// message if it has another key or doesn't deserialize onto `AppConfig`. Implemented in
 /// `vms-daemon` (which owns `AppConfig`) and injected as a plain function
 /// because `vms-daemon` already depends on `vms-api`, so the reverse
 /// dependency is not possible.
@@ -59,9 +59,6 @@ pub struct AppState {
     /// a hot retention update. The setting is cold (changing it needs a
     /// restart), so caching it once is correct for the process lifetime.
     pub media_recording_dir: PathBuf,
-    /// On-disk path of the config file `POST /system/config-file` backs up
-    /// and replaces. Must match `vms_daemon::config::CONFIG_FILE_PATH`.
-    pub config_file_path: PathBuf,
     pub config_parser: Arc<ConfigFileParser>,
     pub user_repo: UserRepo,
     /// The one-time token first-run setup needs; empty once an admin exists.
