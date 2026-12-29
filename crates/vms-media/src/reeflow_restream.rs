@@ -22,27 +22,31 @@ impl std::fmt::Debug for RestreamCredentials {
     }
 }
 
-/// The server's rules: viewers from the LAN only, the paths in `served`
-/// only, with Digest and `credentials` when given. A trusted HTTP proxy is
-/// refused too: RTSP can't say who is behind it, and it may relay viewers
-/// from outside.
+/// Whether this reeflow SDK's RTSP server can serve RTSPS. Its server takes
+/// no TLS settings yet, so the restream is plain RTSP.
+pub const RTSPS_SUPPORTED: bool = false;
+
+/// RTSPS for the restream: the fingerprint of the certificate clients pin,
+/// and whether viewers outside the LAN may connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestreamTls {
+    /// SHA-256 of the leaf certificate, uppercase hex pairs joined by `:`.
+    pub fingerprint_sha256: String,
+    pub allow_outside: bool,
+}
+
+/// The server's rules: viewers from the LAN only, unless `allow_outside`,
+/// the paths in `served` only, with Digest and `credentials` when given.
 pub(crate) fn hosts(
     credentials: Option<RestreamCredentials>,
     served: Arc<Mutex<HashSet<String>>>,
     proxies: Arc<vms_core::net::TrustedProxies>,
+    allow_outside: bool,
 ) -> RtspHosts {
     let users = credentials.clone();
     RtspHosts {
         accept: Some(Box::new(move |peer: SocketAddr| {
-            if proxies.contains(peer.ip()) {
-                tracing::warn!(peer = %peer, "Refused an RTSP viewer through a trusted proxy, which can't name the viewer");
-                return false;
-            }
-            let lan = is_lan(peer.ip());
-            if !lan {
-                tracing::warn!(peer = %peer, "Refused an RTSP viewer from outside the LAN");
-            }
-            lan
+            accept_peer(peer, &proxies, allow_outside)
         })),
         path: Some(Box::new(move |path: &str, _peer| {
             path_access(&served, credentials.is_some(), path)
@@ -68,6 +72,24 @@ fn path_access(served: &Mutex<HashSet<String>>, digest: bool, path: &str) -> Pat
     }
 }
 
+/// Whether a viewer from `peer` may connect. A trusted HTTP proxy is refused
+/// even with `allow_outside`: RTSP can't say who is behind it.
+fn accept_peer(
+    peer: SocketAddr,
+    proxies: &vms_core::net::TrustedProxies,
+    allow_outside: bool,
+) -> bool {
+    if proxies.contains(peer.ip()) {
+        tracing::warn!(peer = %peer, "Refused an RTSP viewer through a trusted proxy, which can't name the viewer");
+        return false;
+    }
+    if allow_outside || is_lan(peer.ip()) {
+        return true;
+    }
+    tracing::warn!(peer = %peer, "Refused an RTSP viewer from outside the LAN");
+    false
+}
+
 /// True for addresses on the local network: private, loopback, link-local
 /// and IPv6 unique local.
 pub(crate) fn is_lan(ip: IpAddr) -> bool {
@@ -89,6 +111,18 @@ mod tests {
     use super::*;
 
     const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40000);
+
+    #[test]
+    fn outside_viewers_need_allow_outside_and_proxies_never_pass() {
+        let outside: SocketAddr = "8.8.8.8:5000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.5:5000".parse().unwrap();
+        let none = vms_core::net::TrustedProxies::default();
+        assert!(!accept_peer(outside, &none, false));
+        assert!(accept_peer(outside, &none, true));
+        assert!(accept_peer(lan, &none, false));
+        let proxy = vms_core::net::TrustedProxies::parse(&["192.168.1.5"]).unwrap();
+        assert!(!accept_peer(lan, &proxy, true));
+    }
 
     #[test]
     fn only_local_network_addresses_are_lan() {
@@ -124,7 +158,7 @@ mod tests {
         };
         let served = Arc::new(Mutex::new(HashSet::from(["cam1".to_string()])));
         let proxies = Arc::new(vms_core::net::TrustedProxies::parse(&["192.168.1.9"]).unwrap());
-        let h = hosts(Some(c.clone()), served.clone(), proxies.clone());
+        let h = hosts(Some(c.clone()), served.clone(), proxies.clone(), false);
         let (path, password, accept) = (h.path.unwrap(), h.password.unwrap(), h.accept.unwrap());
         assert_eq!(path("cam2", PEER), PathAccess::NotServed);
         assert_eq!(path("cam1", PEER), PathAccess::Digest);
@@ -137,7 +171,7 @@ mod tests {
         assert!(!accept("192.168.1.9:40000".parse().unwrap()));
 
         served.lock().unwrap().insert("cam1".into());
-        let open = hosts(None, served, proxies).path.unwrap();
+        let open = hosts(None, served, proxies, false).path.unwrap();
         assert_eq!(open("cam1", PEER), PathAccess::Open);
         assert!(!format!("{c:?}").contains("secret"));
     }

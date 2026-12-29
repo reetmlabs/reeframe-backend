@@ -158,6 +158,15 @@ pub struct RtspConfig {
     /// Port advertised in restream URLs, when it differs from the bind port.
     /// Set via VMS_RTSP__PUBLIC_PORT.
     pub public_port: Option<u16>,
+    /// Serve the restream as RTSPS with the API's certificate. Unset: the
+    /// install's default, plain RTSP for installs from before RTSPS.
+    /// Set via VMS_RTSP__TLS.
+    #[serde(default)]
+    pub tls: Option<bool>,
+    /// Let RTSPS viewers connect from outside the local network. Plain RTSP
+    /// is always LAN only. Set via VMS_RTSP__ALLOW_OUTSIDE.
+    #[serde(default)]
+    pub allow_outside: bool,
 }
 
 impl Default for RtspConfig {
@@ -166,6 +175,8 @@ impl Default for RtspConfig {
             bind: "0.0.0.0:8554".into(),
             public_host: None,
             public_port: None,
+            tls: None,
+            allow_outside: false,
         }
     }
 }
@@ -468,6 +479,8 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_RTSP__BIND`           | `rtsp.bind`                 |
 /// | `VMS_RTSP__PUBLIC_HOST`    | `rtsp.public_host`          |
 /// | `VMS_RTSP__PUBLIC_PORT`    | `rtsp.public_port`          |
+/// | `VMS_RTSP__TLS`            | `rtsp.tls`                  |
+/// | `VMS_RTSP__ALLOW_OUTSIDE`  | `rtsp.allow_outside`        |
 /// | `VMS_AUTH__MODE`           | `auth.mode`                 |
 /// | `VMS_AUTH__JWT_SECRET`     | `auth.jwt_secret`           |
 /// | `VMS_AUTH__JWKS_URL`       | `auth.jwks_url`             |

@@ -502,6 +502,11 @@ pub struct RestreamStartDto {
     /// a DESCRIBE waits for the camera's answer. `null` when the backend
     /// can't tell its own address.
     pub restream_url: Option<String>,
+    /// `rtsps` when the restream serves TLS, else `rtsp`.
+    pub scheme: &'static str,
+    /// SHA-256 of the RTSPS certificate to pin, uppercase hex pairs joined by
+    /// `:`; `null` for plain RTSP.
+    pub tls_fingerprint_sha256: Option<String>,
     /// `main` or `sub`, the stream actually served.
     pub quality: &'static str,
     /// The video codec, such as `H264` or `H265`: the stream's, or the one
@@ -578,8 +583,11 @@ pub async fn start_restream(
         StreamQuality::Main => "main",
         StreamQuality::Sub => "sub",
     };
+    let tls = state.media_manager.restream_tls();
     Ok(Json(RestreamStartDto {
         restream_url,
+        scheme: if tls.is_some() { "rtsps" } else { "rtsp" },
+        tls_fingerprint_sha256: tls.map(|t| t.fingerprint_sha256.clone()),
         quality,
         codec: started.codec.or(stored),
         live: started.live,

@@ -44,6 +44,9 @@ pub struct MediaConfig {
     /// Reverse proxies of the HTTP API. RTSP carries no forwarded address,
     /// so the restream doesn't count them as local viewers.
     pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
+    /// Serve the restream as RTSPS. Refused while [`crate::RTSPS_SUPPORTED`]
+    /// is false.
+    pub restream_tls: Option<crate::RestreamTls>,
 }
 
 impl Default for MediaConfig {
@@ -58,6 +61,7 @@ impl Default for MediaConfig {
             stall_timeout: Duration::from_secs(20),
             reeflow_worker_threads: crate::engine::DEFAULT_WORKER_THREADS,
             restream_credentials: None,
+            restream_tls: None,
             trusted_proxies: Default::default(),
         }
     }
@@ -178,6 +182,12 @@ impl MediaManager {
     ) -> Result<Self, VmsError> {
         std::fs::create_dir_all(&config.recording_dir)?;
         cleanup_stale_tmp_files(&config.recording_dir);
+        if config.restream_tls.is_some() && !crate::RTSPS_SUPPORTED {
+            return Err(VmsError::Config(
+                "RTSPS needs a reeflow SDK whose RTSP server serves TLS; this build serves plain RTSP"
+                    .into(),
+            ));
+        }
         let engine = crate::engine::engine(config.reeflow_worker_threads)?;
         let settings = ReeflowSettings {
             rtsp_bind: config.rtsp_bind.clone(),
@@ -188,6 +198,7 @@ impl MediaManager {
             chunk_duration: Duration::from_secs(config.chunk_duration_secs),
             credentials: config.restream_credentials.clone(),
             trusted_proxies: config.trusted_proxies.clone(),
+            tls: config.restream_tls.clone(),
         };
         let reeflow =
             ReeflowMedia::start(engine, settings, pipeline_live_tx, chunk_event_tx, event_tx)?;
@@ -251,6 +262,11 @@ impl MediaManager {
     /// asks for them.
     pub fn restream_credentials(&self) -> Option<&crate::RestreamCredentials> {
         self.config.restream_credentials.as_ref()
+    }
+
+    /// The restream's TLS settings, `None` while it is plain RTSP.
+    pub fn restream_tls(&self) -> Option<&crate::RestreamTls> {
+        self.config.restream_tls.as_ref()
     }
 
     /// The Chunks WebRTC sessions may play. The owner of the recordings
@@ -1448,6 +1464,64 @@ mod tests {
         assert_eq!(rtsp_frames(wrong, 2).await, 0);
         let with = restream.replace("rtsp://", "rtsp://restream:s3cret@");
         assert!(rtsp_frames(with, 3).await >= 10);
+        media.shutdown().await.unwrap();
+    }
+
+    /// The app reaches RTSPS through a local TLS tunnel, so the URI it
+    /// signs with Digest names the tunnel's host and port. The server must
+    /// accept that.
+    #[tokio::test]
+    async fn digest_works_when_the_uri_names_a_local_tunnel() {
+        use crate::RestreamCredentials;
+
+        let dir = ScratchDir::new("reeflow-restream-tunnel");
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.2:0".into(),
+            rtsp_public_host: Some("127.0.0.2".into()),
+            restream_credentials: Some(RestreamCredentials {
+                username: "restream".into(),
+                password: "s3cret".into(),
+            }),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media
+            .start_restream(cam, StreamQuality::Main, &url, None)
+            .await
+            .unwrap();
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        let server = restream
+            .strip_prefix("rtsp://")
+            .and_then(|r| r.split('/').next())
+            .unwrap()
+            .to_owned();
+        let path = restream.strip_prefix(&format!("rtsp://{server}")).unwrap();
+
+        let tunnel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tunnel_port = tunnel.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for client in tunnel.incoming().flatten() {
+                let upstream = std::net::TcpStream::connect(&server).unwrap();
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), upstream.try_clone().unwrap()),
+                    (upstream, client),
+                ] {
+                    std::thread::spawn(move || {
+                        std::io::copy(&mut from, &mut to).ok();
+                        to.shutdown(std::net::Shutdown::Both).ok();
+                    });
+                }
+            }
+        });
+
+        let via_tunnel = format!("rtsp://restream:s3cret@127.0.0.1:{tunnel_port}{path}");
+        assert!(rtsp_frames(via_tunnel, 3).await >= 10);
         media.shutdown().await.unwrap();
     }
 

@@ -62,6 +62,8 @@ Generate it with `openssl rand -base64 32`.
 | `rtsp.bind` | `0.0.0.0:8554` | RTSP restream address |
 | `rtsp.public_host` | unset | Host put in `restream_url`. Unset, a `0.0.0.0` bind advertises the machine's outbound IP, which in Docker is the container's address. Set it to the host's LAN address or name. |
 | `rtsp.public_port` | unset | Port put in `restream_url`, when the published port differs from the bind port |
+| `rtsp.tls` | unset | Serve the restream as RTSPS with the API certificate; `POST /cameras/{id}/restream/start` then returns `scheme: "rtsps"` and the certificate's `tls_fingerprint_sha256`. Unset uses the install's default: plain RTSP for installs made before the SDK served RTSPS. The current SDK doesn't serve RTSPS yet, so `true` stops startup with an error. |
+| `rtsp.allow_outside` | `false` | Let RTSPS viewers connect from outside the local network. Plain RTSP stays LAN only whatever this says. |
 | `auth.mode` | `local` | `local` issues and checks its own tokens. `oidc` also accepts tokens issued by a Reeframe Coordinator. |
 | `auth.access_token_ttl_secs` | `900` | 15 minutes |
 | `auth.refresh_token_ttl_secs` | `2592000` | 30 days |

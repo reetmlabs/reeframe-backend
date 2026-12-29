@@ -11,6 +11,7 @@ mod jwt_secret;
 mod private_file;
 mod proxy;
 mod reconnect;
+mod rtsp_tls;
 mod setup_token;
 mod system_events;
 #[cfg(test)]
@@ -300,10 +301,13 @@ async fn main() -> anyhow::Result<()> {
     let daily_coverage_repo = DailyRecordingCoverageRepo::new(db.clone());
     let export_job_repo = ExportJobRepo::new(db.clone());
     let user_repo = UserRepo::new(db.clone());
+    let user_count = user_repo.count().await?;
     let setup_token = Arc::new(setup_token::prepare(
         &cfg.data_dir.join(setup_token::FILE),
-        user_repo.count().await?,
+        user_count,
     )?);
+    let rtsps_default = rtsp_tls::install_default_is_rtsps(&settings_repo, user_count).await?;
+    let restream_tls = rtsp_tls::restream_tls(&cfg, &cfg.data_dir, rtsps_default)?;
     let api_key_repo = ApiKeyRepo::new(db.clone());
     let tile_layout_repo = TileLayoutRepo::new(db.clone());
     let events_repo = EventsRepo::new(db.clone());
@@ -340,6 +344,7 @@ async fn main() -> anyhow::Result<()> {
                 reeflow_worker_threads: cfg.media.reeflow_worker_threads,
                 restream_credentials: Some(restream_credentials),
                 trusted_proxies: trusted_proxies.clone(),
+                restream_tls,
                 ..Default::default()
             },
             media_event_tx.clone(),
@@ -1173,8 +1178,6 @@ impl Drop for OtelGuard {
     }
 }
 
-/// Wait for SIGINT (Ctrl+C) or SIGTERM (systemd / docker stop).
-/// Whichever arrives first triggers a clean shutdown.
 /// The API's TLS config, or `None` for plain HTTP where that is allowed.
 /// Logs the certificate fingerprint clients pin.
 fn prepare_api_tls(
@@ -1201,6 +1204,8 @@ fn prepare_api_tls(
     Ok(Some(api_tls::FixedConfig(Arc::new(config))))
 }
 
+/// Wait for SIGINT (Ctrl+C) or SIGTERM (systemd / docker stop).
+/// Whichever arrives first triggers a clean shutdown.
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
