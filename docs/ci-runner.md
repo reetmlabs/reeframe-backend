@@ -35,6 +35,8 @@ no GPU.
 
 - Rust through `dtolnay/rust-toolchain`, with rustfmt and clippy; the
   version comes from `rust-toolchain.toml`.
-- cargo-deny, at the version `CARGO_DENY_VERSION` in `ci.yml` pins.
+- cargo-deny, at the version `CARGO_DENY_VERSION` in `ci.yml` and
+  `advisories.yml` pins. The daily advisories workflow needs network access
+  to the RustSec advisory database on github.com.
 - Neither the daemon nor the tests use GStreamer: the tests loop MP4
   fixtures over RTSP with the SDK's test camera.
