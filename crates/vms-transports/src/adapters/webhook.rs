@@ -12,7 +12,11 @@ use vms_db::entities::destination;
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(reqwest::Client::new)
+    CLIENT.get_or_init(|| {
+        vms_core::outbound::http_client_builder()
+            .build()
+            .expect("the HTTP client builds with its fixed settings")
+    })
 }
 
 /// Read the HTTP method from a webhook destination config. Defaults to POST
@@ -114,6 +118,9 @@ pub async fn deliver(
         };
 
     // -- Build request --
+    if let Err(e) = vms_core::outbound::check_url(&url) {
+        return NodeOutput::failure(node_id, format!("webhook: {e}"));
+    }
     let mut req = client().request(resolve_method(cfg), &url);
 
     // -- Apply custom headers --

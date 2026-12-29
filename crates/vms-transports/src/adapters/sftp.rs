@@ -328,7 +328,8 @@ async fn upload(
     let mut config = russh::client::Config::default();
     config.inactivity_timeout = Some(std::time::Duration::from_secs(60));
     let config = Arc::new(config);
-    let connected = russh::client::connect(config, addr, check).await;
+    let addrs = vms_core::outbound::policy().resolve(addr.0, addr.1).await?;
+    let connected = russh::client::connect(config, addrs.as_slice(), check).await;
     let host_key = seen.lock().unwrap().clone().unwrap_or_default();
     let mut session = match connected {
         Ok(session) => session,

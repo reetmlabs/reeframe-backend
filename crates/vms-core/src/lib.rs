@@ -25,6 +25,7 @@ pub mod event;
 pub mod license;
 pub mod net;
 pub mod node;
+pub mod outbound;
 pub mod pipeline;
 pub mod plugin;
 pub mod pro;

@@ -71,6 +71,20 @@ pub fn spawn(
     Ok(task)
 }
 
+/// Refuses a Home Assistant URL on an address the outbound policy refuses.
+async fn check_ws_url(url: &str) -> Result<(), VmsError> {
+    let refused = |e: String| VmsError::Source(format!("ha_websocket: {e}"));
+    vms_core::outbound::check_url(url).map_err(refused)?;
+    let parsed = reqwest::Url::parse(url).map_err(|e| refused(e.to_string()))?;
+    let port = parsed
+        .port()
+        .unwrap_or(if parsed.scheme() == "wss" { 443 } else { 80 });
+    vms_core::outbound::policy()
+        .check_host(parsed.host_str().unwrap_or_default(), port)
+        .await
+        .map_err(refused)
+}
+
 /// Connect, authenticate, subscribe, and forward events until the connection
 /// drops (`Err`) or `cancel` fires (`Ok`).
 async fn run_connection(
@@ -79,6 +93,7 @@ async fn run_connection(
     event_tx: &UnboundedSender<Event>,
     cancel: &CancellationToken,
 ) -> Result<(), VmsError> {
+    check_ws_url(&cfg.url).await?;
     let (mut ws, _) = connect_async(cfg.url.as_str())
         .await
         .map_err(|e| VmsError::Source(format!("ha_websocket: connect failed: {e}")))?;
