@@ -337,6 +337,7 @@ mod tests {
             thumbnails_enabled: false,
             live_view_stream: crate::entities::camera::LiveViewStream::Sub,
             motion_detection_mode: crate::entities::camera::MotionDetectionMode::Keyframes,
+            groups: Vec::new(),
         })
         .await
         .unwrap()

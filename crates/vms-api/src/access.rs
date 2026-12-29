@@ -45,7 +45,7 @@ pub fn rule(method: &Method, path: &str) -> Rule {
         | ["cameras", "{id}", "thumbnails", ..] => Rule::Need(RecordingsRead),
         ["cameras", "{id}", "events"] => Rule::Need(EventsRead),
         ["cameras", "{id}", "ptz", ..] => Rule::Need(PtzControl),
-        ["events"] => Rule::Need(EventsRead),
+        ["events"] | ["events", "{id}", "snapshot"] => Rule::Need(EventsRead),
         ["events", "acknowledge"] | ["events", "{id}", "acknowledge"] => {
             Rule::Need(EventsAcknowledge)
         }
@@ -210,6 +210,8 @@ mod tests {
                 "discovery/onvif/probe",
                 Rule::Need(CamerasWrite),
             ),
+            (Method::POST, "cameras/probe", Rule::Need(CamerasWrite)),
+            (Method::GET, "events/{id}/snapshot", Rule::Need(EventsRead)),
             (Method::GET, "users", Rule::Need(UsersRead)),
             (Method::GET, "roles", Rule::Need(UsersRead)),
             (Method::POST, "roles", Rule::Need(UsersManage)),

@@ -89,6 +89,47 @@ pub struct Model {
     pub thumbnails_enabled: bool,
     pub live_view_stream: LiveViewStream,
     pub motion_detection_mode: MotionDetectionMode,
+    /// Group names, a JSON array of strings: trimmed, without duplicates.
+    #[sea_orm(column_name = "camera_groups")]
+    pub groups: Json,
+    /// [`CameraStreams`] as JSON: what the media engine last saw on each
+    /// stream. `None` until a stream was opened.
+    pub stream_facts: Option<Json>,
+}
+
+/// The codec and picture size the media engine saw on one camera stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
+pub struct StreamFacts {
+    /// `H264`, `H265` or `AV1`.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    /// When the stream last opened with these values.
+    pub seen_at: DateTimeWithTimeZone,
+}
+
+/// [`StreamFacts`] for the main and the sub stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
+pub struct CameraStreams {
+    pub main: Option<StreamFacts>,
+    pub sub: Option<StreamFacts>,
+}
+
+impl Model {
+    /// The stored group names; an unreadable value counts as none.
+    pub fn group_names(&self) -> Vec<String> {
+        serde_json::from_value(self.groups.clone()).unwrap_or_default()
+    }
+
+    /// The stored stream facts; an unreadable value counts as none.
+    pub fn streams(&self) -> CameraStreams {
+        self.stream_facts
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

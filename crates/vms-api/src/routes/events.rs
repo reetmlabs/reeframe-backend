@@ -50,6 +50,9 @@ pub struct EventDto {
     pub payload: serde_json::Value,
     /// `null` until someone acknowledges the event.
     pub acknowledgement: Option<AcknowledgementDto>,
+    /// Whether `GET /events/{id}/snapshot` has a picture: one taken when
+    /// the event happened, or a timeline thumbnail within 5 s of it.
+    pub has_snapshot: bool,
 }
 
 #[derive(Serialize, salvo::oapi::ToSchema)]
@@ -101,6 +104,7 @@ impl From<vms_db::entities::event::Model> for EventDto {
             occurred_at: m.occurred_at,
             payload: m.payload,
             acknowledgement,
+            has_snapshot: false,
         }
     }
 }
@@ -169,7 +173,10 @@ pub async fn list_camera_events(
         )
         .await?;
 
-    Ok(Json(events.into_iter().map(EventDto::from).collect()))
+    Ok(Json(with_snapshots(
+        state,
+        events.into_iter().map(EventDto::from).collect(),
+    )))
 }
 
 /// GET /events
@@ -193,7 +200,7 @@ pub async fn list_events(
     let filter = filter_from(req)?;
     let page = state.events_repo.list(&filter).await?;
     Ok(Json(EventPageDto {
-        events: page.events.into_iter().map(EventDto::from).collect(),
+        events: with_snapshots(state, page.events.into_iter().map(EventDto::from).collect()),
         next_cursor: page.next_cursor.map(|c| c.encode()),
     }))
 }
@@ -219,7 +226,92 @@ pub async fn acknowledge_event(
         .get(id)
         .await?
         .ok_or_else(|| ApiError::not_found("event not found"))?;
-    Ok(Json(event.into()))
+    let mut dto = with_snapshots(state, vec![event.into()]);
+    Ok(Json(dto.remove(0)))
+}
+
+/// GET /events/{id}/snapshot
+///
+/// A JPEG of the event: the picture taken when it happened, or else the
+/// timeline thumbnail nearest to it within 5 s; `404` without either.
+#[endpoint]
+pub async fn get_event_snapshot(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), ApiError> {
+    use vms_media::event_snapshot;
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let id = parse_id(req)?;
+    let event = state
+        .events_repo
+        .get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("event not found"))?;
+    let camera_id = event
+        .camera_id
+        .ok_or_else(|| ApiError::not_found("the event has no camera"))?;
+    let dir = &state.media_recording_dir;
+    let own = event_snapshot::path(dir, camera_id, id);
+    let (path, max_age) = if own.is_file() {
+        // The event's own picture never changes.
+        (own, "private, max-age=31536000, immutable")
+    } else {
+        let near =
+            event_snapshot::thumbnail_near(dir, camera_id, event.occurred_at.timestamp_millis())
+                .ok_or_else(|| ApiError::not_found("no picture for this event"))?;
+        // The event's own picture may still be on its way.
+        (near, "private, max-age=60")
+    };
+    let file = salvo::fs::NamedFile::open(&path)
+        .await
+        .map_err(|_| ApiError::not_found("no picture for this event"))?;
+    file.send(req.headers(), res).await;
+    let _ = res.add_header("cache-control", max_age, true);
+    Ok(())
+}
+
+/// Sets `has_snapshot` on events of cameras, reading each camera's
+/// thumbnail folder once.
+fn with_snapshots(state: &AppState, mut events: Vec<EventDto>) -> Vec<EventDto> {
+    use std::collections::HashMap;
+    use vms_media::event_snapshot::{path, THUMBNAIL_WINDOW_MS};
+    let dir = &state.media_recording_dir;
+    let mut thumbs: HashMap<Uuid, Vec<i64>> = HashMap::new();
+    for e in &mut events {
+        let Some(cam) = e.camera_id else { continue };
+        if path(dir, cam, e.id).is_file() {
+            e.has_snapshot = true;
+            continue;
+        }
+        let at = e.occurred_at.timestamp_millis();
+        let list = thumbs
+            .entry(cam)
+            .or_insert_with(|| thumbnail_times(dir, cam));
+        e.has_snapshot = list.iter().any(|ms| (ms - at).abs() <= THUMBNAIL_WINDOW_MS);
+    }
+    events
+}
+
+/// The times of a camera's timeline thumbnails, from their `<ms>.jpg` names.
+fn thumbnail_times(recording_dir: &std::path::Path, camera_id: Uuid) -> Vec<i64> {
+    let dir = recording_dir
+        .join("thumbnails")
+        .join(format!("cam_{}", camera_id.as_simple()));
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| {
+                    e.ok()?
+                        .file_name()
+                        .to_str()?
+                        .strip_suffix(".jpg")?
+                        .parse()
+                        .ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// POST /events/acknowledge, with `{"event_ids": [...], "note"?}`

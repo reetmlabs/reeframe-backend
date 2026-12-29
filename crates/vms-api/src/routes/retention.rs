@@ -81,6 +81,7 @@ pub async fn update_retention_policy(
                 thumbnails_enabled: None,
                 live_view_stream: None,
                 motion_detection_mode: None,
+                groups: None,
             },
         )
         .await?;

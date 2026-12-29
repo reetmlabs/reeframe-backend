@@ -118,10 +118,8 @@ pub enum NotificationFormat {
 
 // -- PTZ command --
 
-/// A PTZ movement command dispatched to a camera via the `ptz_move` action.
-///
-/// Serialized with a `mode` tag to allow the three movement modes to share the
-/// same JSON envelope.
+/// A PTZ command for a camera, sent with `POST /cameras/{id}/ptz` or by the
+/// `ptz_move` action, tagged by `mode`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "oapi", derive(salvo_oapi::ToSchema))]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -132,11 +130,29 @@ pub enum PtzCommand {
     /// saved pan/tilt/zoom coordinates.  Preset positions are configured
     /// directly on the camera, not stored in the VMS.
     Preset {
-        /// Preset slot number (1-indexed, camera-specific).
-        ///
-        /// Mapped to an ONVIF `PresetToken` string at dispatch time.
-        preset_id: u32,
+        /// Preset slot number, sent as the ONVIF preset token `"<n>"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset_id: Option<u32>,
+        /// The camera's preset token from `GET /cameras/{id}/ptz/presets`;
+        /// wins over `preset_id`. One of the two is required.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset_token: Option<String>,
     },
+    /// Pan, tilt and zoom at these speeds until `stop` or `timeout_ms`.
+    Continuous {
+        /// -1 (left) to 1 (right).
+        pan: f32,
+        /// -1 (down) to 1 (up).
+        tilt: f32,
+        /// -1 (out) to 1 (in).
+        zoom: f32,
+        /// Stop after this many milliseconds, 1 to 60000; without it the
+        /// camera keeps moving until `stop` or its own limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+    },
+    /// Stop panning, tilting and zooming.
+    Stop,
     /// Move to an absolute pan/tilt/zoom position.
     Absolute {
         /// Absolute pan angle in degrees (camera-specific range).

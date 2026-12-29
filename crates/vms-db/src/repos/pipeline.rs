@@ -2583,7 +2583,10 @@ mod tests {
     fn ptz_move_config(camera_id: Option<Uuid>) -> ActionConfig {
         ActionConfig::PtzMove(vms_core::action::PtzMoveConfig {
             camera_id,
-            command: vms_core::action::PtzCommand::Preset { preset_id: 1 },
+            command: vms_core::action::PtzCommand::Preset {
+                preset_id: Some(1),
+                preset_token: None,
+            },
         })
     }
 
@@ -3053,6 +3056,8 @@ mod tests {
             thumbnails_enabled: Set(false),
             live_view_stream: Set(crate::entities::camera::LiveViewStream::Sub),
             motion_detection_mode: Set(crate::entities::camera::MotionDetectionMode::Keyframes),
+            groups: Set(serde_json::json!([])),
+            stream_facts: Set(None),
         }
         .insert(&repo.db)
         .await
@@ -3311,6 +3316,8 @@ mod tests {
             thumbnails_enabled: Set(false),
             live_view_stream: Set(crate::entities::camera::LiveViewStream::Sub),
             motion_detection_mode: Set(crate::entities::camera::MotionDetectionMode::Keyframes),
+            groups: Set(serde_json::json!([])),
+            stream_facts: Set(None),
         }
         .insert(&repo.db)
         .await
