@@ -30,7 +30,8 @@ timezone = "Europe/Berlin"
 
 | Key | Environment variable | |
 |---|---|---|
-| `encryption_key` | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera credentials at rest (AES-256-GCM). Changing it makes stored credentials unreadable. |
+| `encryption_key` | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera, source and destination credentials at rest (AES-256-GCM, a separate HKDF subkey per purpose) and is the `default` key of the `encrypt` action. To change it, see `encryption_key_previous`. |
+| `encryption_key_previous` | `VMS_ENCRYPTION_KEY_PREVIOUS` | Keys used before, as a list of base64 strings (`'["<old key>"]'`). They still decrypt stored values. To rotate: set the new key, put the old one here, run `vms-daemon reencrypt`, then remove the old key. |
 
 Generate it with `openssl rand -base64 32`.
 

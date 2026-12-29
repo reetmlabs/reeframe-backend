@@ -9,3 +9,8 @@ pub mod dispatcher;
 mod handlers;
 
 pub use dispatcher::{ActionContext, ActionDispatcher};
+
+/// Reading files the `encrypt` action wrote.
+pub mod encrypted_file {
+    pub use crate::handlers::encrypt::{decrypt_file, resolve_key};
+}

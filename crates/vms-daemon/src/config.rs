@@ -395,6 +395,11 @@ pub struct AppConfig {
     /// Set via config file or VMS_ENCRYPTION_KEY env var.
     /// Generate with: openssl rand -base64 32
     pub encryption_key: String,
+    /// Keys used before a rotation, which still decrypt old values until
+    /// `vms-daemon reencrypt` has run.
+    /// Set via VMS_ENCRYPTION_KEY_PREVIOUS='["<base64>"]'.
+    #[serde(default)]
+    pub encryption_key_previous: Vec<String>,
     /// Folders local destinations may write to and file watchers may watch.
     /// Set via VMS_FILES__ALLOWED_ROOTS='["/srv/exports"]'.
     pub files: FilesConfig,
@@ -423,6 +428,7 @@ impl Default for AppConfig {
             audit: AuditConfig::default(),
             events: EventsConfig::default(),
             encryption_key: String::new(),
+            encryption_key_previous: Vec::new(),
             data_dir: PathBuf::from("."),
             files: FilesConfig::default(),
             log_level: "info".into(),
@@ -449,6 +455,7 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | Env var                    | Config key                  |
 /// |----------------------------|-----------------------------|
 /// | `VMS_ENCRYPTION_KEY`       | `encryption_key`            |
+/// | `VMS_ENCRYPTION_KEY_PREVIOUS` | `encryption_key_previous` |
 /// | `VMS_DATABASE__URL`        | `database.url`              |
 /// | `VMS_MEDIA__RECORDING_DIR` | `media.recording_dir`       |
 /// | `VMS_RECORDINGS__RETENTION_DAYS` | `recordings.retention_days` |

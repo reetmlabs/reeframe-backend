@@ -58,16 +58,20 @@ pub struct DestinationRepo {
     crypto: Crypto,
 }
 
+/// Encryption context table name of this repo's credential fields.
+pub const TABLE: &str = "destinations";
+
 impl DestinationRepo {
     pub fn new(db: DatabaseConnection, crypto: Crypto) -> Self {
         Self { db, crypto }
     }
 
     pub async fn create(&self, input: CreateDestination) -> Result<destination::Model, VmsError> {
-        let config = encrypt_config(&self.crypto, input.config)?;
+        let id = Uuid::new_v4();
+        let config = encrypt_config(&self.crypto, TABLE, id, input.config)?;
         let ts = now();
         let model = ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(id),
             name: Set(input.name),
             description: Set(input.description),
             dest_type: Set(input.dest_type),
@@ -92,7 +96,7 @@ impl DestinationRepo {
         let Some(mut dest) = self.get(id).await? else {
             return Ok(None);
         };
-        dest.config = decrypt_config(&self.crypto, dest.config)?;
+        dest.config = decrypt_config(&self.crypto, TABLE, id, dest.config)?;
         Ok(Some(dest))
     }
 
@@ -129,7 +133,7 @@ impl DestinationRepo {
         if let Some(cfg) = input.config {
             let cfg = preserve_masked_credentials(&existing_config, cfg);
             let cfg = keep_host_key_pin(&existing_config, cfg);
-            active.config = Set(encrypt_config(&self.crypto, cfg)?);
+            active.config = Set(encrypt_config(&self.crypto, TABLE, id, cfg)?);
         }
         if let Some(v) = input.enabled {
             active.enabled = Set(v);
