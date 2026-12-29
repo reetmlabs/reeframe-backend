@@ -12,7 +12,10 @@ impl MigrationTrait for Migration {
                     .table(User::Table)
                     .if_not_exists()
                     .col(ColumnDef::new(User::Id).uuid().not_null().primary_key())
-                    .col(ColumnDef::new(User::Username).text().not_null())
+                    .col(
+                        super::indexed_text(manager, &mut ColumnDef::new(User::Username))
+                            .not_null(),
+                    )
                     .col(ColumnDef::new(User::PasswordHash).text().not_null())
                     .col(ColumnDef::new(User::Role).text().not_null())
                     .col(

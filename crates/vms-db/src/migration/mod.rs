@@ -46,6 +46,7 @@ mod m20260101_000043_add_event_acknowledgement;
 mod m20260101_000044_add_audit_target_name;
 mod m20260101_000045_add_system_events;
 mod m20260101_000046_add_user_tokens_revoked_at;
+mod m20260101_000047_drop_startup_only_settings;
 
 pub struct Migrator;
 
@@ -99,6 +100,26 @@ impl MigratorTrait for Migrator {
             Box::new(m20260101_000044_add_audit_target_name::Migration),
             Box::new(m20260101_000045_add_system_events::Migration),
             Box::new(m20260101_000046_add_user_tokens_revoked_at::Migration),
+            Box::new(m20260101_000047_drop_startup_only_settings::Migration),
         ]
+    }
+}
+
+/// Default for a TEXT or JSON column. MySQL takes those only as an expression
+/// default, which SQLite refuses in `ADD COLUMN`, so only MySQL gets the parentheses.
+fn text_default(manager: &SchemaManager<'_>, value: &str) -> Expr {
+    if manager.get_database_backend() == sea_orm::DbBackend::MySql {
+        Expr::cust(format!("('{}')", value.replace('\'', "''")))
+    } else {
+        Expr::value(value)
+    }
+}
+
+/// TEXT, or VARCHAR(191) on MySQL, which can't index a TEXT column without a prefix length.
+fn indexed_text<'a>(manager: &SchemaManager<'_>, def: &'a mut ColumnDef) -> &'a mut ColumnDef {
+    if manager.get_database_backend() == sea_orm::DbBackend::MySql {
+        def.string_len(191)
+    } else {
+        def.text()
     }
 }

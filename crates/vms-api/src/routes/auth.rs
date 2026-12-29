@@ -2,7 +2,7 @@
 //!
 //! `POST /auth/setup` is the only unauthenticated write endpoint in the API,
 //! because there is no admin to authenticate as yet. It needs the one-time
-//! setup token the daemon shows on the console, and refuses to run once any
+//! setup token the daemon keeps in a file only root and its own user can read, and refuses to run once any
 //! user exists.
 
 use salvo::prelude::*;
@@ -96,7 +96,7 @@ pub struct AuthResponse {
 pub struct SetupBody {
     pub username: String,
     pub password: String,
-    /// The one-time token the daemon prints on its first start and keeps in
+    /// The one-time token the daemon writes on its first start to
     /// `setup-token` in its data directory.
     #[serde(default)]
     pub setup_token: Option<String>,
@@ -153,7 +153,7 @@ pub async fn setup(
         None => Some((
             "missing setup token",
             ApiError::unauthorized(
-                "setup_token is required; the daemon prints it on first start and keeps it in the setup-token file in its data directory",
+                "setup_token is required; the daemon writes it on first start to the setup-token file in its data directory",
             ),
         )),
         Some(token) if !setup_token.matches(token) => Some((

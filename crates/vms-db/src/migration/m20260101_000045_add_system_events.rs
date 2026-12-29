@@ -25,7 +25,7 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
-        for col in new_columns() {
+        for col in new_columns(manager) {
             manager
                 .alter_table(
                     Table::alter()
@@ -77,12 +77,12 @@ impl MigrationTrait for Migration {
     }
 }
 
-fn new_columns() -> Vec<ColumnDef> {
+fn new_columns(manager: &SchemaManager<'_>) -> Vec<ColumnDef> {
     vec![
         ColumnDef::new(System::Severity)
             .text()
             .not_null()
-            .default("info")
+            .default(super::text_default(manager, "info"))
             .to_owned(),
         ColumnDef::new(System::Message).text().null().to_owned(),
         ColumnDef::new(System::SubjectType).text().null().to_owned(),
@@ -135,7 +135,7 @@ async fn rebuild(manager: &SchemaManager<'_>, system: bool) -> Result<(), DbErr>
                 .on_delete(ForeignKeyAction::Cascade),
         );
     if system {
-        for col in new_columns() {
+        for col in new_columns(manager) {
             table.col(col);
         }
     }

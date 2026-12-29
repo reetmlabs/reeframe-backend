@@ -1,6 +1,6 @@
 [package]
 name    = "vms-api"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -19,7 +19,7 @@ serde             = { workspace = true }
 serde_json        = { workspace = true }
 uuid              = { workspace = true }
 chrono            = { workspace = true }
-chrono-tz         = { workspace = true }
+jiff              = { workspace = true }
 thiserror         = { workspace = true }
 anyhow            = { workspace = true }
 tracing           = { workspace = true }
@@ -30,7 +30,7 @@ jsonwebtoken      = { workspace = true }
 reqwest           = { workspace = true }
 
 [dev-dependencies]
-ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
 rand          = { workspace = true }
 base64        = { workspace = true }
 tokio         = { workspace = true, features = ["test-util"] }

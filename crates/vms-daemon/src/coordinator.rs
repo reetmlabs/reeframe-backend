@@ -159,7 +159,6 @@ mod tests {
         use ed25519_dalek::pkcs8::EncodePrivateKey;
         use ed25519_dalek::SigningKey;
         use jsonwebtoken::{encode, EncodingKey, Header};
-        use rand::rngs::OsRng;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use uuid::Uuid;
@@ -286,7 +285,7 @@ mod tests {
         async fn the_jwks_fetch_trusts_a_coordinator_signed_by_a_ca_from_the_ca_file() {
             let ca = TestCa::new();
             let (cert, cert_key) = ca.leaf("localhost");
-            let key = SigningKey::generate(&mut OsRng);
+            let key = crate::identity::generate_key();
             let (url, _) = serve_jwks(jwks_body(&key), cert, cert_key).await;
             let ca_file = ca.pem_file();
 
@@ -301,7 +300,7 @@ mod tests {
         async fn https_to_the_coordinator_agrees_on_the_hybrid_post_quantum_group() {
             let ca = TestCa::new();
             let (cert, cert_key) = ca.leaf("localhost");
-            let key = SigningKey::generate(&mut OsRng);
+            let key = crate::identity::generate_key();
             let (url, groups) = serve_jwks(jwks_body(&key), cert, cert_key).await;
             let roots = trusted_roots(ca.pem_file().to_str().unwrap()).unwrap();
             assert!(verify_with(roots, &url, &key).await);

@@ -27,7 +27,7 @@ impl MigrationTrait for Migration {
                         ColumnDef::new(PipelineEdge::EdgeType)
                             .text()
                             .not_null()
-                            .default("default"),
+                            .default(super::text_default(manager, "default")),
                     )
                     .foreign_key(
                         ForeignKey::create()

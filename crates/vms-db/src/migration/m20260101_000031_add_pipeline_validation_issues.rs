@@ -19,7 +19,7 @@ impl MigrationTrait for Migration {
                         ColumnDef::new(Pipeline::ValidationIssues)
                             .json_binary()
                             .not_null()
-                            .default("[]"),
+                            .default(super::text_default(manager, "[]")),
                     )
                     .to_owned(),
             )

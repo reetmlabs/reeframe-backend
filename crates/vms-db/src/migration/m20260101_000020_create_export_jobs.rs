@@ -31,10 +31,9 @@ impl MigrationTrait for Migration {
                             .not_null(),
                     )
                     .col(
-                        ColumnDef::new(ExportJob::Status)
-                            .text()
+                        super::indexed_text(manager, &mut ColumnDef::new(ExportJob::Status))
                             .not_null()
-                            .default("pending"),
+                            .default(super::text_default(manager, "pending")),
                     )
                     // Set once the job completes successfully.
                     .col(ColumnDef::new(ExportJob::FilePath).text())

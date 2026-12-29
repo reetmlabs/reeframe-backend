@@ -1,6 +1,6 @@
-//! Makes the one-time setup token on a fresh install and shows it on the
-//! console, so only someone with access to the machine can create the first
-//! admin.
+//! Makes the one-time setup token on a fresh install and keeps it in a file
+//! only the daemon's user can read, so only someone with access to the
+//! machine can create the first admin.
 
 use std::path::Path;
 
@@ -14,7 +14,8 @@ use crate::private_file;
 pub const FILE: &str = "setup-token";
 
 /// The token for a database with `user_count` users. With no users, the
-/// token in [`FILE`] is reused or a new one is made, and printed. With users,
+/// token in [`FILE`] is reused or a new one is made, and the file's path is
+/// printed. With users,
 /// a leftover file is deleted.
 pub fn prepare(file: &Path, user_count: u64) -> anyhow::Result<SetupToken> {
     if user_count > 0 {
@@ -38,16 +39,15 @@ pub fn prepare(file: &Path, user_count: u64) -> anyhow::Result<SetupToken> {
             token
         }
     };
-    // Printed to the console (the journal under systemd) on purpose, as the
-    // one way to read it besides the file. Not sent through tracing, so log
-    // exporters never get it.
+    // Only the path: the journal is readable by the adm group, the file only
+    // by root and the daemon's user.
     eprintln!(
-        "First-run setup token: {token}\n\
-         POST /auth/setup needs it to create the first admin. It is also in {}; \
-         it stops working once the admin exists.",
+        "First-run setup: POST /auth/setup needs the one-time setup token to create the first admin.\n\
+         Read it with: sudo cat {}\n\
+         It stops working once the admin exists.",
         file.display()
     );
-    tracing::info!(file = %file.display(), "Waiting for first-run setup; the setup token is on the console and in the file");
+    tracing::info!(file = %file.display(), "Waiting for first-run setup; the setup token is in the file");
     Ok(SetupToken::pending(token, file.to_path_buf()))
 }
 

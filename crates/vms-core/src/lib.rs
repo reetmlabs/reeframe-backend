@@ -47,7 +47,7 @@ pub use event::{Event, TopicKey};
 
 pub use recording_event::RecordingChunkEvent;
 
-pub use settings::{setting_meta, SettingMeta, KNOWN_SETTINGS};
+pub use settings::{setting_meta, SettingMeta, KNOWN_SETTINGS, STARTUP_ONLY_SETTINGS};
 
 pub use resource::{ResourceEntry, ResourceId, ResourceState, RingBufferMode};
 

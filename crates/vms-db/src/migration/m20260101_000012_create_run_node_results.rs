@@ -26,7 +26,7 @@ impl MigrationTrait for Migration {
                         ColumnDef::new(RunNodeResult::Status)
                             .text()
                             .not_null()
-                            .default("pending"),
+                            .default(super::text_default(manager, "pending")),
                     )
                     .col(ColumnDef::new(RunNodeResult::StartedAt).timestamp_with_time_zone())
                     .col(ColumnDef::new(RunNodeResult::CompletedAt).timestamp_with_time_zone())

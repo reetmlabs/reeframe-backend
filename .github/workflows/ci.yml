@@ -8,7 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # CI uses SQLite only, so no external database is needed
+  # Most jobs use SQLite; the databases job also runs migrations on PostgreSQL and MySQL
   DATABASE_URL: sqlite:./feeds.db?mode=rwc
   # The cargo-deny release CI installs; keep advisories.yml on the same one
   CARGO_DENY_VERSION: 0.22.2
@@ -93,15 +93,50 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
-  # Branch protection requires this check name. It passes only if both jobs
+  # Migrations, both ways, and the main repositories on PostgreSQL and
+  # MySQL in service containers. vms-db doesn't link the reeflow SDK, so this
+  # job skips the SDK steps.
+  databases:
+    name: PostgreSQL · MySQL
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: reeframe
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: reeframe
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ptest" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      REEFRAME_TEST_DATABASE_URLS: postgres://postgres:test@127.0.0.1:5432/reeframe mysql://root:test@127.0.0.1:3306/reeframe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test on PostgreSQL and MySQL
+        run: cargo test -p vms-db --test backends -- --nocapture
+
+  # Branch protection requires this check name. It passes only if every job
   # above passed, since a skipped required check would count as passing.
   ci:
     name: fmt · clippy · build · test
-    needs: [lint, test]
+    needs: [lint, test, databases]
     if: always()
     runs-on: ubuntu-24.04
     steps:
-      - name: Require lint and test to pass
+      - name: Require lint, test and databases to pass
         run: |
           test "${{ needs.lint.result }}" = success
           test "${{ needs.test.result }}" = success
+          test "${{ needs.databases.result }}" = success

@@ -34,10 +34,9 @@ impl MigrationTrait for Migration {
                             .not_null(),
                     )
                     .col(
-                        ColumnDef::new(PipelineRun::Status)
-                            .text()
+                        super::indexed_text(manager, &mut ColumnDef::new(PipelineRun::Status))
                             .not_null()
-                            .default("running"),
+                            .default(super::text_default(manager, "running")),
                     )
                     .col(ColumnDef::new(PipelineRun::CompletedAt).timestamp_with_time_zone())
                     .col(ColumnDef::new(PipelineRun::Error).text())

@@ -2627,7 +2627,7 @@ components:
           type: string
         setup_token:
           description: |-
-            The one-time token the daemon prints on its first start and keeps in
+            The one-time token the daemon writes on its first start to
             `setup-token` in its data directory.
           type:
           - string
@@ -3729,7 +3729,7 @@ info:
     identifier: Apache-2.0
     name: Apache-2.0
   title: Reeframe backend API
-  version: 0.3.0
+  version: 0.4.0
 openapi: 3.1.0
 paths:
   /audit/actions:

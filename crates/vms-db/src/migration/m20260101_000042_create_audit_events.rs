@@ -35,7 +35,10 @@ impl MigrationTrait for Migration {
                     .col(ColumnDef::new(AuditEvent::ActorId).uuid().null())
                     .col(ColumnDef::new(AuditEvent::ActorName).text().null())
                     .col(ColumnDef::new(AuditEvent::ActorRole).text().null())
-                    .col(ColumnDef::new(AuditEvent::Action).text().not_null())
+                    .col(
+                        super::indexed_text(manager, &mut ColumnDef::new(AuditEvent::Action))
+                            .not_null(),
+                    )
                     .col(ColumnDef::new(AuditEvent::TargetType).text().not_null())
                     .col(ColumnDef::new(AuditEvent::TargetId).text().null())
                     .col(ColumnDef::new(AuditEvent::Result).text().not_null())

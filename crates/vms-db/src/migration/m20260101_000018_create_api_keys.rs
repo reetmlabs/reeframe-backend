@@ -15,7 +15,10 @@ impl MigrationTrait for Migration {
                     .if_not_exists()
                     .col(ColumnDef::new(ApiKey::Id).uuid().not_null().primary_key())
                     .col(ColumnDef::new(ApiKey::UserId).uuid().not_null())
-                    .col(ColumnDef::new(ApiKey::KeyHash).text().not_null())
+                    .col(
+                        super::indexed_text(manager, &mut ColumnDef::new(ApiKey::KeyHash))
+                            .not_null(),
+                    )
                     .col(ColumnDef::new(ApiKey::Name).text().not_null())
                     .col(ColumnDef::new(ApiKey::LastUsed).timestamp_with_time_zone())
                     .col(

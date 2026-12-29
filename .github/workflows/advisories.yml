@@ -1,7 +1,8 @@
 name: Advisories
 
 # New advisories appear without any change here, so they are checked daily
-# instead of on pull requests. Findings open or update one issue.
+# instead of on pull requests. Findings open or update one issue, and the
+# first clean run closes it.
 on:
   schedule:
     - cron: "23 5 * * *"
@@ -39,11 +40,21 @@ jobs:
           echo "status=$?" >> "$GITHUB_OUTPUT"
           cat deny.log
 
+      - name: Find the open issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number,title \
+            --jq "map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty")
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
       - name: Open or update the issue
         if: steps.deny.outputs.status != '0'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NUMBER: ${{ steps.issue.outputs.number }}
         run: |
           {
             echo "The daily \`cargo deny check advisories\` run found problems: $RUN_URL"
@@ -53,18 +64,25 @@ jobs:
             head -c 60000 deny.log
             echo '```'
           } > body.md
-          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number,title \
-            --jq "map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty")
-          if [ -z "$number" ]; then
+          if [ -z "$NUMBER" ]; then
             gh issue create --title "$ISSUE_TITLE" --body-file body.md
             exit 0
           fi
           # Compare without the first line, which names the run, so the same findings don't notify every day
-          old=$(gh issue view "$number" --json body --jq .body | tail -n +2)
+          old=$(gh issue view "$NUMBER" --json body --jq .body | tail -n +2)
           if [ "$old" != "$(tail -n +2 body.md)" ]; then
-            gh issue edit "$number" --body-file body.md
-            gh issue comment "$number" --body "The findings changed: $RUN_URL"
+            gh issue edit "$NUMBER" --body-file body.md
+            gh issue comment "$NUMBER" --body "The findings changed: $RUN_URL"
           fi
+
+      - name: Close the issue
+        if: steps.deny.outputs.status == '0' && steps.issue.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NUMBER: ${{ steps.issue.outputs.number }}
+        run: |
+          gh issue close "$NUMBER" --reason completed --comment "The advisories check is clean again: $RUN_URL"
 
       - name: Fail on findings
         if: steps.deny.outputs.status != '0'

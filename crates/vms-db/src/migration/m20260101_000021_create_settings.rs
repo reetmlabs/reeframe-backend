@@ -11,7 +11,11 @@ impl MigrationTrait for Migration {
                 Table::create()
                     .table(Setting::Table)
                     .if_not_exists()
-                    .col(ColumnDef::new(Setting::Key).text().not_null().primary_key())
+                    .col(
+                        super::indexed_text(manager, &mut ColumnDef::new(Setting::Key))
+                            .not_null()
+                            .primary_key(),
+                    )
                     // JSON-encoded value, since settings span bool/string/number/etc.
                     .col(ColumnDef::new(Setting::Value).text().not_null())
                     // True from the moment an API-driven change to a
