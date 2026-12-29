@@ -59,8 +59,8 @@ reeflow-sys = { git = "https://github.com/reetmlabs/reeframe-reeflow-sdk", rev =
 
 
 # External sources
-rumqttc           = { version = "0.25", default-features = false }
-tokio-tungstenite = "0.24"
+rumqttc           = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+tokio-tungstenite = { version = "0.24", features = ["__rustls-tls"] }
 notify            = "6"
 
 # Transport / delivery

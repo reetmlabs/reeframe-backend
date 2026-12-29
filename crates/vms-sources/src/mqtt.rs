@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use rumqttc::{AsyncClient, Event as MqttEvent, Incoming, MqttOptions, QoS};
+use rumqttc::{
+    AsyncClient, Event as MqttEvent, Incoming, MqttOptions, QoS, TlsConfiguration, Transport,
+};
 use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
@@ -31,6 +33,20 @@ pub struct MqttSourceConfig {
     /// `0` = at most once, `1` = at least once, `2` = exactly once. Defaults to `0`.
     #[serde(default)]
     pub qos: u8,
+    /// Connect over TLS. Defaults to on for port 8883, the MQTT TLS port.
+    pub tls: Option<bool>,
+    /// PEM certificate of a private CA the broker's certificate comes from,
+    /// trusted on top of the system's roots.
+    pub ca_cert: Option<String>,
+    /// PEM client certificate and key, for brokers that ask for one.
+    pub client_cert: Option<String>,
+    pub client_key: Option<String>,
+}
+
+impl MqttSourceConfig {
+    fn uses_tls(&self) -> bool {
+        self.tls.unwrap_or(self.port == 8883)
+    }
 }
 
 /// Delay before retrying `poll()` after a connection error, so a broker
@@ -70,6 +86,17 @@ pub fn spawn(
         .unwrap_or_else(|| format!("reeframe-{source_id}"));
     let mut opts = MqttOptions::new(client_id, cfg.host.clone(), cfg.port);
     opts.set_keep_alive(Duration::from_secs(30));
+    if cfg.uses_tls() {
+        let client = cfg.client_cert.as_deref().zip(cfg.client_key.as_deref());
+        let tls = crate::tls::client_config(cfg.ca_cert.as_deref(), client)?;
+        opts.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(tls)));
+    } else if cfg.username.is_some() || cfg.password.is_some() {
+        tracing::warn!(
+            source_id = %source_id,
+            host = %cfg.host,
+            "mqtt: credentials are sent without TLS; set \"tls\": true or use port 8883"
+        );
+    }
     if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
         opts.set_credentials(user.clone(), pass.clone());
     }
@@ -152,5 +179,76 @@ mod tests {
             .await
             .expect("task did not stop promptly after cancellation")
             .unwrap();
+    }
+
+    /// A TLS listener on loopback with a fresh self-signed certificate for
+    /// `localhost`; returns its port, the certificate PEM, and what the
+    /// first decrypted bytes from the client were.
+    async fn tls_listener() -> (u16, String, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::AsyncReadExt;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = tls.read(&mut buf).await.unwrap();
+            buf.truncate(n);
+            buf
+        });
+        (port, pem, task)
+    }
+
+    #[tokio::test]
+    async fn tls_connects_to_a_broker_with_a_private_ca() {
+        let (port, pem, server) = tls_listener().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let config = serde_json::json!({
+            "host": "localhost", "port": port, "topic": "t", "tls": true,
+            "ca_cert": pem, "username": "u", "password": "p"
+        });
+        let task = spawn(Uuid::new_v4(), config, tx, cancel.clone()).unwrap();
+        let first = timeout(Duration::from_secs(10), server)
+            .await
+            .expect("no TLS client arrived")
+            .unwrap();
+        // 0x10 is an MQTT CONNECT packet, read after the TLS handshake.
+        assert_eq!(first.first(), Some(&0x10));
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn tls_defaults_to_on_for_port_8883_only() {
+        let cfg = |port: u16, tls: Option<bool>| MqttSourceConfig {
+            host: "b".into(),
+            port,
+            topic: "t".into(),
+            username: None,
+            password: None,
+            client_id: None,
+            qos: 0,
+            tls,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        };
+        assert!(cfg(8883, None).uses_tls());
+        assert!(!cfg(1883, None).uses_tls());
+        assert!(cfg(1883, Some(true)).uses_tls());
+        assert!(!cfg(8883, Some(false)).uses_tls());
     }
 }

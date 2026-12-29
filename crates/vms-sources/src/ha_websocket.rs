@@ -15,7 +15,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message, Connector};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vms_core::{
@@ -32,6 +32,9 @@ pub struct HaWebsocketSourceConfig {
     pub access_token: String,
     /// HA event type to subscribe to. Omit to subscribe to every event.
     pub event_type: Option<String>,
+    /// PEM certificate of a private CA for a `wss://` URL, trusted on top of
+    /// the system's roots.
+    pub ca_cert: Option<String>,
 }
 
 /// Delay before reconnecting after a dropped or failed connection.
@@ -44,6 +47,12 @@ pub fn spawn(
     cancel: CancellationToken,
 ) -> Result<JoinHandle<()>, VmsError> {
     let cfg: HaWebsocketSourceConfig = serde_json::from_value(config)?;
+    if cfg.url.starts_with("ws://") {
+        tracing::warn!(
+            source_id = %source_id,
+            "ha_websocket: the access token is sent without TLS; use a wss:// URL"
+        );
+    }
 
     let task = tokio::spawn(async move {
         loop {
@@ -94,7 +103,15 @@ async fn run_connection(
     cancel: &CancellationToken,
 ) -> Result<(), VmsError> {
     check_ws_url(&cfg.url).await?;
-    let (mut ws, _) = connect_async(cfg.url.as_str())
+    let connector = if cfg.url.starts_with("wss://") {
+        Some(Connector::Rustls(crate::tls::client_config(
+            cfg.ca_cert.as_deref(),
+            None,
+        )?))
+    } else {
+        None
+    };
+    let (mut ws, _) = connect_async_tls_with_config(cfg.url.as_str(), None, false, connector)
         .await
         .map_err(|e| VmsError::Source(format!("ha_websocket: connect failed: {e}")))?;
 
@@ -206,5 +223,43 @@ mod tests {
         let config = serde_json::json!({ "url": "ws://localhost:8123/api/websocket" });
         let result = spawn(Uuid::new_v4(), config, tx, CancellationToken::new());
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn wss_connects_with_a_private_ca() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            tokio_tungstenite::accept_async(tls).await.is_ok()
+        });
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let config = serde_json::json!({
+            "url": format!("wss://localhost:{port}/api/websocket"),
+            "access_token": "t",
+            "ca_cert": cert.cert.pem(),
+        });
+        let task = spawn(Uuid::new_v4(), config, tx, cancel.clone()).unwrap();
+        let upgraded = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("no wss client arrived")
+            .unwrap();
+        assert!(upgraded);
+        cancel.cancel();
+        task.await.unwrap();
     }
 }
