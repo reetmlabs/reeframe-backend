@@ -2446,7 +2446,18 @@ components:
           type:
           - string
           - 'null'
+        scheme:
+          description: '`rtsps` when the restream serves TLS, else `rtsp`.'
+          type: string
+        tls_fingerprint_sha256:
+          description: |-
+            SHA-256 of the RTSPS certificate to pin, uppercase hex pairs joined by
+            `:`; `null` for plain RTSP.
+          type:
+          - string
+          - 'null'
       required:
+      - scheme
       - quality
       - live
       type: object
