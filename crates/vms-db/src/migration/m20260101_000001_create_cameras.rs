@@ -30,7 +30,7 @@ impl MigrationTrait for Migration {
                         ColumnDef::new(Camera::RingBufferStorage)
                             .text()
                             .not_null()
-                            .default("memory"),
+                            .default(super::text_default(manager, "memory")),
                     )
                     .col(
                         ColumnDef::new(Camera::Enabled)

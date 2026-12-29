@@ -80,7 +80,7 @@ Generate it with `openssl rand -base64 32`.
 | `webrtc.udp_bind` | `0.0.0.0:8556` | UDP address for the media of every WebRTC session. Sessions pick cameras over their `ctl` DataChannel; open this port to clients. |
 | `webrtc.announce_ip` | unset | Address offered to clients for `webrtc.udp_bind`. When unset and the bind address is unspecified, the primary LAN address is used. |
 | `data_dir` | `.` | Directory for files the backend makes itself: the generated API certificate and key (`tls/`) and the first-run `setup-token`. Relative to the working directory, which is `/var/lib/reeframe` for the Debian package and the Docker image. Set it (`VMS_DATA_DIR`) to run the backend as a normal user from elsewhere. |
-| `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. Changes apply on restart. |
+| `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. SQL statements are logged only when the filter names `sqlx` (for example `info,sqlx=debug`); otherwise only slow-statement warnings show. |
 
 Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are at `/metrics`, open to the same machine and behind an API key or bearer token for everyone else.
 
@@ -93,7 +93,7 @@ curl -k -X PATCH https://localhost:8080/system/settings -H "authorization: Beare
   -H 'content-type: application/json' -d '{"recordings.retention_days": 14}'
 ```
 
-The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned or stored in the database. `database.url` and `encryption_key` can only be set in a file or the environment.
+The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned or stored in the database. `database.url`, `encryption_key`, `auth.mode`, `api.bind`, `rtsp.bind` and `log_level` can only be set in a file or the environment, since they decide how the backend starts. Versions before 0.4.0 stored the last four in the database, where they beat the file; on upgrade the backend logs a warning for each stored value that differs from the file or environment, then deletes it.
 
 `POST /system/config-file` takes a TOML file in the shape of `reeframe.toml` that holds only the dynamic settings above, and stores them like `PATCH /system/settings`. Settings the file leaves out keep their value. It is rejected unchanged if it doesn't parse or has any other key, such as `encryption_key`, `database` or `network`; those can only be changed on the machine itself. The file on disk is never written.
 

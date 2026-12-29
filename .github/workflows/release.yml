@@ -1,6 +1,6 @@
 name: Release
 
-# A version tag (`git tag v0.3.0 && git push origin v0.3.0`) builds everything,
+# A version tag (`git tag v0.4.0 && git push origin v0.4.0`) builds everything,
 # pushes the Docker image when PUBLISH_DOCKER is 'true', and creates the GitHub
 # release. Running the workflow by hand, or a pull request that changes the
 # packaging, is a dry run: it builds and tests the same assets and uploads them

@@ -40,7 +40,7 @@ CARGO_INCREMENTAL=0 cargo test --workspace --all-targets
 cargo deny --all-features check licenses bans sources
 ```
 
-Security advisories are not checked on pull requests. A daily workflow runs `cargo deny check advisories` and opens or updates an issue when it finds any.
+Security advisories are not checked on pull requests. A daily workflow runs `cargo deny check advisories` and opens or updates an issue when it finds any. The first clean run closes the issue.
 
 - Keep a pull request to one change. Put a fix and its regression test in separate commits.
 - Commit messages are one imperative line, for example `Retry a failed codec link on first connect`.

@@ -533,14 +533,46 @@ pub fn get_setting_value(cfg: &AppConfig, key: &str) -> Option<serde_json::Value
         "media.chunk_duration_secs" => json!(cfg.media.chunk_duration_secs),
         "media.thumbnail_interval_secs" => json!(cfg.media.thumbnail_interval_secs),
         "media.recording_dir" => json!(cfg.media.recording_dir.to_string_lossy()),
-        "auth.mode" => json!(cfg.auth.mode),
         "auth.access_token_ttl_secs" => json!(cfg.auth.access_token_ttl_secs),
         "auth.refresh_token_ttl_secs" => json!(cfg.auth.refresh_token_ttl_secs),
+        _ => return None,
+    })
+}
+
+/// The config-file/env value of one of [`vms_core::STARTUP_ONLY_SETTINGS`].
+fn startup_only_value(cfg: &AppConfig, key: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    Some(match key {
+        "auth.mode" => json!(cfg.auth.mode),
         "rtsp.bind" => json!(cfg.rtsp.bind),
         "api.bind" => json!(cfg.api.bind),
         "log_level" => json!(cfg.log_level),
         _ => return None,
     })
+}
+
+/// Startup-only settings an older version stored in the database and that
+/// differ from the config file or environment, as `(key, stored, used)`.
+/// Runs before the migration that drops those rows; a database without a
+/// `settings` table yet has none.
+pub async fn stale_startup_settings(
+    cfg: &AppConfig,
+    settings_repo: &vms_db::SettingsRepo,
+) -> Vec<(&'static str, serde_json::Value, serde_json::Value)> {
+    let mut out = Vec::new();
+    for key in vms_core::STARTUP_ONLY_SETTINGS {
+        let Ok(Some(row)) = settings_repo.get(key).await else {
+            continue;
+        };
+        let Ok(stored) = serde_json::from_str::<serde_json::Value>(&row.value) else {
+            continue;
+        };
+        let used = startup_only_value(cfg, key).expect("every startup-only key has a value");
+        if stored != used {
+            out.push((*key, stored, used));
+        }
+    }
+    out
 }
 
 /// Patch `cfg` in place from a DB-stored override value. This is the last
@@ -582,12 +614,8 @@ pub fn apply_setting_value(
         "media.chunk_duration_secs" => cfg.media.chunk_duration_secs = as_u64(value, key)?,
         "media.thumbnail_interval_secs" => cfg.media.thumbnail_interval_secs = as_u64(value, key)?,
         "media.recording_dir" => cfg.media.recording_dir = PathBuf::from(as_str(value, key)?),
-        "auth.mode" => cfg.auth.mode = as_str(value, key)?,
         "auth.access_token_ttl_secs" => cfg.auth.access_token_ttl_secs = as_i64(value, key)?,
         "auth.refresh_token_ttl_secs" => cfg.auth.refresh_token_ttl_secs = as_i64(value, key)?,
-        "rtsp.bind" => cfg.rtsp.bind = as_str(value, key)?,
-        "api.bind" => cfg.api.bind = as_str(value, key)?,
-        "log_level" => cfg.log_level = as_str(value, key)?,
         _ => return Err(format!("setting '{key}': not a known dynamic setting")),
     }
     Ok(())
@@ -720,15 +748,23 @@ mod tests {
 
     #[test]
     fn an_upload_holds_only_known_settings_and_returns_just_those() {
-        let ok =
-            parse_uploaded_config(b"log_level = \"debug\"\n[recordings]\nretention_days = 7\n")
-                .unwrap();
+        let ok = parse_uploaded_config(
+            b"[media]\nchunk_duration_secs = 30\n[recordings]\nretention_days = 7\n",
+        )
+        .unwrap();
         assert_eq!(
             ok,
             vec![
                 ("recordings.retention_days", serde_json::json!(7)),
-                ("log_level", serde_json::json!("debug")),
+                ("media.chunk_duration_secs", serde_json::json!(30)),
             ]
+        );
+
+        let err = parse_uploaded_config(b"log_level = \"debug\"\n[api]\nbind = \"0.0.0.0:1\"\n")
+            .unwrap_err();
+        assert!(
+            err.contains("log_level") && err.contains("api.bind"),
+            "{err}"
         );
 
         let err = parse_uploaded_config(
@@ -742,6 +778,38 @@ mod tests {
         assert!(parse_uploaded_config(b"[recordings]\nretention_days = \"soon\"\n").is_err());
         assert!(parse_uploaded_config(b"not toml = = =").is_err());
         assert!(parse_uploaded_config(b"").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_stored_startup_settings_that_differ_from_the_config_are_reported() {
+        use sea_orm_migration::MigratorTrait;
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let repo = vms_db::SettingsRepo::new(db.clone());
+        let cfg = AppConfig::default();
+        assert!(
+            stale_startup_settings(&cfg, &repo).await.is_empty(),
+            "no settings table yet"
+        );
+
+        vms_db::Migrator::up(&db, Some(46)).await.unwrap();
+        repo.upsert("api.bind", serde_json::json!("127.0.0.1:9"), false)
+            .await
+            .unwrap();
+        repo.upsert("log_level", serde_json::json!(cfg.log_level), false)
+            .await
+            .unwrap();
+        let stale = stale_startup_settings(&cfg, &repo).await;
+        assert_eq!(
+            stale,
+            vec![(
+                "api.bind",
+                serde_json::json!("127.0.0.1:9"),
+                serde_json::json!(cfg.api.bind)
+            )]
+        );
+
+        vms_db::Migrator::up(&db, None).await.unwrap();
+        assert!(stale_startup_settings(&cfg, &repo).await.is_empty());
     }
 
     #[test]

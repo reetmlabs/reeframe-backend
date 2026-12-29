@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -116,7 +115,7 @@ pub async fn run(args: EnrollArgs, identity_path: &Path, ca_file: &str) -> anyho
 
     let coordinator_url = args.coordinator.trim_end_matches('/').to_string();
     coordinator::https_url(&coordinator_url)?;
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let client = coordinator::http_client(coordinator::trusted_roots(ca_file)?, TIMEOUT)?;
     let be_id = enroll(&client, &coordinator_url, &args.code, &key).await?;
 
@@ -254,7 +253,7 @@ mod tests {
     async fn enrollment_sends_a_signature_the_coordinator_can_verify() {
         let be_id = Uuid::new_v4();
         let (url, captured) = spawn_coordinator(200, format!(r#"{{"be_id":"{be_id}"}}"#)).await;
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::identity::generate_key();
 
         let result = enroll(
             &reqwest::Client::new(),
@@ -291,7 +290,7 @@ mod tests {
             ),
         ] {
             let (url, _captured) = spawn_coordinator(status, r#"{"error":"no"}"#).await;
-            let key = SigningKey::generate(&mut OsRng);
+            let key = crate::identity::generate_key();
             let result = enroll(&reqwest::Client::new(), &url, "code", &key).await;
             assert_eq!(result, Err(expected), "status {status}");
         }
@@ -312,7 +311,7 @@ mod tests {
     }
 
     fn existing_identity(path: &Path) -> String {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::identity::generate_key();
         identity::save(path, &SiteIdentity::new(Uuid::new_v4(), "old".into(), &key)).unwrap();
         std::fs::read_to_string(path).unwrap()
     }

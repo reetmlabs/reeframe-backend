@@ -185,7 +185,7 @@ fn resolve_timezone(
     [from_env, from_link, from_file]
         .into_iter()
         .flatten()
-        .find(|name| name.parse::<chrono_tz::Tz>().is_ok())
+        .find(|name| jiff::tz::TimeZone::get(name).is_ok())
         .filter(|name| !UTC_ALIASES.contains(name))
         .map_or_else(|| "UTC".to_owned(), str::to_owned)
 }
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn host_timezone_is_a_known_zone() {
-        assert!(host_timezone().parse::<chrono_tz::Tz>().is_ok());
+        assert!(jiff::tz::TimeZone::get(&host_timezone()).is_ok());
     }
 
     #[test]

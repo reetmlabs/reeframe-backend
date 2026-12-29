@@ -5,7 +5,6 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, ConnectionError, Endpoint};
-use rand::rngs::OsRng;
 use reeframe_protocol::{read_message, write_message, ALPN};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -400,7 +399,7 @@ pub(super) async fn wait_until(what: &str, condition: impl Fn() -> bool) {
 
 #[tokio::test]
 async fn pongs_keep_one_connection_up_and_shutdown_closes_it() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = TestServer::start(Behavior::Pong, key.verifying_key());
     let (shutdown, task) = start_client(&server, &key);
 
@@ -427,7 +426,7 @@ async fn pongs_keep_one_connection_up_and_shutdown_closes_it() {
 
 #[tokio::test]
 async fn a_server_that_stops_answering_is_left_for_a_new_connection() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = TestServer::start(Behavior::Silent, key.verifying_key());
     let (shutdown, task) = start_client(&server, &key);
 
@@ -442,7 +441,7 @@ async fn a_server_that_stops_answering_is_left_for_a_new_connection() {
 
 #[tokio::test]
 async fn the_client_reconnects_after_the_server_closes_the_connection() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = TestServer::start(
         Behavior::CloseFirstWith(CloseReason::Timeout.code()),
         key.verifying_key(),
@@ -461,7 +460,7 @@ async fn the_client_reconnects_after_the_server_closes_the_connection() {
 
 #[tokio::test]
 async fn racing_skips_an_address_that_never_answers() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let first = TestServer::start(Behavior::Pong, key.verifying_key());
     let second = TestServer::start(Behavior::Pong, key.verifying_key());
     // Bound but never read, so handshakes to it get no answer at all.
@@ -486,7 +485,7 @@ async fn racing_skips_an_address_that_never_answers() {
 async fn quic_trusts_a_coordinator_signed_by_a_ca_from_the_ca_file() {
     let ca = crate::test_ca::TestCa::new();
     let (cert, cert_key) = ca.leaf("localhost");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = TestServer::start_with(Behavior::Pong, key.verifying_key(), cert, cert_key);
     let ca_file = ca.pem_file();
 
@@ -510,7 +509,7 @@ async fn quic_trusts_a_coordinator_signed_by_a_ca_from_the_ca_file() {
 
 #[tokio::test]
 async fn session_messages_pass_both_ways_and_the_link_survives_a_reconnect() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = TestServer::start(Behavior::SessionMessages, key.verifying_key());
     let (to_sessions, mut inbound) = tokio::sync::mpsc::unbounded_channel();
     let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();

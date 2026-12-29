@@ -18,7 +18,7 @@ impl MigrationTrait for Migration {
                         ColumnDef::new(Pipeline::PipelineType)
                             .text()
                             .not_null()
-                            .default("user"),
+                            .default(super::text_default(manager, "user")),
                     )
                     .col(
                         ColumnDef::new(Pipeline::Enabled)

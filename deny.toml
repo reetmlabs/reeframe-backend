@@ -1,5 +1,6 @@
 # Dependency policy. Pull request CI runs `cargo deny check licenses bans sources`;
-# advisories are checked daily by .github/workflows/advisories.yml.
+# advisories are checked daily by .github/workflows/advisories.yml, with the
+# ignores below.
 # Only permissive licenses compatible with Apache-2.0 are allowed.
 
 [graph]
@@ -30,4 +31,29 @@ confidence-threshold = 0.9
 allow-git = [
     "https://github.com/reetmlabs/reeframe-protocol",
     "https://github.com/reetmlabs/reeframe-reeflow-sdk",
+]
+
+[advisories]
+# Each ignore names why the advisory can't reach this backend and what would
+# remove it. Review them when the crate that pulls them in releases.
+ignore = [
+    # chrono is used by sea-orm, sqlx, salvo-oapi, object_store and the cron
+    # scheduler, so it can't be replaced here. Unmaintained, no known flaw;
+    # our own time zone handling moved to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; required by sea-orm, sqlx, salvo-oapi, object_store and tokio-cron-scheduler" },
+    # Build-time proc macro of sea-orm's derive macros; no runtime code.
+    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is unmaintained; build-time only, via sea-orm-macros" },
+    # ab_glyph parses only the DejaVu Sans font embedded at compile time, never
+    # a font from users or the network.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; it only parses our embedded watermark font" },
+    # rumqttc 0.25.1 (latest) depends on rustls-webpki 0.102 for an error type
+    # and on rustls-pemfile for its Simple TLS setup. We pass our own rustls
+    # config (TlsConfiguration::Rustls), so certificates are checked by
+    # rustls 0.23 with rustls-webpki 0.103 and neither crate's code runs.
+    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 via rumqttc: error type only, verification uses rustls-webpki 0.103" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 via rumqttc: error type only, verification uses rustls-webpki 0.103" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 via rumqttc: error type only, verification uses rustls-webpki 0.103" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 via rumqttc: error type only, verification uses rustls-webpki 0.103" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 via rumqttc: error type only, verification uses rustls-webpki 0.103" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained; via rumqttc's Simple TLS setup, which we don't use" },
 ]

@@ -135,6 +135,19 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Database connected");
 
+    // Older versions stored these in the database, where they beat the config
+    // file. A migration below drops them, so name the ones that differed.
+    for (key, stored, used) in
+        config::stale_startup_settings(&cfg, &SettingsRepo::new(db.clone())).await
+    {
+        tracing::warn!(
+            key,
+            %stored,
+            %used,
+            "Ignoring and removing the value stored for this setting; it is now read only from the config file or environment"
+        );
+    }
+
     // -- Migrations --
     let pending = Migrator::get_pending_migrations(&db).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to check pending migrations");
@@ -1121,11 +1134,18 @@ fn rust_log_env() -> Option<String> {
     std::env::var("RUST_LOG").ok().filter(|v| !v.is_empty())
 }
 
-/// A non-empty `RUST_LOG` overrides the configured `log_level`.
+/// A non-empty `RUST_LOG` overrides the configured `log_level`. SQLx logs
+/// every statement at info, so unless the directive names `sqlx` only its
+/// warnings (slow statements) are shown.
 fn log_directive(rust_log: Option<String>, log_level: &str) -> String {
-    rust_log
+    let directive = rust_log
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| log_level.to_string())
+        .unwrap_or_else(|| log_level.to_string());
+    if directive.contains("sqlx") {
+        directive
+    } else {
+        format!("{directive},sqlx=warn")
+    }
 }
 
 /// Parses an `EnvFilter` directive, falling back to `info` if it is invalid.
@@ -1269,17 +1289,28 @@ mod tests {
 
     #[test]
     fn log_level_applies_when_rust_log_is_unset() {
-        assert_eq!(log_directive(None, "debug"), "debug");
+        assert_eq!(log_directive(None, "debug"), "debug,sqlx=warn");
     }
 
     #[test]
     fn rust_log_overrides_log_level() {
-        assert_eq!(log_directive(Some("warn".into()), "debug"), "warn");
+        assert_eq!(
+            log_directive(Some("warn".into()), "debug"),
+            "warn,sqlx=warn"
+        );
     }
 
     #[test]
     fn empty_rust_log_counts_as_unset() {
-        assert_eq!(log_directive(Some(String::new()), "debug"), "debug");
+        assert_eq!(
+            log_directive(Some(String::new()), "debug"),
+            "debug,sqlx=warn"
+        );
+    }
+
+    #[test]
+    fn a_directive_naming_sqlx_keeps_its_statement_logs() {
+        assert_eq!(log_directive(None, "info,sqlx=debug"), "info,sqlx=debug");
     }
 
     #[test]

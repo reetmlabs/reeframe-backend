@@ -93,7 +93,7 @@ Keep both keys. The encryption key protects stored camera credentials, and chang
 
 The API serves HTTPS on `:8080` and the RTSP restream listens on `:8554`. Unless you configure a certificate, the backend makes a self-signed one on its first start and logs its SHA-256 fingerprint; `docker compose exec vms vms-daemon fingerprint` prints it again. Compare it with what your client shows before trusting the connection. The examples below use `curl -k`, which skips that check, so only run them on the backend's own machine.
 
-On a fresh install the backend also prints a one-time setup token, which creating the first admin needs. It is in the `setup-token` file in the data directory until the admin exists. Create the first admin, then log in:
+On a fresh install the backend also makes a one-time setup token, which creating the first admin needs. It is in the `setup-token` file in the data directory until the admin exists, and the backend prints where that file is. Create the first admin, then log in:
 
 ```bash
 SETUP_TOKEN=$(docker compose exec vms cat setup-token)
@@ -134,7 +134,7 @@ Supported systems: Ubuntu 24.04 natively, and Debian 12 through the Docker image
 ```bash
 sudo install -d -m 0755 /etc/reeframe
 sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32); } > /etc/reeframe/env'
-sudo apt install ./reeframe-backend_0.3.0_ubuntu24.04_amd64.deb
+sudo apt install ./reeframe-backend_0.4.0_ubuntu24.04_amd64.deb
 ```
 
 The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe.service`, creates the `reeframe` user and `/var/lib/reeframe`, starts the service, and keeps an existing `/etc/reeframe/env` as it is. If the secrets are missing it installs anyway, skips the start and says what to set. Then create the first admin with `POST /auth/setup` as shown above.
