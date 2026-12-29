@@ -32,6 +32,7 @@ pub mod pro;
 pub mod rbac;
 pub mod recording_event;
 pub mod resource;
+pub mod rtsp_url;
 pub mod settings;
 pub mod source;
 pub mod system_event;
