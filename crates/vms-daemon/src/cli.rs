@@ -83,10 +83,10 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Token { action } => run_token(&cfg.database.url, action).await,
         Command::Fingerprint => {
-            let cert = crate::api_tls::load(&cfg.api)?.ok_or_else(|| {
+            let cert = crate::api_tls::load(&cfg.api, &cfg.data_dir)?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "no API certificate yet; the daemon generates one on first start in {}",
-                    crate::api_tls::GENERATED_CERT
+                    cfg.data_dir.join(crate::api_tls::GENERATED_CERT).display()
                 )
             })?;
             println!("{}", cert.fingerprint);

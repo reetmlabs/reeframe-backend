@@ -110,6 +110,7 @@ WORKDIR /var/lib/reeframe
 ENV VMS_DATABASE__URL="sqlite:///var/lib/reeframe/reeframe.db?mode=rwc" \
     VMS_MEDIA__RECORDING_DIR="/var/lib/reeframe/recordings" \
     VMS_API__BIND="0.0.0.0:8080" \
+    VMS_DATA_DIR="/var/lib/reeframe" \
     VMS_RTSP__BIND="0.0.0.0:8554"
 
 # /var/lib/reeframe holds the SQLite database, the recordings and OpenH264.

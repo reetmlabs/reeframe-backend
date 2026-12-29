@@ -149,7 +149,7 @@ async fn main() -> anyhow::Result<()> {
     apply_log_level(&log_filter_handle, &cfg.log_level);
 
     // -- API TLS --
-    let api_tls_config = prepare_api_tls(&cfg.api)?;
+    let api_tls_config = prepare_api_tls(&cfg.api, &cfg.data_dir)?;
 
     // -- Activity log --
     // Community keeps a plain history in the database; the Pro build swaps
@@ -1143,7 +1143,10 @@ impl Drop for OtelGuard {
 /// Whichever arrives first triggers a clean shutdown.
 /// The API's TLS config, or `None` for plain HTTP where that is allowed.
 /// Logs the certificate fingerprint clients pin.
-fn prepare_api_tls(api: &config::ApiConfig) -> anyhow::Result<Option<api_tls::FixedConfig>> {
+fn prepare_api_tls(
+    api: &config::ApiConfig,
+    data_dir: &Path,
+) -> anyhow::Result<Option<api_tls::FixedConfig>> {
     if !api.tls {
         api_tls::check_plain_http(api).map_err(|e| {
             tracing::error!("{e}");
@@ -1151,7 +1154,7 @@ fn prepare_api_tls(api: &config::ApiConfig) -> anyhow::Result<Option<api_tls::Fi
         })?;
         return Ok(None);
     }
-    let cert = api_tls::load_or_create(api).inspect_err(|e| {
+    let cert = api_tls::load_or_create(api, data_dir).inspect_err(|e| {
         tracing::error!(error = %e, "Cannot load the API TLS certificate");
     })?;
     tracing::info!(

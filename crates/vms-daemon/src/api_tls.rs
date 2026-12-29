@@ -18,8 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::config::ApiConfig;
 use crate::private_file;
 
-/// Where the self-signed certificate and its key are kept, relative to the
-/// working directory (the data directory under systemd and Docker).
+/// Where the self-signed certificate and its key are kept, in the data directory.
 pub const GENERATED_CERT: &str = "tls/api.crt";
 pub const GENERATED_KEY: &str = "tls/api.key";
 
@@ -42,16 +41,17 @@ pub fn fingerprint(der: &[u8]) -> String {
 }
 
 /// The configured certificate, or the self-signed one, generated if missing.
-pub fn load_or_create(api: &ApiConfig) -> anyhow::Result<ApiCert> {
-    if let Some(cert) = load(api)? {
+pub fn load_or_create(api: &ApiConfig, data_dir: &Path) -> anyhow::Result<ApiCert> {
+    if let Some(cert) = load(api, data_dir)? {
         return Ok(cert);
     }
     let (cert_pem, key_pem) = generate()?;
-    private_file::write(Path::new(GENERATED_KEY), key_pem.as_bytes())?;
-    std::fs::write(GENERATED_CERT, cert_pem.as_bytes())
-        .with_context(|| format!("cannot write {GENERATED_CERT}"))?;
+    let (cert_path, key_path) = (data_dir.join(GENERATED_CERT), data_dir.join(GENERATED_KEY));
+    private_file::write(&key_path, key_pem.as_bytes())?;
+    std::fs::write(&cert_path, cert_pem.as_bytes())
+        .with_context(|| format!("cannot write {}", cert_path.display()))?;
     tracing::info!(
-        cert = GENERATED_CERT,
+        cert = %cert_path.display(),
         "Generated a self-signed TLS certificate for the API"
     );
     parse(cert_pem.as_bytes(), key_pem.as_bytes(), true)
@@ -59,7 +59,7 @@ pub fn load_or_create(api: &ApiConfig) -> anyhow::Result<ApiCert> {
 
 /// The certificate the API serves, without generating one. `None` when no
 /// certificate is configured and none was generated yet.
-pub fn load(api: &ApiConfig) -> anyhow::Result<Option<ApiCert>> {
+pub fn load(api: &ApiConfig, data_dir: &Path) -> anyhow::Result<Option<ApiCert>> {
     match (api.tls_cert_file.is_empty(), api.tls_key_file.is_empty()) {
         (false, false) => {
             let (cert, key) = (
@@ -74,8 +74,8 @@ pub fn load(api: &ApiConfig) -> anyhow::Result<Option<ApiCert>> {
         }
         (true, true) => {
             let (Some(cert_pem), Some(key_pem)) = (
-                private_file::read(Path::new(GENERATED_CERT))?,
-                private_file::read(Path::new(GENERATED_KEY))?,
+                private_file::read(&data_dir.join(GENERATED_CERT))?,
+                private_file::read(&data_dir.join(GENERATED_KEY))?,
             ) else {
                 return Ok(None);
             };
@@ -202,8 +202,25 @@ mod tests {
         }
     }
 
-    /// The working directory is process wide, so the generated paths are
-    /// checked through a configured pair written by `generate`.
+    #[test]
+    fn the_generated_certificate_is_made_once_in_the_data_dir() {
+        let dir = private_file::scratch_dir("vms-api-tls");
+        let api = ApiConfig::default();
+        let first = load_or_create(&api, &dir).unwrap();
+        let again = load_or_create(&api, &dir).unwrap();
+        assert!(first.self_signed);
+        assert_eq!(first.fingerprint, again.fingerprint);
+        assert_eq!(
+            std::fs::metadata(dir.join(GENERATED_KEY))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn a_generated_certificate_loads_back_with_the_same_fingerprint() {
         let dir = private_file::scratch_dir("vms-api-tls");
@@ -217,8 +234,8 @@ mod tests {
             ..ApiConfig::default()
         };
 
-        let first = load(&api).unwrap().unwrap();
-        let again = load(&api).unwrap().unwrap();
+        let first = load(&api, &dir).unwrap().unwrap();
+        let again = load(&api, &dir).unwrap().unwrap();
         assert_eq!(first.fingerprint, again.fingerprint);
         assert_eq!(first.fingerprint, fingerprint(&first.chain[0]));
         assert_eq!(
@@ -235,7 +252,7 @@ mod tests {
             tls_cert_file: "/nonexistent/api.crt".into(),
             ..ApiConfig::default()
         };
-        assert!(load(&api).is_err());
+        assert!(load(&api, Path::new("/nonexistent")).is_err());
     }
 
     #[tokio::test]

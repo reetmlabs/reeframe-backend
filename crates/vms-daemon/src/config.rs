@@ -363,6 +363,10 @@ pub struct AppConfig {
     /// Set via config file or VMS_ENCRYPTION_KEY env var.
     /// Generate with: openssl rand -base64 32
     pub encryption_key: String,
+    /// Directory for files the daemon makes itself: the generated API
+    /// certificate and key, and the first-run setup token. Relative paths are
+    /// taken from the working directory. Set via VMS_DATA_DIR.
+    pub data_dir: PathBuf,
     /// Stderr log filter, as a level (trace | debug | info | warn | error) or
     /// any `EnvFilter` directive. A non-empty RUST_LOG overrides it.
     pub log_level: String,
@@ -384,6 +388,7 @@ impl Default for AppConfig {
             audit: AuditConfig::default(),
             events: EventsConfig::default(),
             encryption_key: String::new(),
+            data_dir: PathBuf::from("."),
             log_level: "info".into(),
         }
     }
@@ -434,6 +439,7 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_MEDIA__OPENH264_PATH` | `media.openh264_path` |
 /// | `VMS_MEDIA__REEFLOW_WORKER_THREADS` | `media.reeflow_worker_threads` |
 /// | `VMS_AUDIT__RETENTION_DAYS` | `audit.retention_days` |
+/// | `VMS_DATA_DIR`             | `data_dir`                  |
 /// | `VMS_LOG_LEVEL`            | `log_level`                 |
 // `figment::Error` is large, but it is returned once, at startup.
 #[allow(clippy::result_large_err)]
