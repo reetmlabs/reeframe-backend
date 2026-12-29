@@ -1,3 +1,4 @@
+mod api_tls;
 mod audit_purge;
 mod cli;
 mod config;
@@ -6,13 +7,18 @@ mod coordinator;
 mod enroll;
 mod fd_limit;
 mod identity;
+mod jwt_secret;
+mod private_file;
 mod proxy;
 mod reconnect;
+mod rtsp_tls;
+mod setup_token;
 mod system_events;
 #[cfg(test)]
 mod test_ca;
+mod tls;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -46,6 +52,7 @@ use vms_sources::SourceManager;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tls::install_default();
     // A subcommand (`token ...` or `enroll ...`) does one thing and exits. With no subcommand the full daemon starts, which is
     // how systemd and docker invoke the binary.
     if let Some(command) = cli::Cli::parse().command {
@@ -94,6 +101,20 @@ async fn main() -> anyhow::Result<()> {
         );
         return Err(anyhow::anyhow!("missing encryption key"));
     }
+
+    let outbound_policy = vms_core::outbound::OutboundPolicy::new(
+        &cfg.network.outbound_allowlist,
+        cfg.files.allowed_roots.clone(),
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "Invalid [network] outbound_allowlist");
+        anyhow::anyhow!(e)
+    })?;
+    vms_core::outbound::install(outbound_policy);
+    config::check_jwks_url(cfg.auth.jwks_url.as_deref()).map_err(|e| {
+        tracing::error!("{e}");
+        anyhow::anyhow!(e)
+    })?;
 
     let outbound_proxy =
         proxy::OutboundProxy::parse(&cfg.network.outbound_proxy_url).map_err(|e| {
@@ -144,6 +165,9 @@ async fn main() -> anyhow::Result<()> {
         })?;
     apply_log_level(&log_filter_handle, &cfg.log_level);
 
+    // -- API TLS --
+    let api_tls_config = prepare_api_tls(&cfg.api, &cfg.data_dir)?;
+
     // -- Activity log --
     // Community keeps a plain history in the database; the Pro build swaps
     // the sink and the compliance features.
@@ -185,15 +209,13 @@ async fn main() -> anyhow::Result<()> {
         );
         return Err(anyhow::anyhow!("unsupported auth mode: {}", cfg.auth.mode));
     }
-    if cfg.auth.jwt_secret.is_empty() {
-        tracing::error!(
-            "VMS_AUTH__JWT_SECRET is not set. \
-             Generate one with: openssl rand -base64 32"
-        );
-        return Err(anyhow::anyhow!("missing JWT secret"));
-    }
+    let jwt_secret_file = cfg.data_dir.join(jwt_secret::FILE);
+    let jwt_secret_configured = !cfg.auth.jwt_secret.is_empty();
+    let jwt_secret = jwt_secret::resolve(&cfg.auth.jwt_secret, &jwt_secret_file, &settings_repo)
+        .await
+        .inspect_err(|e| tracing::error!(error = %e, "Cannot load the JWT secret"))?;
     let auth_provider = LocalJwtAuthProvider::new(
-        cfg.auth.jwt_secret.clone(),
+        jwt_secret,
         cfg.auth.access_token_ttl_secs,
         cfg.auth.refresh_token_ttl_secs,
     );
@@ -262,15 +284,12 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // -- Crypto --
-    let crypto = Crypto::from_b64(&cfg.encryption_key).map_err(|e| {
-        tracing::error!(error = %e, "Invalid encryption key");
-        anyhow::anyhow!(e)
-    })?;
-    tracing::info!("Encryption key loaded");
+    let crypto = load_crypto(&cfg)?;
+    tracing::info!(key_id = crypto.key_id(), "Encryption key loaded");
     let restream_credentials = restream_credentials(&settings_repo, &crypto).await?;
 
     // -- Repositories --
-    let encryption_key = crypto.key_bytes();
+    let encryption_key = crypto.file_key();
     let camera_repo = CameraRepo::new(db.clone(), crypto.clone());
     let source_repo = SourceRepo::new(db.clone(), crypto.clone());
     let dest_repo = DestinationRepo::new(db.clone(), crypto);
@@ -282,6 +301,13 @@ async fn main() -> anyhow::Result<()> {
     let daily_coverage_repo = DailyRecordingCoverageRepo::new(db.clone());
     let export_job_repo = ExportJobRepo::new(db.clone());
     let user_repo = UserRepo::new(db.clone());
+    let user_count = user_repo.count().await?;
+    let setup_token = Arc::new(setup_token::prepare(
+        &cfg.data_dir.join(setup_token::FILE),
+        user_count,
+    )?);
+    let rtsps_default = rtsp_tls::install_default_is_rtsps(&settings_repo, user_count).await?;
+    let restream_tls = rtsp_tls::restream_tls(&cfg, &cfg.data_dir, rtsps_default)?;
     let api_key_repo = ApiKeyRepo::new(db.clone());
     let tile_layout_repo = TileLayoutRepo::new(db.clone());
     let events_repo = EventsRepo::new(db.clone());
@@ -318,6 +344,7 @@ async fn main() -> anyhow::Result<()> {
                 reeflow_worker_threads: cfg.media.reeflow_worker_threads,
                 restream_credentials: Some(restream_credentials),
                 trusted_proxies: trusted_proxies.clone(),
+                restream_tls,
                 ..Default::default()
             },
             media_event_tx.clone(),
@@ -720,9 +747,17 @@ async fn main() -> anyhow::Result<()> {
         tile_layout_repo,
         events_repo,
         media_recording_dir: cfg.media.recording_dir.clone(),
-        config_file_path: PathBuf::from(config::CONFIG_FILE_PATH),
         config_parser: Arc::new(config::parse_uploaded_config),
         user_repo,
+        setup_token,
+        jwt_secret_writer: (!jwt_secret_configured).then(|| {
+            let writer: Arc<vms_api::state::SecretWriter> = Arc::new(move |secret: &str| {
+                jwt_secret::check(secret)?;
+                jwt_secret::store(&jwt_secret_file, secret).map_err(|e| e.to_string())
+            });
+            writer
+        }),
+        login_throttle: Default::default(),
         api_key_repo,
         audit_repo,
         audit_sink,
@@ -745,12 +780,19 @@ async fn main() -> anyhow::Result<()> {
 
     let router = build_router(state);
 
-    tracing::info!(bind = %cfg.api.bind, "Starting HTTP API server");
-
-    let acceptor = TcpListener::new(cfg.api.bind.clone()).bind().await;
-    let server = Server::new(acceptor);
-    let server_handle = server.handle();
-    let server_task = tokio::spawn(server.serve(router));
+    let listener = TcpListener::new(cfg.api.bind.clone());
+    let (server_handle, server_task) = match api_tls_config {
+        Some(config) => {
+            tracing::info!(bind = %cfg.api.bind, "Starting HTTPS API server");
+            let server = Server::new(listener.rustls(config).bind().await);
+            (server.handle(), tokio::spawn(server.serve(router)))
+        }
+        None => {
+            tracing::warn!(bind = %cfg.api.bind, "Starting the API server on plain HTTP (api.tls = false)");
+            let server = Server::new(listener.bind().await);
+            (server.handle(), tokio::spawn(server.serve(router)))
+        }
+    };
 
     let control_shutdown = tokio_util::sync::CancellationToken::new();
     let control_task =
@@ -758,8 +800,9 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("VMS Daemon started, press Ctrl+C or send SIGTERM to stop");
     eprintln!(
-        "Reeframe VMS daemon v{}, listening on {}",
+        "Reeframe VMS daemon v{}, listening on {}://{}",
         env!("CARGO_PKG_VERSION"),
+        if cfg.api.tls { "https" } else { "http" },
         cfg.api.bind
     );
 
@@ -798,6 +841,16 @@ async fn main() -> anyhow::Result<()> {
 
 // -- Helpers --
 
+/// The configured encryption key plus the previous ones that still decrypt.
+pub(crate) fn load_crypto(cfg: &config::AppConfig) -> anyhow::Result<Crypto> {
+    Crypto::from_b64(&cfg.encryption_key)
+        .and_then(|c| c.with_previous_b64(&cfg.encryption_key_previous))
+        .map_err(|e| {
+            tracing::error!(error = %e, "Invalid encryption key");
+            anyhow::anyhow!(e)
+        })
+}
+
 /// Settings key of the site's restream credentials, kept out of the
 /// settings API.
 const RESTREAM_CREDENTIALS_KEY: &str = "restream.credentials";
@@ -813,9 +866,10 @@ async fn restream_credentials(
         username: String,
         password: String,
     }
+    let context = vms_db::reencrypt::setting_context(RESTREAM_CREDENTIALS_KEY);
     if let Some(row) = settings.get(RESTREAM_CREDENTIALS_KEY).await? {
         let sealed: String = serde_json::from_str(&row.value)?;
-        let stored: Stored = serde_json::from_str(&crypto.decrypt(&sealed)?)?;
+        let stored: Stored = serde_json::from_str(&crypto.decrypt(&context, &sealed)?)?;
         return Ok(vms_media::RestreamCredentials {
             username: stored.username,
             password: stored.password,
@@ -825,7 +879,7 @@ async fn restream_credentials(
         username: "restream".into(),
         password: uuid::Uuid::new_v4().simple().to_string(),
     };
-    let sealed = crypto.encrypt(&serde_json::to_string(&stored)?)?;
+    let sealed = crypto.encrypt(&context, &serde_json::to_string(&stored)?)?;
     settings
         .upsert(
             RESTREAM_CREDENTIALS_KEY,
@@ -1124,6 +1178,32 @@ impl Drop for OtelGuard {
     }
 }
 
+/// The API's TLS config, or `None` for plain HTTP where that is allowed.
+/// Logs the certificate fingerprint clients pin.
+fn prepare_api_tls(
+    api: &config::ApiConfig,
+    data_dir: &Path,
+) -> anyhow::Result<Option<api_tls::FixedConfig>> {
+    if !api.tls {
+        api_tls::check_plain_http(api).map_err(|e| {
+            tracing::error!("{e}");
+            anyhow::anyhow!(e)
+        })?;
+        return Ok(None);
+    }
+    let cert = api_tls::load_or_create(api, data_dir).inspect_err(|e| {
+        tracing::error!(error = %e, "Cannot load the API TLS certificate");
+    })?;
+    tracing::info!(
+        fingerprint_sha256 = %cert.fingerprint,
+        self_signed = cert.self_signed,
+        "API TLS certificate"
+    );
+    eprintln!("API certificate SHA-256 fingerprint: {}", cert.fingerprint);
+    let config = api_tls::server_config(cert)?;
+    Ok(Some(api_tls::FixedConfig(Arc::new(config))))
+}
+
 /// Wait for SIGINT (Ctrl+C) or SIGTERM (systemd / docker stop).
 /// Whichever arrives first triggers a clean shutdown.
 async fn shutdown_signal() {
@@ -1157,16 +1237,7 @@ fn db_kind(url: &str) -> &str {
     url.split("://").next().unwrap_or("unknown")
 }
 
-/// Inject credentials into an RTSP URL if both username and password are present.
-/// `rtsp://host/path` + (user, pass) -> `rtsp://user:pass@host/path`
-fn build_rtsp_url(base_url: &str, username: Option<&str>, password: Option<&str>) -> String {
-    if let (Some(u), Some(p)) = (username, password) {
-        if let Some(rest) = base_url.strip_prefix("rtsp://") {
-            return format!("rtsp://{u}:{p}@{rest}");
-        }
-    }
-    base_url.to_string()
-}
+use vms_core::rtsp_url::with_credentials as build_rtsp_url;
 
 #[cfg(test)]
 mod tests {

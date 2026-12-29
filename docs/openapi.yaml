@@ -2446,7 +2446,18 @@ components:
           type:
           - string
           - 'null'
+        scheme:
+          description: '`rtsps` when the restream serves TLS, else `rtsp`.'
+          type: string
+        tls_fingerprint_sha256:
+          description: |-
+            SHA-256 of the RTSPS certificate to pin, uppercase hex pairs joined by
+            `:`; `null` for plain RTSP.
+          type:
+          - string
+          - 'null'
       required:
+      - scheme
       - quality
       - live
       type: object
@@ -2603,8 +2614,8 @@ components:
           type: boolean
         value:
           description: |-
-            `None` if the setting is sensitive and write-only (currently
-            `auth.jwt_secret`) or hasn't been seeded into the DB yet.
+            `None` if the setting is write-only (`auth.jwt_secret`) or hasn't
+            been seeded into the DB yet.
       required:
       - key
       - hot
@@ -2614,6 +2625,13 @@ components:
       properties:
         password:
           type: string
+        setup_token:
+          description: |-
+            The one-time token the daemon prints on its first start and keeps in
+            `setup-token` in its data directory.
+          type:
+          - string
+          - 'null'
         username:
           type: string
       required:
@@ -3188,6 +3206,8 @@ components:
       description: |-
         All fields are optional; only supplied fields are updated.
         Clearing a nullable field to `null` is not supported; omit a field to leave it unchanged.
+        Moving `rtsp_url` or `sub_rtsp_url` to a host the camera didn't use before
+        needs `password` in the same request when one is stored; otherwise `400`.
       properties:
         description:
           type:
@@ -3999,7 +4019,19 @@ paths:
       responses:
         '204':
           description: No content
-      summary: Tokens are stateless, so this only records the sign-out in the activity log (the audit middleware does) and the app discards its tokens.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: 'Ends every session of the caller: refresh tokens issued until now stop working. Access tokens run out on their own within minutes. The audit middleware records the sign-out.'
   /auth/me:
     get:
       description: Any signed-in user.
@@ -4064,7 +4096,7 @@ paths:
               $ref: '#/components/schemas/SetupBody'
         required: true
       responses:
-        '200':
+        '201':
           content:
             application/json:
               schema:
@@ -4083,7 +4115,7 @@ paths:
         '500':
           $ref: '#/components/responses/Internal'
       security: []
-      summary: Creates the first admin user. Returns `409` once any user exists.
+      summary: Creates the first admin user. Returns `409` once any user exists, whatever the token; otherwise `401` without a setup token and `403` with a wrong one.
   /cameras:
     get:
       description: Needs `cameras.read` (Admin, Auditor, Operator, Viewer).
@@ -7108,7 +7140,7 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Internal'
-      summary: Body is a raw TOML file in the same shape as `reeframe.toml`. Returns `400` and changes nothing if it doesn't parse onto `AppConfig`. On success the existing file is backed up (`<path>.bak-<timestamp>`), the upload replaces it, and every known setting from the upload is synced into the `settings` table the same way `PATCH /system/settings` does it.
+      summary: Body is a TOML file in the shape of `reeframe.toml` that holds only known dynamic settings. Returns `400` and changes nothing if it doesn't parse or has any other key. The settings are stored the same way `PATCH /system/settings` stores them; the file on disk is never written.
       x-permission: settings.write
   /system/health:
     get:
@@ -7255,7 +7287,7 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Internal'
-      summary: 'Body is a `{key: value}` map. Unknown keys (including `database.url`/ `encryption_key`, which are never in `KNOWN_SETTINGS`) reject the whole request before anything is written. Hot keys (currently the two `recordings.*` retention settings) take effect immediately; every other key is persisted with `pending_restart: true`.'
+      summary: 'Body is a `{key: value}` map. Unknown keys (including `database.url`/ `encryption_key`, which are never in `KNOWN_SETTINGS`) reject the whole request before anything is written. `auth.jwt_secret` must be at least 32 bytes and goes to the daemon''s secret file, never the database. Hot keys (currently the two `recordings.*` retention settings) take effect immediately; every other key is persisted with `pending_restart: true`.'
       x-permission: settings.write
   /tile-profiles:
     get:
@@ -8055,4 +8087,4 @@ security:
 - bearer: []
 - apiKey: []
 servers:
-- url: http://localhost:8080
+- url: https://localhost:8080

@@ -63,7 +63,7 @@ impl WsServer {
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

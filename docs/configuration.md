@@ -30,10 +30,12 @@ timezone = "Europe/Berlin"
 
 | Key | Environment variable | |
 |---|---|---|
-| `encryption_key` | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera credentials at rest (AES-256-GCM). Changing it makes stored credentials unreadable. |
-| `auth.jwt_secret` | `VMS_AUTH__JWT_SECRET` | Base64, 32 bytes. Signs access and refresh tokens. Changing it logs everyone out. |
+| `encryption_key` | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera, source and destination credentials at rest (AES-256-GCM, a separate HKDF subkey per purpose) and is the `default` key of the `encrypt` action. To change it, see `encryption_key_previous`. |
+| `encryption_key_previous` | `VMS_ENCRYPTION_KEY_PREVIOUS` | Keys used before, as a list of base64 strings (`'["<old key>"]'`). They still decrypt stored values. To rotate: set the new key, put the old one here, run `vms-daemon reencrypt`, then remove the old key. |
 
-Generate each with `openssl rand -base64 32`.
+Generate it with `openssl rand -base64 32`.
+
+`auth.jwt_secret` (`VMS_AUTH__JWT_SECRET`) signs access and refresh tokens and must be at least 32 bytes; a shorter one stops startup. When it is unset, the backend generates one into `jwt-secret` in `data_dir` (mode 600) and keeps it. A secret stored in the database by an older version moves to that file on the first start, and the database copy is deleted. `PATCH /system/settings` can set a new one (at least 32 bytes) for the next start; it goes to the same file and is refused while the config file or environment sets it. Changing it logs everyone out.
 
 ## All settings
 
@@ -53,10 +55,15 @@ Generate each with `openssl rand -base64 32`.
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
 | `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
 | `api.bind` | `0.0.0.0:8080` | REST API address |
+| `api.tls` | `true` | Serve the API over HTTPS. `false` serves plain HTTP, which is allowed only on a loopback `api.bind` (for a reverse proxy on the same machine) unless `api.allow_insecure_http` is set; anything else stops startup. |
+| `api.tls_cert_file`, `api.tls_key_file` | empty | PEM certificate chain and private key to serve. Set both or neither. When both are empty, the backend generates a self-signed certificate on its first start and keeps it in `tls/api.crt` and `tls/api.key` (mode 600) in `data_dir`. The daemon logs the leaf certificate's SHA-256 fingerprint at startup, and `vms-daemon fingerprint` prints it. Clients pin it. |
+| `api.allow_insecure_http` | `false` | Allow `api.tls = false` on an address other than loopback. Logins and camera passwords then cross the network unencrypted. |
 | `api.trusted_proxies` | empty | Reverse proxies in front of the API, as addresses or CIDR networks, for example `["127.0.0.1", "10.0.0.0/24"]` (`VMS_API__TRUSTED_PROXIES='["127.0.0.1"]'`). Only for requests from these, the client address in the activity log comes from `Forwarded` or `X-Forwarded-For`; anyone else's headers are ignored. RTSP has no such header, so the restream refuses viewers that connect through one of these addresses, since they may be relaying viewers from outside the LAN. That includes RTSP players running on the proxy's own machine: listing `127.0.0.1` refuses players on the backend's host. A bad entry stops startup. |
 | `rtsp.bind` | `0.0.0.0:8554` | RTSP restream address |
 | `rtsp.public_host` | unset | Host put in `restream_url`. Unset, a `0.0.0.0` bind advertises the machine's outbound IP, which in Docker is the container's address. Set it to the host's LAN address or name. |
 | `rtsp.public_port` | unset | Port put in `restream_url`, when the published port differs from the bind port |
+| `rtsp.tls` | unset | Serve the restream as RTSPS with the API certificate; `POST /cameras/{id}/restream/start` then returns `scheme: "rtsps"` and the certificate's `tls_fingerprint_sha256`. Unset uses the install's default: plain RTSP for installs made before the SDK served RTSPS. The current SDK doesn't serve RTSPS yet, so `true` stops startup with an error. |
+| `rtsp.allow_outside` | `false` | Let RTSPS viewers connect from outside the local network. Plain RTSP stays LAN only whatever this says. |
 | `auth.mode` | `local` | `local` issues and checks its own tokens. `oidc` also accepts tokens issued by a Reeframe Coordinator. |
 | `auth.access_token_ttl_secs` | `900` | 15 minutes |
 | `auth.refresh_token_ttl_secs` | `2592000` | 30 days |
@@ -67,25 +74,28 @@ Generate each with `openssl rand -base64 32`.
 | `coordinator.ca_file` | empty | PEM file with extra CA certificates to trust for the Coordinator, for a Coordinator whose certificate comes from a private or company CA. They are added to the public roots, so public certificates keep working. Every connection to the Coordinator uses the same roots: enrollment, the control channel and fetching its token signing keys (`auth.jwks_url`). A file that cannot be read or holds no certificate stops startup. |
 | `identity.path` | `site_identity.json` | Site identity written by `vms-daemon enroll`: key, site ID and Coordinator URL, readable only by its owner. Relative to the working directory. The Coordinator URL must start with `https://`; `vms-daemon enroll` refuses anything else, and the daemon does not start with an identity that holds another scheme. |
 | `network.outbound_proxy_url` | empty | HTTP proxy in the site own network that outgoing connections must go through (HTTP CONNECT). Leave empty for direct access. This is not the reverse proxy in front of the Coordinator. Format `http://[user:pass@]host:port`, only `http://` is accepted. Used for the control channel WebSocket fallback; QUIC (UDP) does not go through it. |
+| `network.outbound_allowlist` | empty | Internal addresses or CIDR networks that webhooks, polled APIs, SFTP, SMTP, S3, MQTT and Home Assistant may still reach, such as `["127.0.0.1"]` for a broker on the same machine. Without an entry, loopback, link-local (including the cloud metadata address `169.254.169.254`), unspecified and multicast addresses are refused, for literal addresses and for host names that resolve to them. LAN addresses are always allowed. |
+| `files.allowed_roots` | `["/var/lib/reeframe"]` | Folders local destinations may write to and file watchers may watch. Paths must be absolute, and symbolic links that lead outside are refused. Add a folder here before pointing a destination at it, for example a mounted NAS share. |
 | `webrtc.max_sessions` | `16` | Most WebRTC sessions the Coordinator may open at once. Sessions run on reeflow's WebRTC server, and only on an enrolled backend. Their site tokens are checked against `auth.jwks_url`, or the enrolled Coordinator URL plus `/.well-known/jwks.json` when it is unset. |
 | `webrtc.udp_bind` | `0.0.0.0:8556` | UDP address for the media of every WebRTC session. Sessions pick cameras over their `ctl` DataChannel; open this port to clients. |
 | `webrtc.announce_ip` | unset | Address offered to clients for `webrtc.udp_bind`. When unset and the bind address is unspecified, the primary LAN address is used. |
+| `data_dir` | `.` | Directory for files the backend makes itself: the generated API certificate and key (`tls/`) and the first-run `setup-token`. Relative to the working directory, which is `/var/lib/reeframe` for the Debian package and the Docker image. Set it (`VMS_DATA_DIR`) to run the backend as a normal user from elsewhere. |
 | `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. Changes apply on restart. |
 
-Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are always available at `/metrics`.
+Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are at `/metrics`, open to the same machine and behind an API key or bearer token for everyone else.
 
 ## Changing settings at runtime
 
 `GET /system/settings` lists the settings that can be changed through the API. `PATCH /system/settings` takes a `{"key": value}` map:
 
 ```bash
-curl -X PATCH localhost:8080/system/settings -H "authorization: Bearer $TOKEN" \
+curl -k -X PATCH https://localhost:8080/system/settings -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -d '{"recordings.retention_days": 14}'
 ```
 
-The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned. `database.url` and `encryption_key` can only be set in a file or the environment.
+The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned or stored in the database. `database.url` and `encryption_key` can only be set in a file or the environment.
 
-`POST /system/config-file` replaces `./reeframe.toml` with an uploaded TOML file, after backing up the old one. The upload is rejected unchanged if it doesn't parse.
+`POST /system/config-file` takes a TOML file in the shape of `reeframe.toml` that holds only the dynamic settings above, and stores them like `PATCH /system/settings`. Settings the file leaves out keep their value. It is rejected unchanged if it doesn't parse or has any other key, such as `encryption_key`, `database` or `network`; those can only be changed on the machine itself. The file on disk is never written.
 
 ## Per-camera settings
 

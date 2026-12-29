@@ -33,6 +33,24 @@ pub enum Command {
     },
     /// Register this backend with a Coordinator using a one-time enrollment code.
     Enroll(EnrollArgs),
+    /// Print the SHA-256 fingerprint of the API's TLS certificate, which clients pin.
+    Fingerprint,
+    /// Rewrite stored secrets under the current encryption key: values from
+    /// older versions and values under a key in `encryption_key_previous`.
+    Reencrypt,
+    /// Decrypt a file the `encrypt` pipeline action wrote.
+    DecryptFile(DecryptFileArgs),
+}
+
+#[derive(Args)]
+pub struct DecryptFileArgs {
+    /// The `.enc` file.
+    pub input: std::path::PathBuf,
+    /// Where to write the plaintext.
+    pub output: std::path::PathBuf,
+    /// The `key_ref` the pipeline used.
+    #[arg(long, default_value = "default")]
+    pub key_ref: String,
 }
 
 #[derive(Args)]
@@ -80,6 +98,38 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     let cfg = config::load().map_err(|e| anyhow::anyhow!(e))?;
     match command {
         Command::Token { action } => run_token(&cfg.database.url, action).await,
+        Command::Fingerprint => {
+            let cert = crate::api_tls::load(&cfg.api, &cfg.data_dir)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no API certificate yet; the daemon generates one on first start in {}",
+                    cfg.data_dir.join(crate::api_tls::GENERATED_CERT).display()
+                )
+            })?;
+            println!("{}", cert.fingerprint);
+            Ok(())
+        }
+        Command::Reencrypt => {
+            let crypto = crate::load_crypto(&cfg)?;
+            let db = Database::connect(&cfg.database.url).await?;
+            let done = vms_db::reencrypt::reencrypt_all(&db, &crypto).await?;
+            println!(
+                "Re-encrypted under key {}: {} camera passwords, {} sources, {} destinations, {} settings",
+                crypto.key_id(),
+                done.cameras,
+                done.sources,
+                done.destinations,
+                done.settings
+            );
+            Ok(())
+        }
+        Command::DecryptFile(args) => {
+            let default = crate::load_crypto(&cfg)?.file_key();
+            let key = vms_actions::encrypted_file::resolve_key(&args.key_ref, Some(default))?;
+            let data = std::fs::read(&args.input)?;
+            let plain = vms_actions::encrypted_file::decrypt_file(&data, &key)?;
+            std::fs::write(&args.output, plain)?;
+            Ok(())
+        }
         Command::Enroll(args) => {
             let coordinator = args.coordinator.clone();
             let result = enroll::run(

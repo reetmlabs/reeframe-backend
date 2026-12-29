@@ -70,7 +70,8 @@ use crate::{
     state::AppState,
 };
 
-/// Routes reachable without a valid access token: health, metrics, inbound
+/// Routes reachable without a valid access token: health, metrics from
+/// loopback, inbound
 /// webhooks (which do their own accept/reject check), and the three auth
 /// endpoints that obtain or refresh a token.
 fn public_routes() -> Router {
@@ -80,7 +81,11 @@ fn public_routes() -> Router {
                 .get(health::health)
                 .push(Router::with_path("ready").get(health::ready)),
         )
-        .push(Router::with_path("metrics").get(metrics::scrape))
+        .push(
+            Router::with_path("metrics")
+                .hoop(crate::middleware::LoopbackOrAuth)
+                .get(metrics::scrape),
+        )
         .push(
             Router::with_path("webhooks")
                 .push(Router::with_path("{id}").post(webhooks::receive_webhook)),

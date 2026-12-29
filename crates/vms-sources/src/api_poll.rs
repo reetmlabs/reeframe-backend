@@ -57,7 +57,7 @@ pub fn spawn(
     }
     let method = reqwest::Method::from_bytes(cfg.method.as_bytes())
         .map_err(|_| VmsError::Source(format!("api_poll: invalid HTTP method {:?}", cfg.method)))?;
-    let client = reqwest::Client::builder()
+    let client = vms_core::outbound::http_client_builder()
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|e| VmsError::Source(format!("api_poll: failed to build HTTP client: {e}")))?;
@@ -107,6 +107,8 @@ async fn fetch_and_extract(
     cfg: &ApiPollSourceConfig,
     last_value: &mut Option<serde_json::Value>,
 ) -> Result<Option<serde_json::Value>, VmsError> {
+    vms_core::outbound::check_url(&cfg.url)
+        .map_err(|e| VmsError::Source(format!("api_poll: {e}")))?;
     let mut req = client.request(method.clone(), &cfg.url);
     if let Some(token) = &cfg.bearer_token {
         req = req.bearer_auth(token);

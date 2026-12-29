@@ -24,7 +24,7 @@ const API_KEY_HEADER: &str = "x-api-key";
 /// auth works without a Coordinator.
 ///
 /// Mounted on every route except `GET /health`, `GET /health/ready`,
-/// `GET /metrics`, `POST /webhooks/{id}` (external callers have no credential;
+/// `GET /metrics` (see [`LoopbackOrAuth`]), `POST /webhooks/{id}` (external callers have no credential;
 /// the webhook route does its own check) and `POST /auth/{setup,login,refresh}`
 /// (obtaining a token can't require one).
 pub struct AuthMiddleware;
@@ -62,6 +62,30 @@ impl Handler for AuthMiddleware {
                 ApiError::from(e).write(req, depot, res).await;
                 ctrl.skip_rest();
             }
+        }
+    }
+}
+
+/// Lets loopback clients through without credentials and asks everyone else
+/// for them like [`AuthMiddleware`]. Guards `GET /metrics`, so a scraper on
+/// the same machine needs no token. Behind a trusted proxy the forwarded
+/// client is what counts.
+pub struct LoopbackOrAuth;
+
+#[async_trait]
+impl Handler for LoopbackOrAuth {
+    async fn handle(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        let loopback = crate::audit::client_addr(req)
+            .and_then(|a| a.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.to_canonical().is_loopback());
+        if !loopback {
+            AuthMiddleware.handle(req, depot, res, ctrl).await;
         }
     }
 }
@@ -236,6 +260,7 @@ mod tests {
             password_hash: "unused".into(),
             role: UserRole::Admin,
             enabled: true,
+            tokens_revoked_at: None,
             created_at: Utc::now().with_timezone(&FixedOffset::east_opt(0).unwrap()),
             updated_at: Utc::now().with_timezone(&FixedOffset::east_opt(0).unwrap()),
         }

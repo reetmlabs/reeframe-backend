@@ -5,7 +5,7 @@ use minijinja::Environment;
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path as OsPath,
-    MultipartUpload, ObjectStore, PutPayload,
+    MultipartUpload, ObjectStoreExt, PutPayload,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::UnboundedSender;
@@ -56,6 +56,15 @@ mod invalidate_tests {
 // S3 requires every multipart part but the last to be at least 5 MiB; 8 MiB
 // gives headroom and cuts the number of upload requests versus the minimum.
 const CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Refuses an endpoint on an address the outbound policy refuses.
+async fn check_endpoint_host(ep: &str) -> Result<(), String> {
+    vms_core::outbound::check_url(ep)?;
+    let url = reqwest::Url::parse(ep).map_err(|e| e.to_string())?;
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(443);
+    vms_core::outbound::policy().check_host(host, port).await
+}
 
 /// Reject an `endpoint` with no (or a non-http) scheme before it reaches
 /// object_store, which accepts it silently and only fails much later with
@@ -162,6 +171,9 @@ pub async fn deliver(
                         node_id,
                         format!("s3 transport: invalid \"endpoint\": {e}"),
                     );
+                }
+                if let Err(e) = check_endpoint_host(ep).await {
+                    return NodeOutput::failure(node_id, format!("s3 transport: {e}"));
                 }
                 builder = builder.with_endpoint(ep);
             }

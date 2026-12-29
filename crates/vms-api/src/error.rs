@@ -32,6 +32,10 @@ pub enum ErrorKind {
         feature: String,
         learn_more_url: Option<String>,
     },
+    /// Try again after this many seconds, sent as `Retry-After`.
+    RetryAfter {
+        secs: u64,
+    },
 }
 
 /// Where the `pro_required` error points for more about Pro; `None` leaves
@@ -90,6 +94,16 @@ impl ApiError {
         }
     }
 
+    pub fn too_many_requests(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.into(),
+            kind: ErrorKind::RetryAfter {
+                secs: retry_after_secs,
+            },
+        }
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         let message = msg.into();
         tracing::error!(error = %message, "internal server error");
@@ -99,7 +113,9 @@ impl ApiError {
     /// The JSON body.
     pub fn body(&self) -> serde_json::Value {
         match &self.kind {
-            ErrorKind::Plain => serde_json::json!({"error": self.message}),
+            ErrorKind::Plain | ErrorKind::RetryAfter { .. } => {
+                serde_json::json!({"error": self.message})
+            }
             ErrorKind::Forbidden { permission } => {
                 let mut body = serde_json::json!({"error": self.message, "code": "forbidden"});
                 if let Some(p) = permission {
@@ -129,6 +145,9 @@ impl ApiError {
 impl Writer for ApiError {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         res.status_code(self.status);
+        if let ErrorKind::RetryAfter { secs } = self.kind {
+            let _ = res.add_header("retry-after", secs.to_string(), true);
+        }
         res.render(Json(self.body()));
     }
 }

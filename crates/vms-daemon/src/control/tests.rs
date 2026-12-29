@@ -185,7 +185,7 @@ impl TestServer {
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

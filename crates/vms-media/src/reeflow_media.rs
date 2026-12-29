@@ -89,6 +89,7 @@ pub(crate) struct ReeflowSettings {
     /// Digest credentials RTSP viewers need; none asked when `None`.
     pub credentials: Option<crate::RestreamCredentials>,
     pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
+    pub tls: Option<crate::RestreamTls>,
 }
 
 pub(crate) struct ReeflowMedia {
@@ -99,6 +100,8 @@ pub(crate) struct ReeflowMedia {
     rtsp_addr: SocketAddr,
     public_host: Option<String>,
     public_port: Option<u16>,
+    /// `rtsps` when the restream serves TLS, else `rtsp`.
+    scheme: &'static str,
     stall_timeout: Duration,
     open: Mutex<HashMap<(Uuid, StreamQuality), Open>>,
     /// Main and sub URLs of each camera that has an open stream.
@@ -157,6 +160,7 @@ impl ReeflowMedia {
                 settings.credentials.clone(),
                 served.clone(),
                 settings.trusted_proxies.clone(),
+                settings.tls.as_ref().is_some_and(|t| t.allow_outside),
             ),
         )
         .map_err(|e| {
@@ -178,6 +182,11 @@ impl ReeflowMedia {
             rtsp_addr: bind,
             public_host: settings.public_host,
             public_port: settings.public_port,
+            scheme: if settings.tls.is_some() {
+                "rtsps"
+            } else {
+                "rtsp"
+            },
             stall_timeout: settings.stall_timeout,
             open: Mutex::new(HashMap::new()),
             urls: Mutex::new(HashMap::new()),
@@ -669,7 +678,8 @@ impl ReeflowMedia {
             primary_ip,
         )?;
         Some(format!(
-            "rtsp://{host}:{port}{}",
+            "{}://{host}:{port}{}",
+            self.scheme,
             restream_path(camera_id, quality)
         ))
     }

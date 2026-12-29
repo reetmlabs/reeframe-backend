@@ -47,6 +47,7 @@ pub const CREDENTIAL_FIELDS: &[&str] = &[
     "bearer_token",
     "secret_access_key",
     "private_key",
+    "private_key_passphrase",
     "auth_token",
     "access_token",
     "bot_token",
@@ -56,17 +57,25 @@ pub const CREDENTIAL_FIELDS: &[&str] = &[
     "client_cert",
 ];
 
-/// Encrypt all credential string fields in a JSON object (top-level keys only).
-/// Already-encrypted values (detected by the `enc:v1:` prefix) are left as-is.
+/// The encryption context of a credential field: table, row id and field,
+/// so a value only decrypts where it was written.
+pub fn credential_context(table: &str, id: uuid::Uuid, field: &str) -> String {
+    format!("{table}/{id}/{field}")
+}
+
+/// Encrypt all credential string fields in a JSON object (top-level keys only),
+/// bound to row `id` of `table`. Already-encrypted values are left as-is.
 pub(super) fn encrypt_config(
     crypto: &Crypto,
+    table: &str,
+    id: uuid::Uuid,
     mut config: serde_json::Value,
 ) -> Result<serde_json::Value, VmsError> {
     if let serde_json::Value::Object(ref mut map) = config {
         for &key in CREDENTIAL_FIELDS {
             if let Some(serde_json::Value::String(s)) = map.get(key) {
                 if !Crypto::is_encrypted(s) {
-                    let enc = crypto.encrypt(s)?;
+                    let enc = crypto.encrypt(&credential_context(table, id, key), s)?;
                     map.insert(key.to_owned(), serde_json::Value::String(enc));
                 }
             }
@@ -76,16 +85,18 @@ pub(super) fn encrypt_config(
 }
 
 /// Decrypt all credential string fields in a JSON object (top-level keys only).
-/// Plain-text values (no `enc:v1:` prefix) are passed through unchanged.
+/// Plain-text values are passed through unchanged.
 pub(super) fn decrypt_config(
     crypto: &Crypto,
+    table: &str,
+    id: uuid::Uuid,
     mut config: serde_json::Value,
 ) -> Result<serde_json::Value, VmsError> {
     if let serde_json::Value::Object(ref mut map) = config {
         for &key in CREDENTIAL_FIELDS {
             if let Some(serde_json::Value::String(s)) = map.get(key) {
                 if Crypto::is_encrypted(s) {
-                    let plain = crypto.decrypt(s)?;
+                    let plain = crypto.decrypt(&credential_context(table, id, key), s)?;
                     map.insert(key.to_owned(), serde_json::Value::String(plain));
                 }
             }

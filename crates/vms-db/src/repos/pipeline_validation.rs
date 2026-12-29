@@ -399,6 +399,9 @@ pub fn check_action_settings(nodes: &[PipelineNode]) -> Vec<ValidationIssue> {
                 ActionConfig::MergeClips(cfg) => vms_core::video_encoding::check_merge_clips(cfg)
                     .err()
                     .map(|e| ("merge_clips", e)),
+                ActionConfig::Encrypt(cfg) => vms_core::action::check_key_ref(&cfg.key_ref)
+                    .err()
+                    .map(|e| ("encrypt", e)),
                 _ => None,
             }
             .map(|(action, err)| {

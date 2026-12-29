@@ -21,8 +21,8 @@ use crate::{
 /// Configuration for a `webhook`-typed source's `config` column.
 #[derive(Debug, Deserialize, Default, salvo::oapi::ToSchema)]
 struct WebhookSourceConfig {
-    /// If set, inbound requests must send this value in the
-    /// `X-Webhook-Secret` header. Omitted means no verification is applied.
+    /// Inbound requests must send this value in the `X-Webhook-Secret`
+    /// header. A source without one accepts nothing.
     shared_secret: Option<String>,
 }
 
@@ -55,13 +55,6 @@ mod tests {
     fn different_length_does_not_match() {
         assert!(!secrets_match(b"short", b"a-much-longer-secret"));
     }
-
-    #[test]
-    fn empty_secrets_match_each_other() {
-        // Only reachable with an empty `shared_secret`, which is a
-        // misconfiguration and not worth special-casing.
-        assert!(secrets_match(b"", b""));
-    }
 }
 
 /// POST /webhooks/{id}
@@ -91,11 +84,14 @@ pub async fn receive_webhook(req: &mut Request, depot: &mut Depot) -> Result<(),
     }
 
     let cfg: WebhookSourceConfig = serde_json::from_value(source.config).unwrap_or_default();
-    if let Some(expected) = &cfg.shared_secret {
-        let provided = req.header::<String>("X-Webhook-Secret").unwrap_or_default();
-        if !secrets_match(expected.as_bytes(), provided.as_bytes()) {
-            return Err(ApiError::unauthorized("invalid or missing webhook secret"));
-        }
+    let Some(expected) = cfg.shared_secret.filter(|s| !s.is_empty()) else {
+        return Err(ApiError::unauthorized(
+            "this webhook source has no shared_secret; set one to accept requests",
+        ));
+    };
+    let provided = req.header::<String>("X-Webhook-Secret").unwrap_or_default();
+    if !secrets_match(expected.as_bytes(), provided.as_bytes()) {
+        return Err(ApiError::unauthorized("invalid or missing webhook secret"));
     }
 
     let payload: serde_json::Value = match req.payload().await {

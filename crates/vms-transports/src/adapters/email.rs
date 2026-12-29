@@ -212,6 +212,13 @@ pub async fn deliver(
         }
     };
 
+    if let Err(e) = vms_core::outbound::policy()
+        .check_host(&smtp_host, smtp_port)
+        .await
+    {
+        return NodeOutput::failure(node_id, format!("email: {e}"));
+    }
+
     // -- Build SMTP transport (cached by destination ID) --
     let transport: Arc<AsyncSmtpTransport<Tokio1Executor>> = match smtp_clients().get(&dest.id) {
         Some(cached) => cached.clone(),
@@ -295,6 +302,9 @@ fn build_transport(
     username: Option<String>,
     password: Option<String>,
 ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+    if tls_mode == "none" && (username.is_some() || password.is_some()) {
+        return Err("tls \"none\" would send the SMTP credentials in plaintext; use \"starttls\" or \"tls\"".into());
+    }
     let mut builder = match tls_mode {
         "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(host)
             .map_err(|e| format!("relay init: {e}"))?,
@@ -463,5 +473,27 @@ mod add_recipients_tests {
             build(None, None).unwrap_err(),
             "destination config missing \"to\""
         );
+    }
+}
+
+#[cfg(test)]
+mod plaintext_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn credentials_without_tls_are_refused() {
+        let err = build_transport("smtp.lan", 25, "none", Some("u".into()), Some("p".into()))
+            .err()
+            .unwrap();
+        assert!(err.contains("plaintext"), "{err}");
+        assert!(build_transport("smtp.lan", 25, "none", None, None).is_ok());
+        assert!(build_transport(
+            "smtp.lan",
+            587,
+            "starttls",
+            Some("u".into()),
+            Some("p".into())
+        )
+        .is_ok());
     }
 }

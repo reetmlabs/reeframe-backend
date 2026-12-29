@@ -91,28 +91,31 @@ docker compose exec vms /usr/lib/reeframe/fetch-openh264   # optional, for H.264
 
 Keep both keys. The encryption key protects stored camera credentials, and changing it makes them unreadable.
 
-The API listens on `:8080` and the RTSP restream on `:8554`. Create the first admin, then log in:
+The API serves HTTPS on `:8080` and the RTSP restream listens on `:8554`. Unless you configure a certificate, the backend makes a self-signed one on its first start and logs its SHA-256 fingerprint; `docker compose exec vms vms-daemon fingerprint` prints it again. Compare it with what your client shows before trusting the connection. The examples below use `curl -k`, which skips that check, so only run them on the backend's own machine.
+
+On a fresh install the backend also prints a one-time setup token, which creating the first admin needs. It is in the `setup-token` file in the data directory until the admin exists. Create the first admin, then log in:
 
 ```bash
-curl -X POST localhost:8080/auth/setup -H 'content-type: application/json' \
-  -d '{"username":"admin","password":"change-me-please"}'
-TOKEN=$(curl -s -X POST localhost:8080/auth/login -H 'content-type: application/json' \
+SETUP_TOKEN=$(docker compose exec vms cat setup-token)
+curl -k -X POST https://localhost:8080/auth/setup -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"change-me-please","setup_token":"'"$SETUP_TOKEN"'"}'
+TOKEN=$(curl -ks -X POST https://localhost:8080/auth/login -H 'content-type: application/json' \
   -d '{"username":"admin","password":"change-me-please"}' | jq -r .access_token)
 ```
 
 Add a camera, record it, and get a live view URL:
 
 ```bash
-CAM=$(curl -s -X POST localhost:8080/cameras -H "authorization: Bearer $TOKEN" \
+CAM=$(curl -ks -X POST https://localhost:8080/cameras -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"name":"Front door","rtsp_url":"rtsp://192.168.1.10/stream1","sub_rtsp_url":"rtsp://192.168.1.10/stream2","username":"admin","password":"camera-password"}' \
   | jq -r .id)
-curl -X POST localhost:8080/cameras/$CAM/recording/start -H "authorization: Bearer $TOKEN"
-curl -X POST localhost:8080/cameras/$CAM/restream/start -H "authorization: Bearer $TOKEN"
+curl -k -X POST https://localhost:8080/cameras/$CAM/recording/start -H "authorization: Bearer $TOKEN"
+curl -k -X POST https://localhost:8080/cameras/$CAM/restream/start -H "authorization: Bearer $TOKEN"
 # {"quality":"sub","restream_url":"rtsp://<host>:8554/<camera>/sub"}
 ```
 
-The restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
+The restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl -k https://localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
 
 For a quick live start, set the camera's sub stream to a keyframe every 1 s ([docs/configuration.md](docs/configuration.md#camera-settings-for-live-view)).
 
@@ -159,12 +162,13 @@ The binary finds libreeflow, and the FFmpeg beside it, through an rpath to the S
 
 ## Configuration
 
-Settings come from `/etc/reeframe/config.toml`, then `./reeframe.toml`, then environment variables prefixed `VMS_` (`__` separates sections), with later sources winning. Two keys are required:
+Settings come from `/etc/reeframe/config.toml`, then `./reeframe.toml`, then environment variables prefixed `VMS_` (`__` separates sections), with later sources winning. One key is required:
 
 | Variable | |
 |---|---|
 | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera credentials at rest. |
-| `VMS_AUTH__JWT_SECRET` | Base64, 32 bytes. Signs login tokens. |
+
+`VMS_AUTH__JWT_SECRET` (at least 32 bytes) signs login tokens. It is optional: without it the backend generates one into `jwt-secret` in its data directory.
 
 Everything else has a default: the database (SQLite unless you point it at MySQL or PostgreSQL), recording directory, retention, ports and per-camera options. [docs/configuration.md](docs/configuration.md) lists every setting.
 

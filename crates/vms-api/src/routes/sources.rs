@@ -57,6 +57,37 @@ pub struct SourceDto {
     pub updated_at: chrono::DateTime<chrono::FixedOffset>,
 }
 
+/// Config key of a webhook source's secret, sent in `X-Webhook-Secret`.
+const WEBHOOK_SECRET: &str = "shared_secret";
+/// Shortest webhook secret accepted from a user.
+const MIN_WEBHOOK_SECRET_LEN: usize = 16;
+
+fn check_webhook_secret(secret: &str) -> Result<(), ApiError> {
+    if secret.chars().count() < MIN_WEBHOOK_SECRET_LEN {
+        return Err(ApiError::bad_request(format!(
+            "shared_secret must be at least {MIN_WEBHOOK_SECRET_LEN} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the webhook secret in `config`, or puts a generated one there and
+/// returns it when there is none.
+fn ensure_webhook_secret(config: &mut serde_json::Value) -> Result<Option<String>, ApiError> {
+    let map = config
+        .as_object_mut()
+        .ok_or_else(|| ApiError::bad_request("config must be a JSON object"))?;
+    match map.get(WEBHOOK_SECRET).and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => check_webhook_secret(s).map(|_| None),
+        _ => {
+            // Two random v4 UUIDs: 244 bits from the OS generator.
+            let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            map.insert(WEBHOOK_SECRET.into(), secret.clone().into());
+            Ok(Some(secret))
+        }
+    }
+}
+
 impl From<source::Model> for SourceDto {
     fn from(m: source::Model) -> Self {
         Self {
@@ -110,17 +141,28 @@ pub async fn create_source(
 ) -> Result<Created<SourceDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateSourceBody = parse_body(req).await?;
+    let mut config = body.config.unwrap_or_else(|| serde_json::json!({}));
+    let generated = if body.source_type == SourceType::Webhook {
+        ensure_webhook_secret(&mut config)?
+    } else {
+        None
+    };
 
     let input = CreateSource {
         name: body.name,
         description: body.description,
         source_type: body.source_type,
-        config: body.config.unwrap_or_else(|| serde_json::json!({})),
+        config,
         enabled: body.enabled.unwrap_or(true),
     };
 
     let source = state.source_repo.create(input).await?;
-    Ok(Created(SourceDto::from(source)))
+    let mut dto = SourceDto::from(source);
+    // Shown once, so the sender can be set up; reads mask it like any credential.
+    if let Some(secret) = generated {
+        dto.config[WEBHOOK_SECRET] = secret.into();
+    }
+    Ok(Created(dto))
 }
 
 /// GET /sources/{id}
@@ -155,6 +197,15 @@ pub async fn update_source(
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     let body: UpdateSourceBody = parse_body(req).await?;
+    if let Some(secret) = body
+        .config
+        .as_ref()
+        .and_then(|c| c.get(WEBHOOK_SECRET))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "***")
+    {
+        check_webhook_secret(secret)?;
+    }
 
     let was_enabled = state
         .source_repo
@@ -218,4 +269,27 @@ pub async fn delete_source(
             .collect::<Vec<_>>(),
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod webhook_secret_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_secret_is_generated_and_a_short_one_refused() {
+        let mut config = serde_json::json!({});
+        let generated = ensure_webhook_secret(&mut config).unwrap().unwrap();
+        assert_eq!(generated.len(), 64);
+        assert_eq!(config[WEBHOOK_SECRET], generated);
+
+        let mut blank = serde_json::json!({ "shared_secret": "" });
+        assert!(ensure_webhook_secret(&mut blank).unwrap().is_some());
+
+        let mut own = serde_json::json!({ "shared_secret": "a-long-enough-secret" });
+        assert!(ensure_webhook_secret(&mut own).unwrap().is_none());
+        assert_eq!(own[WEBHOOK_SECRET], "a-long-enough-secret");
+
+        let mut short = serde_json::json!({ "shared_secret": "short" });
+        assert!(ensure_webhook_secret(&mut short).is_err());
+    }
 }

@@ -31,14 +31,20 @@ case "$1" in
 # Reeframe environment, loaded by systemd before the daemon starts.
 # Protect this file: chmod 600 /etc/reeframe/env
 
-# Required. Generate each with: openssl rand -base64 32
+# Required. Generate with: openssl rand -base64 32
 # VMS_ENCRYPTION_KEY=
+
+# Optional, at least 32 bytes. Without it the daemon generates one into
+# /var/lib/reeframe/jwt-secret.
 # VMS_AUTH__JWT_SECRET=
 
 # Optional overrides (built-in defaults shown):
 # VMS_DATABASE__URL=sqlite:///var/lib/reeframe/reeframe.db?mode=rwc
 # VMS_MEDIA__RECORDING_DIR=/var/lib/reeframe/recordings
 # VMS_API__BIND=0.0.0.0:8080
+# Serve your own certificate instead of the generated self-signed one:
+# VMS_API__TLS_CERT_FILE=/etc/reeframe/api.crt
+# VMS_API__TLS_KEY_FILE=/etc/reeframe/api.key
 # VMS_RTSP__BIND=0.0.0.0:8554
 # VMS_LOG_LEVEL=info
 EOF
@@ -66,7 +72,7 @@ EOF
             systemctl daemon-reload || true
             systemctl enable reeframe.service || true
             missing=""
-            for key in VMS_ENCRYPTION_KEY VMS_AUTH__JWT_SECRET; do
+            for key in VMS_ENCRYPTION_KEY; do
                 grep -Eq "^[[:space:]]*${key}=[^[:space:]]" /etc/reeframe/env || missing="$missing $key"
             done
             if [ -n "$missing" ]; then
@@ -74,6 +80,20 @@ EOF
                 echo "reeframe: set them (openssl rand -base64 32), then run: systemctl restart reeframe.service"
             elif ! systemctl restart reeframe.service || ! { sleep 3; systemctl is-active --quiet reeframe.service; }; then
                 echo "reeframe: the service did not start, see: journalctl -u reeframe.service"
+            else
+                # The API certificate is made on the first start; clients pin its fingerprint.
+                fingerprint=$(cd /var/lib/reeframe && set -a && . /etc/reeframe/env && set +a \
+                    && /usr/bin/vms-daemon fingerprint 2>/dev/null) || fingerprint=""
+                if [ -n "$fingerprint" ]; then
+                    echo "reeframe: the API serves HTTPS on port 8080. Certificate SHA-256 fingerprint:"
+                    echo "reeframe:   $fingerprint"
+                    echo "reeframe: check that your app shows the same fingerprint before you accept it."
+                fi
+                # Present only until the first admin exists.
+                if [ -f /var/lib/reeframe/setup-token ]; then
+                    echo "reeframe: first-run setup token, needed once to create the first admin:"
+                    echo "reeframe:   $(cat /var/lib/reeframe/setup-token)"
+                fi
             fi
         fi
         ;;

@@ -9,5 +9,6 @@ mod file_watcher;
 mod ha_websocket;
 mod manager;
 mod mqtt;
+mod tls;
 
 pub use manager::SourceManager;

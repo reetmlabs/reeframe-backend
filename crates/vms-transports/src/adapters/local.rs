@@ -117,6 +117,10 @@ pub async fn deliver(
         output_path.push(&subdir);
     }
 
+    // Templates fill in camera names and such, so the result is checked too.
+    if let Err(e) = vms_core::outbound::policy().check_path(&output_path.join(&filename)) {
+        return NodeOutput::failure(node_id, format!("local transport: {e}"));
+    }
     if let Err(e) = tokio::fs::create_dir_all(&output_path).await {
         return NodeOutput::failure(node_id, format!("local transport: create output dir: {e}"));
     }

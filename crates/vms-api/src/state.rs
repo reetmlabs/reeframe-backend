@@ -18,13 +18,17 @@ use crate::auth::LocalJwtAuthProvider;
 use crate::coordinator_auth::CoordinatorJwksAuthProvider;
 
 /// Parses raw uploaded config-file bytes (`POST /system/config-file`) into
-/// `(key, value)` pairs for every known dynamic setting, or an error message
-/// if the upload doesn't deserialize onto `AppConfig`. Implemented in
+/// `(key, value)` pairs for the dynamic settings it holds, or an error
+/// message if it has another key or doesn't deserialize onto `AppConfig`. Implemented in
 /// `vms-daemon` (which owns `AppConfig`) and injected as a plain function
 /// because `vms-daemon` already depends on `vms-api`, so the reverse
 /// dependency is not possible.
 pub type ConfigFileParser =
     dyn Fn(&[u8]) -> Result<Vec<(&'static str, serde_json::Value)>, String> + Send + Sync;
+
+/// Checks and stores a new JWT secret for the next start, or says why not.
+/// Implemented in `vms-daemon`, which owns the secret's file.
+pub type SecretWriter = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 /// Shared application state injected into every Salvo handler via `affix-state`.
 ///
@@ -55,11 +59,15 @@ pub struct AppState {
     /// a hot retention update. The setting is cold (changing it needs a
     /// restart), so caching it once is correct for the process lifetime.
     pub media_recording_dir: PathBuf,
-    /// On-disk path of the config file `POST /system/config-file` backs up
-    /// and replaces. Must match `vms_daemon::config::CONFIG_FILE_PATH`.
-    pub config_file_path: PathBuf,
     pub config_parser: Arc<ConfigFileParser>,
     pub user_repo: UserRepo,
+    /// The one-time token first-run setup needs; empty once an admin exists.
+    pub setup_token: Arc<crate::setup_token::SetupToken>,
+    /// Stores a JWT secret set through `PATCH /system/settings`. `None` when
+    /// the config file or environment sets it, which would win.
+    pub jwt_secret_writer: Option<Arc<SecretWriter>>,
+    /// Failed sign-ins per user name and address, for the lockout.
+    pub login_throttle: Arc<crate::login_throttle::LoginThrottle>,
     /// The activity log's storage, for `GET /audit/events`.
     pub audit_repo: AuditRepo,
     /// Where activity log entries go. The database sink on Community; the

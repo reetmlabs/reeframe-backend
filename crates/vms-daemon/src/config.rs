@@ -113,6 +113,24 @@ pub struct ApiConfig {
     /// client. Set via VMS_API__TRUSTED_PROXIES='["10.0.0.5"]'.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Serve HTTPS. Turning it off is allowed on a loopback bind address, or
+    /// anywhere with `allow_insecure_http`.
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    /// PEM certificate chain to serve. Empty: a self-signed certificate is
+    /// generated on first start and kept in the data directory.
+    #[serde(default)]
+    pub tls_cert_file: String,
+    /// PEM private key for `tls_cert_file`.
+    #[serde(default)]
+    pub tls_key_file: String,
+    /// Allow `tls = false` on an address other than loopback.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ApiConfig {
@@ -120,6 +138,10 @@ impl Default for ApiConfig {
         Self {
             bind: "0.0.0.0:8080".into(),
             trusted_proxies: Vec::new(),
+            tls: true,
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
+            allow_insecure_http: false,
         }
     }
 }
@@ -136,6 +158,15 @@ pub struct RtspConfig {
     /// Port advertised in restream URLs, when it differs from the bind port.
     /// Set via VMS_RTSP__PUBLIC_PORT.
     pub public_port: Option<u16>,
+    /// Serve the restream as RTSPS with the API's certificate. Unset: the
+    /// install's default, plain RTSP for installs from before RTSPS.
+    /// Set via VMS_RTSP__TLS.
+    #[serde(default)]
+    pub tls: Option<bool>,
+    /// Let RTSPS viewers connect from outside the local network. Plain RTSP
+    /// is always LAN only. Set via VMS_RTSP__ALLOW_OUTSIDE.
+    #[serde(default)]
+    pub allow_outside: bool,
 }
 
 impl Default for RtspConfig {
@@ -144,6 +175,8 @@ impl Default for RtspConfig {
             bind: "0.0.0.0:8554".into(),
             public_host: None,
             public_port: None,
+            tls: None,
+            allow_outside: false,
         }
     }
 }
@@ -154,9 +187,9 @@ pub struct AuthConfig {
     /// `"oidc"`: also trusts JWTs issued by the Coordinator at `jwks_url`,
     /// verified locally against its cached public keys.
     pub mode: String,
-    /// HMAC-SHA256 signing secret for locally issued JWTs. Required when
-    /// `mode = "local"`. Set via config file or VMS_AUTH__JWT_SECRET env var.
-    /// Generate with: openssl rand -base64 32
+    /// HMAC-SHA256 signing secret for locally issued JWTs, at least 32 bytes.
+    /// Set via config file or VMS_AUTH__JWT_SECRET env var. Empty: the daemon
+    /// generates one into `jwt-secret` in the data directory.
     pub jwt_secret: String,
     /// Access token lifetime, in seconds.
     pub access_token_ttl_secs: i64,
@@ -228,6 +261,12 @@ pub struct NetworkConfig {
     /// VMS_NETWORK__OUTBOUND_PROXY_URL env var.
     #[serde(default)]
     pub outbound_proxy_url: String,
+    /// Internal addresses or CIDR networks that webhooks, polled APIs, SFTP,
+    /// SMTP, S3, MQTT and Home Assistant may still connect to. Loopback and
+    /// link-local addresses are refused otherwise; LAN addresses are allowed.
+    /// Set via VMS_NETWORK__OUTBOUND_ALLOWLIST='["127.0.0.1"]'.
+    #[serde(default)]
+    pub outbound_allowlist: Vec<String>,
 }
 
 // Hand-written so the proxy password never reaches a log line.
@@ -238,7 +277,33 @@ impl std::fmt::Debug for NetworkConfig {
                 "outbound_proxy_url",
                 &crate::proxy::redact(&self.outbound_proxy_url),
             )
+            .field("outbound_allowlist", &self.outbound_allowlist)
             .finish()
+    }
+}
+
+/// Where pipelines may read and write local files.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FilesConfig {
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            allowed_roots: vec![PathBuf::from("/var/lib/reeframe")],
+        }
+    }
+}
+
+/// Refuses a `jwks_url` that isn't https, since the keys it serves decide
+/// which tokens are trusted.
+pub fn check_jwks_url(url: Option<&str>) -> Result<(), String> {
+    match url {
+        Some(u) if !u.starts_with("https://") => {
+            Err(format!("auth.jwks_url must start with https://, got {u}"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -341,6 +406,18 @@ pub struct AppConfig {
     /// Set via config file or VMS_ENCRYPTION_KEY env var.
     /// Generate with: openssl rand -base64 32
     pub encryption_key: String,
+    /// Keys used before a rotation, which still decrypt old values until
+    /// `vms-daemon reencrypt` has run.
+    /// Set via VMS_ENCRYPTION_KEY_PREVIOUS='["<base64>"]'.
+    #[serde(default)]
+    pub encryption_key_previous: Vec<String>,
+    /// Folders local destinations may write to and file watchers may watch.
+    /// Set via VMS_FILES__ALLOWED_ROOTS='["/srv/exports"]'.
+    pub files: FilesConfig,
+    /// Directory for files the daemon makes itself: the generated API
+    /// certificate and key, and the first-run setup token. Relative paths are
+    /// taken from the working directory. Set via VMS_DATA_DIR.
+    pub data_dir: PathBuf,
     /// Stderr log filter, as a level (trace | debug | info | warn | error) or
     /// any `EnvFilter` directive. A non-empty RUST_LOG overrides it.
     pub log_level: String,
@@ -362,6 +439,9 @@ impl Default for AppConfig {
             audit: AuditConfig::default(),
             events: EventsConfig::default(),
             encryption_key: String::new(),
+            encryption_key_previous: Vec::new(),
+            data_dir: PathBuf::from("."),
+            files: FilesConfig::default(),
             log_level: "info".into(),
         }
     }
@@ -386,14 +466,21 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | Env var                    | Config key                  |
 /// |----------------------------|-----------------------------|
 /// | `VMS_ENCRYPTION_KEY`       | `encryption_key`            |
+/// | `VMS_ENCRYPTION_KEY_PREVIOUS` | `encryption_key_previous` |
 /// | `VMS_DATABASE__URL`        | `database.url`              |
 /// | `VMS_MEDIA__RECORDING_DIR` | `media.recording_dir`       |
 /// | `VMS_RECORDINGS__RETENTION_DAYS` | `recordings.retention_days` |
 /// | `VMS_RECORDINGS__RETENTION_DISK_THRESHOLD_PERCENT` | `recordings.retention_disk_threshold_percent` |
 /// | `VMS_API__BIND`            | `api.bind`                  |
+/// | `VMS_API__TLS`             | `api.tls`                   |
+/// | `VMS_API__TLS_CERT_FILE`   | `api.tls_cert_file`         |
+/// | `VMS_API__TLS_KEY_FILE`    | `api.tls_key_file`          |
+/// | `VMS_API__ALLOW_INSECURE_HTTP` | `api.allow_insecure_http` |
 /// | `VMS_RTSP__BIND`           | `rtsp.bind`                 |
 /// | `VMS_RTSP__PUBLIC_HOST`    | `rtsp.public_host`          |
 /// | `VMS_RTSP__PUBLIC_PORT`    | `rtsp.public_port`          |
+/// | `VMS_RTSP__TLS`            | `rtsp.tls`                  |
+/// | `VMS_RTSP__ALLOW_OUTSIDE`  | `rtsp.allow_outside`        |
 /// | `VMS_AUTH__MODE`           | `auth.mode`                 |
 /// | `VMS_AUTH__JWT_SECRET`     | `auth.jwt_secret`           |
 /// | `VMS_AUTH__JWKS_URL`       | `auth.jwks_url`             |
@@ -408,6 +495,9 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_MEDIA__OPENH264_PATH` | `media.openh264_path` |
 /// | `VMS_MEDIA__REEFLOW_WORKER_THREADS` | `media.reeflow_worker_threads` |
 /// | `VMS_AUDIT__RETENTION_DAYS` | `audit.retention_days` |
+/// | `VMS_DATA_DIR`             | `data_dir`                  |
+/// | `VMS_FILES__ALLOWED_ROOTS` | `files.allowed_roots`       |
+/// | `VMS_NETWORK__OUTBOUND_ALLOWLIST` | `network.outbound_allowlist` |
 /// | `VMS_LOG_LEVEL`            | `log_level`                 |
 // `figment::Error` is large, but it is returned once, at startup.
 #[allow(clippy::result_large_err)]
@@ -444,7 +534,6 @@ pub fn get_setting_value(cfg: &AppConfig, key: &str) -> Option<serde_json::Value
         "media.thumbnail_interval_secs" => json!(cfg.media.thumbnail_interval_secs),
         "media.recording_dir" => json!(cfg.media.recording_dir.to_string_lossy()),
         "auth.mode" => json!(cfg.auth.mode),
-        "auth.jwt_secret" => json!(cfg.auth.jwt_secret),
         "auth.access_token_ttl_secs" => json!(cfg.auth.access_token_ttl_secs),
         "auth.refresh_token_ttl_secs" => json!(cfg.auth.refresh_token_ttl_secs),
         "rtsp.bind" => json!(cfg.rtsp.bind),
@@ -494,7 +583,6 @@ pub fn apply_setting_value(
         "media.thumbnail_interval_secs" => cfg.media.thumbnail_interval_secs = as_u64(value, key)?,
         "media.recording_dir" => cfg.media.recording_dir = PathBuf::from(as_str(value, key)?),
         "auth.mode" => cfg.auth.mode = as_str(value, key)?,
-        "auth.jwt_secret" => cfg.auth.jwt_secret = as_str(value, key)?,
         "auth.access_token_ttl_secs" => cfg.auth.access_token_ttl_secs = as_i64(value, key)?,
         "auth.refresh_token_ttl_secs" => cfg.auth.refresh_token_ttl_secs = as_i64(value, key)?,
         "rtsp.bind" => cfg.rtsp.bind = as_str(value, key)?,
@@ -536,12 +624,13 @@ pub async fn resolve_dynamic_settings(
     Ok(())
 }
 
-/// Validate an uploaded `POST /system/config-file` body by parsing it as an
-/// `AppConfig`, so a partial or malformed file is rejected before anything
-/// on disk or in the DB changes. Returns the value of every known dynamic
-/// setting, which the caller syncs into the `settings` table the same way
-/// `PATCH /system/settings` does. Every key is present in the result, since
-/// a file missing a section fails to deserialize.
+/// Validate an uploaded `POST /system/config-file` body. It may only hold
+/// known dynamic settings, as TOML tables in the shape of `reeframe.toml`;
+/// any other key fails the whole upload, so secrets, paths and network rules
+/// can't be changed this way. Returns the value of each uploaded setting,
+/// type-checked against `AppConfig`, for the caller to store the way
+/// `PATCH /system/settings` does. Settings the file leaves out keep their
+/// value.
 ///
 /// Passed to `vms-api` as a function value (`AppState::config_parser`)
 /// because `vms-daemon` depends on `vms-api`, so `vms-api` can't name
@@ -550,14 +639,49 @@ pub fn parse_uploaded_config(
     bytes: &[u8],
 ) -> Result<Vec<(&'static str, serde_json::Value)>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let tree: serde_json::Value = Figment::from(Toml::string(text))
+        .extract()
+        .map_err(|e| e.to_string())?;
+    let mut keys = Vec::new();
+    flatten("", &tree, &mut keys);
+    let unknown: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| vms_core::setting_meta(k).is_none())
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "only dynamic settings can be uploaded; not allowed: {}",
+            unknown.join(", ")
+        ));
+    }
     let cfg: AppConfig = Figment::new()
+        .merge(Serialized::defaults(AppConfig::default()))
         .merge(Toml::string(text))
         .extract()
         .map_err(|e| e.to_string())?;
     Ok(vms_core::KNOWN_SETTINGS
         .iter()
+        .filter(|meta| keys.iter().any(|k| k == meta.key))
         .filter_map(|meta| get_setting_value(&cfg, meta.key).map(|v| (meta.key, v)))
         .collect())
+}
+
+/// The dotted paths of the leaves of a TOML document.
+fn flatten(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten(&path, v, out);
+            }
+        }
+        _ => out.push(prefix.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +716,39 @@ mod tests {
              [rtsp]\nclient_threads = 8\nalt_bind = \"0.0.0.0:8555\"\n",
         );
         assert_eq!(cfg.media.reeflow_worker_threads, 4);
+    }
+
+    #[test]
+    fn an_upload_holds_only_known_settings_and_returns_just_those() {
+        let ok =
+            parse_uploaded_config(b"log_level = \"debug\"\n[recordings]\nretention_days = 7\n")
+                .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                ("recordings.retention_days", serde_json::json!(7)),
+                ("log_level", serde_json::json!("debug")),
+            ]
+        );
+
+        let err = parse_uploaded_config(
+            b"encryption_key = \"x\"\n[network]\noutbound_allowlist = [\"0.0.0.0/0\"]\n[recordings]\nretention_days = 7\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("encryption_key"), "{err}");
+        assert!(err.contains("network.outbound_allowlist"), "{err}");
+        assert!(!err.contains("retention_days"), "{err}");
+
+        assert!(parse_uploaded_config(b"[recordings]\nretention_days = \"soon\"\n").is_err());
+        assert!(parse_uploaded_config(b"not toml = = =").is_err());
+        assert!(parse_uploaded_config(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn jwks_url_must_be_https() {
+        assert!(check_jwks_url(None).is_ok());
+        assert!(check_jwks_url(Some("https://id.example.com/jwks.json")).is_ok());
+        assert!(check_jwks_url(Some("http://id.example.com/jwks.json")).is_err());
     }
 
     #[test]

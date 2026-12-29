@@ -7,8 +7,8 @@
 //! point-in-time snapshot, so it is recomputed from `ResourceManager::all()` on
 //! every scrape.
 //!
-//! Mounted under `public_routes()` next to `GET /health` because a Prometheus
-//! scraper in a typical self-hosted deployment has no credentials to present.
+//! Open to loopback clients, so a Prometheus scraper on the same machine needs
+//! no credentials; anyone else needs a token or API key.
 //! The labels are small fixed vocabularies (route patterns, resource types,
 //! topic kinds, branch names) plus camera UUIDs, with no credentials or
 //! camera addresses.

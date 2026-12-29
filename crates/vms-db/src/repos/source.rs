@@ -37,16 +37,20 @@ pub struct SourceRepo {
     crypto: Crypto,
 }
 
+/// Encryption context table name of this repo's credential fields.
+pub const TABLE: &str = "sources";
+
 impl SourceRepo {
     pub fn new(db: DatabaseConnection, crypto: Crypto) -> Self {
         Self { db, crypto }
     }
 
     pub async fn create(&self, input: CreateSource) -> Result<source::Model, VmsError> {
-        let config = encrypt_config(&self.crypto, input.config)?;
+        let id = Uuid::new_v4();
+        let config = encrypt_config(&self.crypto, TABLE, id, input.config)?;
         let ts = now();
         let model = ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(id),
             name: Set(input.name),
             description: Set(input.description),
             source_type: Set(input.source_type),
@@ -71,7 +75,7 @@ impl SourceRepo {
         let Some(mut src) = self.get(id).await? else {
             return Ok(None);
         };
-        src.config = decrypt_config(&self.crypto, src.config)?;
+        src.config = decrypt_config(&self.crypto, TABLE, id, src.config)?;
         Ok(Some(src))
     }
 
@@ -100,7 +104,7 @@ impl SourceRepo {
         }
         if let Some(cfg) = input.config {
             let cfg = preserve_masked_credentials(&existing_config, cfg);
-            active.config = Set(encrypt_config(&self.crypto, cfg)?);
+            active.config = Set(encrypt_config(&self.crypto, TABLE, id, cfg)?);
         }
         if let Some(v) = input.enabled {
             active.enabled = Set(v);

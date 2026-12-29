@@ -7,9 +7,10 @@ services:
       - "${VMS_RTSP_PORT:-8554}:8554"
       - "${VMS_WEBRTC_PORT:-8556}:8556/udp"
     environment:
-      # Required. Generate each with: openssl rand -base64 32
+      # Required. Generate with: openssl rand -base64 32
       VMS_ENCRYPTION_KEY: "${VMS_ENCRYPTION_KEY:?VMS_ENCRYPTION_KEY is not set, generate one with openssl rand -base64 32}"
-      VMS_AUTH__JWT_SECRET: "${VMS_AUTH__JWT_SECRET:?VMS_AUTH__JWT_SECRET is not set, generate one with openssl rand -base64 32}"
+      # Optional, at least 32 bytes. Unset, one is generated into the data volume.
+      VMS_AUTH__JWT_SECRET: "${VMS_AUTH__JWT_SECRET:-}"
       # Optional overrides (Dockerfile defaults are used if not set)
       # The container's time zone, reported by GET /system/health (UTC if unset)
       # TZ: Europe/Berlin

@@ -25,17 +25,20 @@ tokio-util = "0.7"
 futures    = "0.3"
 
 # Web framework (Salvo replaces axum)
-salvo = { version = "0.91", features = ["anyhow", "affix-state", "jwt-auth", "cors", "matched-path", "oapi"] }
+salvo = { version = "0.91", features = ["anyhow", "affix-state", "cors", "matched-path", "oapi", "rustls"] }
 
 # Database (SeaORM: SQLite, MySQL, PostgreSQL)
 sea-orm           = { version = "2.0.0-rc.37", features = [
     "sqlx-sqlite", "sqlx-mysql", "sqlx-postgres",
-    "runtime-tokio-rustls", "macros",
+    "runtime-tokio", "macros",
 ] }
-sea-orm-migration = { version = "2.0.0-rc.37", features = [
+sea-orm-migration = { version = "2.0.0-rc.37", default-features = false, features = [
     "sqlx-sqlite", "sqlx-mysql", "sqlx-postgres",
-    "runtime-tokio-rustls",
+    "runtime-tokio", "cli",
 ] }
+# Database TLS (MySQL, PostgreSQL) on rustls with aws-lc-rs, which SeaORM's
+# rustls runtime would set to ring.
+sqlx              = { version = "0.8", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 
 # Core types
 uuid      = { version = "1",   features = ["v4", "serde"] }
@@ -56,15 +59,21 @@ reeflow-sys = { git = "https://github.com/reetmlabs/reeframe-reeflow-sdk", rev =
 
 
 # External sources
-rumqttc           = { version = "0.25", default-features = false }
-tokio-tungstenite = "0.24"
+rumqttc           = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+tokio-tungstenite = { version = "0.24", features = ["__rustls-tls"] }
 notify            = "6"
 
 # Transport / delivery
-reqwest      = { version = "0.12", features = ["json", "multipart", "stream"] }
-lettre       = { version = "0.11", features = ["tokio1", "tokio1-native-tls"] }
-object_store = { version = "0.11", features = ["aws"] }
-ssh2         = "0.9"
+# reqwest's default TLS is rustls with aws-lc-rs and the system's roots.
+reqwest      = { version = "0.13", features = ["json", "multipart", "stream", "query"] }
+lettre       = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+object_store = { version = "0.14", features = ["aws"] }
+# SSH on aws-lc-rs, including the hybrid ML-KEM key exchange.
+russh        = "0.67"
+russh-sftp   = "4"
+
+# TLS: aws-lc-rs, preferring the hybrid post-quantum group X25519MLKEM768.
+rustls       = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging", "tls12"] }
 
 # Scheduling
 tokio-cron-scheduler = "0.13"
@@ -105,6 +114,7 @@ aes-gcm      = "0.10"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 bcrypt       = "0.15"
 sha2         = "0.10"
+hkdf         = "0.12"
 sha1         = "0.10"
 rand         = "0.8"
 base64       = "0.22"
