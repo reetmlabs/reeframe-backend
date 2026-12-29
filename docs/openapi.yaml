@@ -2603,8 +2603,8 @@ components:
           type: boolean
         value:
           description: |-
-            `None` if the setting is sensitive and write-only (currently
-            `auth.jwt_secret`) or hasn't been seeded into the DB yet.
+            `None` if the setting is write-only (`auth.jwt_secret`) or hasn't
+            been seeded into the DB yet.
       required:
       - key
       - hot
@@ -7262,7 +7262,7 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Internal'
-      summary: 'Body is a `{key: value}` map. Unknown keys (including `database.url`/ `encryption_key`, which are never in `KNOWN_SETTINGS`) reject the whole request before anything is written. Hot keys (currently the two `recordings.*` retention settings) take effect immediately; every other key is persisted with `pending_restart: true`.'
+      summary: 'Body is a `{key: value}` map. Unknown keys (including `database.url`/ `encryption_key`, which are never in `KNOWN_SETTINGS`) reject the whole request before anything is written. `auth.jwt_secret` must be at least 32 bytes and goes to the daemon''s secret file, never the database. Hot keys (currently the two `recordings.*` retention settings) take effect immediately; every other key is persisted with `pending_restart: true`.'
       x-permission: settings.write
   /tile-profiles:
     get:

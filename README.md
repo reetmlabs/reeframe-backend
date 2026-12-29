@@ -162,12 +162,13 @@ The binary finds libreeflow, and the FFmpeg beside it, through an rpath to the S
 
 ## Configuration
 
-Settings come from `/etc/reeframe/config.toml`, then `./reeframe.toml`, then environment variables prefixed `VMS_` (`__` separates sections), with later sources winning. Two keys are required:
+Settings come from `/etc/reeframe/config.toml`, then `./reeframe.toml`, then environment variables prefixed `VMS_` (`__` separates sections), with later sources winning. One key is required:
 
 | Variable | |
 |---|---|
 | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera credentials at rest. |
-| `VMS_AUTH__JWT_SECRET` | Base64, 32 bytes. Signs login tokens. |
+
+`VMS_AUTH__JWT_SECRET` (at least 32 bytes) signs login tokens. It is optional: without it the backend generates one into `jwt-secret` in its data directory.
 
 Everything else has a default: the database (SQLite unless you point it at MySQL or PostgreSQL), recording directory, retention, ports and per-camera options. [docs/configuration.md](docs/configuration.md) lists every setting.
 

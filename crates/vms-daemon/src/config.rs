@@ -176,9 +176,9 @@ pub struct AuthConfig {
     /// `"oidc"`: also trusts JWTs issued by the Coordinator at `jwks_url`,
     /// verified locally against its cached public keys.
     pub mode: String,
-    /// HMAC-SHA256 signing secret for locally issued JWTs. Required when
-    /// `mode = "local"`. Set via config file or VMS_AUTH__JWT_SECRET env var.
-    /// Generate with: openssl rand -base64 32
+    /// HMAC-SHA256 signing secret for locally issued JWTs, at least 32 bytes.
+    /// Set via config file or VMS_AUTH__JWT_SECRET env var. Empty: the daemon
+    /// generates one into `jwt-secret` in the data directory.
     pub jwt_secret: String,
     /// Access token lifetime, in seconds.
     pub access_token_ttl_secs: i64,
@@ -476,7 +476,6 @@ pub fn get_setting_value(cfg: &AppConfig, key: &str) -> Option<serde_json::Value
         "media.thumbnail_interval_secs" => json!(cfg.media.thumbnail_interval_secs),
         "media.recording_dir" => json!(cfg.media.recording_dir.to_string_lossy()),
         "auth.mode" => json!(cfg.auth.mode),
-        "auth.jwt_secret" => json!(cfg.auth.jwt_secret),
         "auth.access_token_ttl_secs" => json!(cfg.auth.access_token_ttl_secs),
         "auth.refresh_token_ttl_secs" => json!(cfg.auth.refresh_token_ttl_secs),
         "rtsp.bind" => json!(cfg.rtsp.bind),
@@ -526,7 +525,6 @@ pub fn apply_setting_value(
         "media.thumbnail_interval_secs" => cfg.media.thumbnail_interval_secs = as_u64(value, key)?,
         "media.recording_dir" => cfg.media.recording_dir = PathBuf::from(as_str(value, key)?),
         "auth.mode" => cfg.auth.mode = as_str(value, key)?,
-        "auth.jwt_secret" => cfg.auth.jwt_secret = as_str(value, key)?,
         "auth.access_token_ttl_secs" => cfg.auth.access_token_ttl_secs = as_i64(value, key)?,
         "auth.refresh_token_ttl_secs" => cfg.auth.refresh_token_ttl_secs = as_i64(value, key)?,
         "rtsp.bind" => cfg.rtsp.bind = as_str(value, key)?,

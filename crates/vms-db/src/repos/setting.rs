@@ -64,6 +64,15 @@ impl SettingsRepo {
         Ok(())
     }
 
+    /// Removes the row for `key`, if any.
+    pub async fn delete(&self, key: &str) -> Result<(), VmsError> {
+        setting::Entity::delete_by_id(key)
+            .exec(&self.db)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Called once a restart-required setting's stored value has been applied (at
     /// the startup following the change). Clears the "waiting for a restart" flag.
     pub async fn clear_pending(&self, key: &str) -> Result<(), VmsError> {
