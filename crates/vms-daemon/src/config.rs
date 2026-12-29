@@ -250,6 +250,12 @@ pub struct NetworkConfig {
     /// VMS_NETWORK__OUTBOUND_PROXY_URL env var.
     #[serde(default)]
     pub outbound_proxy_url: String,
+    /// Internal addresses or CIDR networks that webhooks, polled APIs, SFTP,
+    /// SMTP, S3, MQTT and Home Assistant may still connect to. Loopback and
+    /// link-local addresses are refused otherwise; LAN addresses are allowed.
+    /// Set via VMS_NETWORK__OUTBOUND_ALLOWLIST='["127.0.0.1"]'.
+    #[serde(default)]
+    pub outbound_allowlist: Vec<String>,
 }
 
 // Hand-written so the proxy password never reaches a log line.
@@ -260,7 +266,33 @@ impl std::fmt::Debug for NetworkConfig {
                 "outbound_proxy_url",
                 &crate::proxy::redact(&self.outbound_proxy_url),
             )
+            .field("outbound_allowlist", &self.outbound_allowlist)
             .finish()
+    }
+}
+
+/// Where pipelines may read and write local files.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FilesConfig {
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            allowed_roots: vec![PathBuf::from("/var/lib/reeframe")],
+        }
+    }
+}
+
+/// Refuses a `jwks_url` that isn't https, since the keys it serves decide
+/// which tokens are trusted.
+pub fn check_jwks_url(url: Option<&str>) -> Result<(), String> {
+    match url {
+        Some(u) if !u.starts_with("https://") => {
+            Err(format!("auth.jwks_url must start with https://, got {u}"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -363,6 +395,9 @@ pub struct AppConfig {
     /// Set via config file or VMS_ENCRYPTION_KEY env var.
     /// Generate with: openssl rand -base64 32
     pub encryption_key: String,
+    /// Folders local destinations may write to and file watchers may watch.
+    /// Set via VMS_FILES__ALLOWED_ROOTS='["/srv/exports"]'.
+    pub files: FilesConfig,
     /// Directory for files the daemon makes itself: the generated API
     /// certificate and key, and the first-run setup token. Relative paths are
     /// taken from the working directory. Set via VMS_DATA_DIR.
@@ -389,6 +424,7 @@ impl Default for AppConfig {
             events: EventsConfig::default(),
             encryption_key: String::new(),
             data_dir: PathBuf::from("."),
+            files: FilesConfig::default(),
             log_level: "info".into(),
         }
     }
@@ -440,6 +476,8 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_MEDIA__REEFLOW_WORKER_THREADS` | `media.reeflow_worker_threads` |
 /// | `VMS_AUDIT__RETENTION_DAYS` | `audit.retention_days` |
 /// | `VMS_DATA_DIR`             | `data_dir`                  |
+/// | `VMS_FILES__ALLOWED_ROOTS` | `files.allowed_roots`       |
+/// | `VMS_NETWORK__OUTBOUND_ALLOWLIST` | `network.outbound_allowlist` |
 /// | `VMS_LOG_LEVEL`            | `log_level`                 |
 // `figment::Error` is large, but it is returned once, at startup.
 #[allow(clippy::result_large_err)]
@@ -622,6 +660,13 @@ mod tests {
              [rtsp]\nclient_threads = 8\nalt_bind = \"0.0.0.0:8555\"\n",
         );
         assert_eq!(cfg.media.reeflow_worker_threads, 4);
+    }
+
+    #[test]
+    fn jwks_url_must_be_https() {
+        assert!(check_jwks_url(None).is_ok());
+        assert!(check_jwks_url(Some("https://id.example.com/jwks.json")).is_ok());
+        assert!(check_jwks_url(Some("http://id.example.com/jwks.json")).is_err());
     }
 
     #[test]

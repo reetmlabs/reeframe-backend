@@ -212,6 +212,13 @@ pub async fn deliver(
         }
     };
 
+    if let Err(e) = vms_core::outbound::policy()
+        .check_host(&smtp_host, smtp_port)
+        .await
+    {
+        return NodeOutput::failure(node_id, format!("email: {e}"));
+    }
+
     // -- Build SMTP transport (cached by destination ID) --
     let transport: Arc<AsyncSmtpTransport<Tokio1Executor>> = match smtp_clients().get(&dest.id) {
         Some(cached) => cached.clone(),

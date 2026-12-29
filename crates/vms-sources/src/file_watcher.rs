@@ -44,6 +44,9 @@ pub fn spawn(
     cancel: CancellationToken,
 ) -> Result<JoinHandle<()>, VmsError> {
     let cfg: FileWatcherConfig = serde_json::from_value(config)?;
+    vms_core::outbound::policy()
+        .check_path(Path::new(&cfg.path))
+        .map_err(|e| VmsError::Source(format!("file_watcher: {e}")))?;
 
     let (notify_tx, notify_rx) = std_mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = RecommendedWatcher::new(notify_tx, NotifyConfig::default())

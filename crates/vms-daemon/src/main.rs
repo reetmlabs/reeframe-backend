@@ -101,6 +101,20 @@ async fn main() -> anyhow::Result<()> {
         return Err(anyhow::anyhow!("missing encryption key"));
     }
 
+    let outbound_policy = vms_core::outbound::OutboundPolicy::new(
+        &cfg.network.outbound_allowlist,
+        cfg.files.allowed_roots.clone(),
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "Invalid [network] outbound_allowlist");
+        anyhow::anyhow!(e)
+    })?;
+    vms_core::outbound::install(outbound_policy);
+    config::check_jwks_url(cfg.auth.jwks_url.as_deref()).map_err(|e| {
+        tracing::error!("{e}");
+        anyhow::anyhow!(e)
+    })?;
+
     let outbound_proxy =
         proxy::OutboundProxy::parse(&cfg.network.outbound_proxy_url).map_err(|e| {
             tracing::error!(error = %e, "Invalid [network] outbound_proxy_url");

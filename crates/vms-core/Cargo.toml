@@ -17,6 +17,9 @@ uuid        = { workspace = true }
 chrono      = { workspace = true }
 thiserror   = { workspace = true }
 async-trait = { workspace = true }
+tokio       = { workspace = true }
+reqwest     = { workspace = true }
+url         = "2"
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -12,7 +12,11 @@ use vms_db::entities::destination;
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(reqwest::Client::new)
+    CLIENT.get_or_init(|| {
+        vms_core::outbound::http_client_builder()
+            .build()
+            .expect("the HTTP client builds with its fixed settings")
+    })
 }
 
 // -- Adapter --
@@ -124,6 +128,9 @@ pub async fn deliver(
         };
 
         let body = serde_json::json!({ "text": text });
+        if let Err(e) = vms_core::outbound::check_url(&url) {
+            return NodeOutput::failure(node_id, format!("slack: {e}"));
+        }
 
         return match client().post(&url).json(&body).send().await {
             Ok(r) if r.status().is_success() => {

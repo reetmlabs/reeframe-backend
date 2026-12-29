@@ -8,13 +8,13 @@ use std::net::IpAddr;
 
 /// An address or a network in CIDR form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Net {
+pub(crate) struct Net {
     addr: IpAddr,
     prefix: u8,
 }
 
 impl Net {
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         let (addr, prefix) = match s.split_once('/') {
             Some((a, p)) => (
                 a.trim().parse::<IpAddr>().ok()?,
@@ -27,7 +27,7 @@ impl Net {
         (prefix <= max).then_some(Self { addr, prefix })
     }
 
-    fn contains(&self, ip: IpAddr) -> bool {
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, canonical(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
                 let mask = u32::MAX

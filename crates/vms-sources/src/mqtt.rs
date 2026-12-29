@@ -77,7 +77,12 @@ pub fn spawn(
     let (client, mut eventloop) = AsyncClient::new(opts, 32);
     let topic = cfg.topic.clone();
 
+    let (host, port) = (cfg.host.clone(), cfg.port);
     let task = tokio::spawn(async move {
+        if let Err(e) = vms_core::outbound::policy().check_host(&host, port).await {
+            tracing::error!(source_id = %source_id, error = %e, "mqtt: broker refused by the outbound policy");
+            return;
+        }
         if let Err(e) = client.subscribe(&topic, qos).await {
             tracing::error!(source_id = %source_id, error = %e, "mqtt: failed to queue subscribe");
             return;
