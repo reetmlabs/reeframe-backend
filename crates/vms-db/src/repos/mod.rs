@@ -47,6 +47,7 @@ pub const CREDENTIAL_FIELDS: &[&str] = &[
     "bearer_token",
     "secret_access_key",
     "private_key",
+    "private_key_passphrase",
     "auth_token",
     "access_token",
     "bot_token",

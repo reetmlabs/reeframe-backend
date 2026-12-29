@@ -68,7 +68,9 @@ notify            = "6"
 reqwest      = { version = "0.13", features = ["json", "multipart", "stream", "query"] }
 lettre       = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 object_store = { version = "0.14", features = ["aws"] }
-ssh2         = "0.9"
+# SSH on aws-lc-rs, including the hybrid ML-KEM key exchange.
+russh        = "0.67"
+russh-sftp   = "4"
 
 # TLS: aws-lc-rs, preferring the hybrid post-quantum group X25519MLKEM768.
 rustls       = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging", "tls12"] }
