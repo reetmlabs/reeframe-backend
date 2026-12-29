@@ -17,7 +17,7 @@ mod system_events;
 mod test_ca;
 mod tls;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -742,7 +742,6 @@ async fn main() -> anyhow::Result<()> {
         tile_layout_repo,
         events_repo,
         media_recording_dir: cfg.media.recording_dir.clone(),
-        config_file_path: PathBuf::from(config::CONFIG_FILE_PATH),
         config_parser: Arc::new(config::parse_uploaded_config),
         user_repo,
         setup_token,

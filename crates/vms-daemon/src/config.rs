@@ -611,12 +611,13 @@ pub async fn resolve_dynamic_settings(
     Ok(())
 }
 
-/// Validate an uploaded `POST /system/config-file` body by parsing it as an
-/// `AppConfig`, so a partial or malformed file is rejected before anything
-/// on disk or in the DB changes. Returns the value of every known dynamic
-/// setting, which the caller syncs into the `settings` table the same way
-/// `PATCH /system/settings` does. Every key is present in the result, since
-/// a file missing a section fails to deserialize.
+/// Validate an uploaded `POST /system/config-file` body. It may only hold
+/// known dynamic settings, as TOML tables in the shape of `reeframe.toml`;
+/// any other key fails the whole upload, so secrets, paths and network rules
+/// can't be changed this way. Returns the value of each uploaded setting,
+/// type-checked against `AppConfig`, for the caller to store the way
+/// `PATCH /system/settings` does. Settings the file leaves out keep their
+/// value.
 ///
 /// Passed to `vms-api` as a function value (`AppState::config_parser`)
 /// because `vms-daemon` depends on `vms-api`, so `vms-api` can't name
@@ -625,14 +626,49 @@ pub fn parse_uploaded_config(
     bytes: &[u8],
 ) -> Result<Vec<(&'static str, serde_json::Value)>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let tree: serde_json::Value = Figment::from(Toml::string(text))
+        .extract()
+        .map_err(|e| e.to_string())?;
+    let mut keys = Vec::new();
+    flatten("", &tree, &mut keys);
+    let unknown: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| vms_core::setting_meta(k).is_none())
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "only dynamic settings can be uploaded; not allowed: {}",
+            unknown.join(", ")
+        ));
+    }
     let cfg: AppConfig = Figment::new()
+        .merge(Serialized::defaults(AppConfig::default()))
         .merge(Toml::string(text))
         .extract()
         .map_err(|e| e.to_string())?;
     Ok(vms_core::KNOWN_SETTINGS
         .iter()
+        .filter(|meta| keys.iter().any(|k| k == meta.key))
         .filter_map(|meta| get_setting_value(&cfg, meta.key).map(|v| (meta.key, v)))
         .collect())
+}
+
+/// The dotted paths of the leaves of a TOML document.
+fn flatten(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten(&path, v, out);
+            }
+        }
+        _ => out.push(prefix.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -667,6 +703,32 @@ mod tests {
              [rtsp]\nclient_threads = 8\nalt_bind = \"0.0.0.0:8555\"\n",
         );
         assert_eq!(cfg.media.reeflow_worker_threads, 4);
+    }
+
+    #[test]
+    fn an_upload_holds_only_known_settings_and_returns_just_those() {
+        let ok =
+            parse_uploaded_config(b"log_level = \"debug\"\n[recordings]\nretention_days = 7\n")
+                .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                ("recordings.retention_days", serde_json::json!(7)),
+                ("log_level", serde_json::json!("debug")),
+            ]
+        );
+
+        let err = parse_uploaded_config(
+            b"encryption_key = \"x\"\n[network]\noutbound_allowlist = [\"0.0.0.0/0\"]\n[recordings]\nretention_days = 7\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("encryption_key"), "{err}");
+        assert!(err.contains("network.outbound_allowlist"), "{err}");
+        assert!(!err.contains("retention_days"), "{err}");
+
+        assert!(parse_uploaded_config(b"[recordings]\nretention_days = \"soon\"\n").is_err());
+        assert!(parse_uploaded_config(b"not toml = = =").is_err());
+        assert!(parse_uploaded_config(b"").unwrap().is_empty());
     }
 
     #[test]

@@ -7127,7 +7127,7 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Internal'
-      summary: Body is a raw TOML file in the same shape as `reeframe.toml`. Returns `400` and changes nothing if it doesn't parse onto `AppConfig`. On success the existing file is backed up (`<path>.bak-<timestamp>`), the upload replaces it, and every known setting from the upload is synced into the `settings` table the same way `PATCH /system/settings` does it.
+      summary: Body is a TOML file in the shape of `reeframe.toml` that holds only known dynamic settings. Returns `400` and changes nothing if it doesn't parse or has any other key. The settings are stored the same way `PATCH /system/settings` stores them; the file on disk is never written.
       x-permission: settings.write
   /system/health:
     get:

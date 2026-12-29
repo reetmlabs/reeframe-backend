@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use salvo::prelude::*;
 use serde::Serialize;
@@ -150,11 +149,10 @@ fn check_keys(body: &HashMap<String, Value>) -> Result<(), ApiError> {
 
 /// POST /system/config-file
 ///
-/// Body is a raw TOML file in the same shape as `reeframe.toml`. Returns `400`
-/// and changes nothing if it doesn't parse onto `AppConfig`. On success the
-/// existing file is backed up (`<path>.bak-<timestamp>`), the upload replaces
-/// it, and every known setting from the upload is synced into the `settings`
-/// table the same way `PATCH /system/settings` does it.
+/// Body is a TOML file in the shape of `reeframe.toml` that holds only known
+/// dynamic settings. Returns `400` and changes nothing if it doesn't parse or
+/// has any other key. The settings are stored the same way
+/// `PATCH /system/settings` stores them; the file on disk is never written.
 #[endpoint]
 pub async fn upload_config_file(
     req: &mut Request,
@@ -170,19 +168,6 @@ pub async fn upload_config_file(
 
     let entries = (state.config_parser)(&bytes)
         .map_err(|e| ApiError::bad_request(format!("invalid config file: {e}")))?;
-
-    if state.config_file_path.exists() {
-        let backup_path = PathBuf::from(format!(
-            "{}.bak-{}",
-            state.config_file_path.display(),
-            chrono::Utc::now().format("%Y%m%d%H%M%S")
-        ));
-        std::fs::copy(&state.config_file_path, &backup_path).map_err(|e| {
-            ApiError::internal(format!("failed to back up existing config file: {e}"))
-        })?;
-    }
-    std::fs::write(&state.config_file_path, &bytes)
-        .map_err(|e| ApiError::internal(format!("failed to write uploaded config file: {e}")))?;
 
     if let Some((_, value)) = entries
         .iter()
