@@ -18,7 +18,7 @@ use vms_db::{
     repos::user::{verify_password, CreateUser, UpdateUser},
 };
 
-use super::auth::{UserDto, MIN_PASSWORD_LEN};
+use super::auth::{check_password, UserDto};
 use crate::{
     access::caller_can,
     error::{parse_body, parse_id, ApiError},
@@ -207,15 +207,6 @@ fn edit_needs_current_password(
     } else {
         Err(ApiError::missing_permission(Permission::UsersManage))
     }
-}
-
-fn check_password(password: &str) -> Result<(), ApiError> {
-    if password.len() < MIN_PASSWORD_LEN {
-        return Err(ApiError::bad_request(format!(
-            "password must be at least {MIN_PASSWORD_LEN} characters"
-        )));
-    }
-    Ok(())
 }
 
 fn is_self(depot: &Depot, id: Uuid) -> bool {

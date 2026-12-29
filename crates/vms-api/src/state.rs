@@ -69,6 +69,8 @@ pub struct AppState {
     /// Stores a JWT secret set through `PATCH /system/settings`. `None` when
     /// the config file or environment sets it, which would win.
     pub jwt_secret_writer: Option<Arc<SecretWriter>>,
+    /// Failed sign-ins per user name and address, for the lockout.
+    pub login_throttle: Arc<crate::login_throttle::LoginThrottle>,
     /// The activity log's storage, for `GET /audit/events`.
     pub audit_repo: AuditRepo,
     /// Where activity log entries go. The database sink on Community; the

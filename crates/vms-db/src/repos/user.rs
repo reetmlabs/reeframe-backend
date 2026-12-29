@@ -49,6 +49,7 @@ impl UserRepo {
             password_hash: Set(password_hash),
             role: Set(input.role),
             enabled: Set(true),
+            tokens_revoked_at: Set(None),
             created_at: Set(ts),
             updated_at: Set(ts),
         }
@@ -72,6 +73,7 @@ impl UserRepo {
             password_hash: Set(password_hash),
             role: Set(input.role),
             enabled: Set(true),
+            tokens_revoked_at: Set(None),
             created_at: Set(ts),
             updated_at: Set(ts),
         }
@@ -121,7 +123,14 @@ impl UserRepo {
             self.ensure_not_last_enabled_admin().await?;
         }
 
+        // A new password, another role or a disabled account ends every session.
+        let revokes = input.password.is_some()
+            || input.role.as_ref().is_some_and(|r| *r != u.role)
+            || input.enabled == Some(false);
         let mut active: ActiveModel = u.into();
+        if revokes {
+            active.tokens_revoked_at = Set(Some(now()));
+        }
 
         if let Some(v) = input.username {
             active.username = Set(v);
@@ -138,6 +147,17 @@ impl UserRepo {
 
         active.updated_at = Set(now());
         active.update(&self.db).await.map_err(db_err)
+    }
+
+    /// Ends every session of user `id`: refresh tokens issued until now are
+    /// refused. A user that doesn't exist (a Coordinator user) is ignored.
+    pub async fn revoke_tokens(&self, id: Uuid) -> Result<(), VmsError> {
+        if let Some(u) = self.get(id).await? {
+            let mut active: ActiveModel = u.into();
+            active.tokens_revoked_at = Set(Some(now()));
+            active.update(&self.db).await.map_err(db_err)?;
+        }
+        Ok(())
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<(), VmsError> {
@@ -178,6 +198,14 @@ impl UserRepo {
 
 fn hash_password(password: &str) -> Result<String, VmsError> {
     bcrypt::hash(password, BCRYPT_COST).map_err(|e| VmsError::Encryption(format!("bcrypt: {e}")))
+}
+
+/// A bcrypt hash of a random value, verified against for unknown users so a
+/// sign-in takes as long whether the user exists or not.
+pub fn dummy_password_hash() -> &'static str {
+    static HASH: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| hash_password(&Uuid::new_v4().to_string()).unwrap_or_default());
+    &HASH
 }
 
 /// Verify a plaintext password against a bcrypt hash.
@@ -231,6 +259,57 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_password_or_role_change_and_disabling_end_sessions_but_a_rename_does_not() {
+        let repo = test_repo().await;
+        let admin = create_admin(&repo, "admin").await;
+        create_admin(&repo, "second").await;
+        assert!(admin.tokens_revoked_at.is_none());
+        let change = |username: Option<&str>, password: Option<&str>, role, enabled| UpdateUser {
+            username: username.map(Into::into),
+            password: password.map(Into::into),
+            role,
+            enabled,
+        };
+
+        let renamed = repo
+            .update(admin.id, change(Some("root"), None, None, None))
+            .await
+            .unwrap();
+        assert!(renamed.tokens_revoked_at.is_none());
+        let same_role = repo
+            .update(admin.id, change(None, None, Some(UserRole::Admin), None))
+            .await
+            .unwrap();
+        assert!(same_role.tokens_revoked_at.is_none());
+
+        for update in [
+            change(None, Some("a new password"), None, None),
+            change(None, None, Some(UserRole::Viewer), None),
+            change(None, None, None, Some(false)),
+        ] {
+            let before = repo.get(admin.id).await.unwrap().unwrap().tokens_revoked_at;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let after = repo
+                .update(admin.id, update)
+                .await
+                .unwrap()
+                .tokens_revoked_at;
+            assert!(after.is_some() && after > before);
+        }
+
+        let viewer = create_admin(&repo, "third").await;
+        repo.revoke_tokens(viewer.id).await.unwrap();
+        assert!(repo
+            .get(viewer.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tokens_revoked_at
+            .is_some());
+        repo.revoke_tokens(Uuid::new_v4()).await.unwrap();
     }
 
     #[tokio::test]

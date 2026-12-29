@@ -742,6 +742,7 @@ async fn main() -> anyhow::Result<()> {
             });
             writer
         }),
+        login_throttle: Default::default(),
         api_key_repo,
         audit_repo,
         audit_sink,
