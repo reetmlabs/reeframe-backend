@@ -3195,6 +3195,8 @@ components:
       description: |-
         All fields are optional; only supplied fields are updated.
         Clearing a nullable field to `null` is not supported; omit a field to leave it unchanged.
+        Moving `rtsp_url` or `sub_rtsp_url` to a host the camera didn't use before
+        needs `password` in the same request when one is stored; otherwise `400`.
       properties:
         description:
           type:

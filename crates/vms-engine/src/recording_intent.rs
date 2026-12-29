@@ -59,13 +59,4 @@ pub async fn reconcile_recording_intent(
     }
 }
 
-/// Inject credentials into an RTSP URL if both username and password are present.
-/// `rtsp://host/path` + (user, pass) -> `rtsp://user:pass@host/path`
-fn build_rtsp_url(base_url: &str, username: Option<&str>, password: Option<&str>) -> String {
-    if let (Some(u), Some(p)) = (username, password) {
-        if let Some(rest) = base_url.strip_prefix("rtsp://") {
-            return format!("rtsp://{u}:{p}@{rest}");
-        }
-    }
-    base_url.to_string()
-}
+use vms_core::rtsp_url::with_credentials as build_rtsp_url;

@@ -129,6 +129,8 @@ pub struct CreateCameraBody {
 
 /// All fields are optional; only supplied fields are updated.
 /// Clearing a nullable field to `null` is not supported; omit a field to leave it unchanged.
+/// Moving `rtsp_url` or `sub_rtsp_url` to a host the camera didn't use before
+/// needs `password` in the same request when one is stored; otherwise `400`.
 #[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateCameraBody {
     pub name: Option<String>,
@@ -151,14 +153,32 @@ pub struct UpdateCameraBody {
 
 // -- Internal helpers --
 
-/// Inject `user:pass@` into an RTSP URL immediately after the scheme prefix.
-fn build_rtsp_url(base_url: &str, username: Option<&str>, password: Option<&str>) -> String {
-    if let (Some(u), Some(p)) = (username, password) {
-        if let Some(rest) = base_url.strip_prefix("rtsp://") {
-            return format!("rtsp://{}:{}@{}", u, p, rest);
-        }
+use vms_core::rtsp_url::with_credentials as build_rtsp_url;
+
+/// Refuses to keep the stored password when the camera's address moves to a
+/// host it didn't use before, so it isn't sent to a server nobody entered it
+/// for.
+fn check_password_follows_host(
+    existing: &camera::Model,
+    body: &UpdateCameraBody,
+) -> Result<(), ApiError> {
+    if existing.password_enc.is_none() {
+        return Ok(());
     }
-    base_url.to_string()
+    let mut before = vec![existing.rtsp_url.as_str()];
+    before.extend(existing.sub_rtsp_url.as_deref());
+    let mut after = vec![body.rtsp_url.as_deref().unwrap_or(&existing.rtsp_url)];
+    after.extend(
+        body.sub_rtsp_url
+            .as_deref()
+            .or(existing.sub_rtsp_url.as_deref()),
+    );
+    if vms_core::rtsp_url::moves_to_new_host(&before, &after) {
+        return Err(ApiError::bad_request(
+            "the camera address points at a new host; send the camera password again",
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve a decrypted camera row's main and optional sub-stream RTSP URLs
@@ -290,6 +310,11 @@ pub async fn update_camera(
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let id = parse_id(req)?;
     let body: UpdateCameraBody = parse_body(req).await?;
+    if body.password.is_none() && (body.rtsp_url.is_some() || body.sub_rtsp_url.is_some()) {
+        if let Some(existing) = state.camera_repo.get(id).await? {
+            check_password_follows_host(&existing, &body)?;
+        }
+    }
     let urls_changed = body.rtsp_url.is_some()
         || body.sub_rtsp_url.is_some()
         || body.username.is_some()
@@ -611,6 +636,22 @@ mod live_view_quality_tests {
             live_view_stream,
             motion_detection_mode: MotionDetectionMode::Keyframes,
         }
+    }
+
+    #[test]
+    fn moving_to_a_new_host_needs_the_password_again() {
+        let mut cam = camera(Some("rtsp://cam/sub"), LiveViewStream::Sub);
+        let body =
+            |v: serde_json::Value| -> UpdateCameraBody { serde_json::from_value(v).unwrap() };
+        let moved = body(serde_json::json!({"rtsp_url": "rtsp://other.example/main"}));
+        let same_host = body(serde_json::json!({"rtsp_url": "rtsp://cam:8554/other"}));
+        let sub_moved = body(serde_json::json!({"sub_rtsp_url": "rtsp://10.9.9.9/sub"}));
+
+        assert!(check_password_follows_host(&cam, &moved).is_ok());
+        cam.password_enc = Some("enc:v2:k:x".into());
+        assert!(check_password_follows_host(&cam, &moved).is_err());
+        assert!(check_password_follows_host(&cam, &sub_moved).is_err());
+        assert!(check_password_follows_host(&cam, &same_host).is_ok());
     }
 
     #[test]
