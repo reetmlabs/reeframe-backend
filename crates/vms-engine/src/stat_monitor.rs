@@ -303,6 +303,15 @@ impl StatMonitor {
                     "Retention sweep: failed to list aged recordings",
                 ),
             }
+            // Event pictures follow the camera's age-based retention.
+            let dir = recording_dir.clone();
+            let cam = camera.id;
+            let cutoff = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(u64::from(effective_days) * 86_400);
+            let _ = tokio::task::spawn_blocking(move || {
+                vms_media::event_snapshot::purge_older_than(&dir, cam, cutoff)
+            })
+            .await;
         }
 
         if let Some(dir_str) = recording_dir.to_str() {

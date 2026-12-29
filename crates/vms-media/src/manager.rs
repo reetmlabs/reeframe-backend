@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::mpsc;
@@ -11,7 +11,9 @@ use vms_core::event::Event;
 use vms_core::{RecordingChunkEvent, VmsError};
 
 use crate::motion::MotionMode;
-use crate::reeflow_media::{Link, ReeflowMedia, ReeflowSettings, Use};
+use crate::reeflow_media::{
+    Link, ProbeError, ProbeResult, ReeflowMedia, ReeflowSettings, StreamFactsEvent, Use,
+};
 use crate::restream::StreamQuality;
 use crate::ring_buffer::RingBuffer;
 
@@ -163,7 +165,17 @@ pub struct MediaManager {
     thumbnails_enabled: Mutex<HashMap<Uuid, bool>>,
     reeflow: Arc<ReeflowMedia>,
     catalog: Arc<crate::ChunkCatalog>,
+    stream_facts: Mutex<Option<mpsc::UnboundedReceiver<StreamFactsEvent>>>,
+    /// Each camera's last event picture and when it was taken, so a burst
+    /// of events decodes one picture.
+    last_event_picture: Mutex<HashMap<Uuid, EventPicture>>,
 }
+
+/// A camera's last event JPEG and when it was taken.
+type EventPicture = (Instant, Arc<Vec<u8>>);
+
+/// How long one event picture serves the camera's following events.
+const EVENT_PICTURE_REUSE: Duration = Duration::from_secs(2);
 
 impl MediaManager {
     /// Create a new `MediaManager` and start the reeflow engine and its RTSP
@@ -200,8 +212,15 @@ impl MediaManager {
             trusted_proxies: config.trusted_proxies.clone(),
             tls: config.restream_tls.clone(),
         };
-        let reeflow =
-            ReeflowMedia::start(engine, settings, pipeline_live_tx, chunk_event_tx, event_tx)?;
+        let (facts_tx, facts_rx) = mpsc::unbounded_channel();
+        let reeflow = ReeflowMedia::start(
+            engine,
+            settings,
+            pipeline_live_tx,
+            facts_tx,
+            chunk_event_tx,
+            event_tx,
+        )?;
         tracing::info!(
             worker_threads = config.reeflow_worker_threads,
             "reeflow engine started"
@@ -214,7 +233,59 @@ impl MediaManager {
             motion_required: Mutex::new(HashSet::new()),
             motion_modes: Mutex::new(HashMap::new()),
             thumbnails_enabled: Mutex::new(HashMap::new()),
+            stream_facts: Mutex::new(Some(facts_rx)),
+            last_event_picture: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Opens `url` (credentials in it) just long enough to read the codec
+    /// and size of its first keyframe, within `timeout`. A camera stream
+    /// already open on the same URL answers instead of a new connection.
+    pub async fn probe(&self, url: &str, timeout: Duration) -> Result<ProbeResult, ProbeError> {
+        self.reeflow.probe(url, timeout).await
+    }
+
+    /// Saves a JPEG of the camera's main stream as the picture of event
+    /// `event_id`, at the next keyframe. Returns `false` without saving
+    /// when the camera's main stream isn't open.
+    pub async fn save_event_snapshot(
+        &self,
+        camera_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<bool, VmsError> {
+        if !self.is_running(camera_id) {
+            return Ok(false);
+        }
+        let recent = self
+            .last_event_picture
+            .lock()
+            .unwrap()
+            .get(&camera_id)
+            .filter(|(at, _)| at.elapsed() < EVENT_PICTURE_REUSE)
+            .map(|(_, jpeg)| jpeg.clone());
+        let jpeg = match recent {
+            Some(j) => j,
+            None => {
+                let j = Arc::new(self.reeflow.capture_snapshot(camera_id, false, 80).await?);
+                self.last_event_picture
+                    .lock()
+                    .unwrap()
+                    .insert(camera_id, (Instant::now(), j.clone()));
+                j
+            }
+        };
+        let path = crate::event_snapshot::path(&self.config.recording_dir, camera_id, event_id);
+        if let Some(dir) = path.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        tokio::fs::write(&path, jpeg.as_slice()).await?;
+        Ok(true)
+    }
+
+    /// The codec and size of each camera stream as it opens, for storing.
+    /// The receiver can be taken once.
+    pub fn take_stream_facts(&self) -> Option<mpsc::UnboundedReceiver<StreamFactsEvent>> {
+        self.stream_facts.lock().unwrap().take()
     }
 
     /// Keep the camera's main stream open, opening it if needed, until
@@ -1994,5 +2065,103 @@ mod tests {
             frames >= (3 * session_secs - 9) * 10,
             "recorded {frames} frames"
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_stream_reports_its_codec_and_size_once() {
+        let dir = ScratchDir::new("reeflow-facts");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let mut facts = media.take_stream_facts().unwrap();
+        assert!(media.take_stream_facts().is_none());
+        let h264 = Uuid::new_v4();
+        let h265 = Uuid::new_v4();
+        let url = |name| format!("rtsp://127.0.0.1:{}/cam", tcp_camera_with(name));
+        media
+            .hold_live(h264, &url("h264_160x120_4s.mp4"), None)
+            .await
+            .unwrap();
+        media
+            .hold_live(h265, &url("h265_160x120_gop80.mp4"), None)
+            .await
+            .unwrap();
+
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(15), facts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            got.push((f.camera_id, f.quality, f.codec, f.width, f.height));
+        }
+        got.sort_by_key(|g| g.0 != h264);
+        assert_eq!(
+            got,
+            vec![
+                (h264, StreamQuality::Main, "H264".to_string(), 160, 120),
+                (h265, StreamQuality::Main, "H265".to_string(), 160, 120),
+            ]
+        );
+        // Later keyframes of the same session report nothing new.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(facts.try_recv().is_err());
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_probe_reads_codec_and_size_and_reuses_an_open_stream() {
+        use crate::ProbeError;
+        let dir = ScratchDir::new("reeflow-probe");
+        let (media, mut live_rx) = reeflow_manager(&dir);
+        let secs = std::time::Duration::from_secs;
+        let fresh = format!(
+            "rtsp://127.0.0.1:{}/a",
+            tcp_camera_with("h265_160x120_gop80.mp4")
+        );
+        let got = media.probe(&fresh, secs(10)).await.unwrap();
+        assert_eq!(
+            (got.codec.as_str(), got.width, got.height, got.shared),
+            ("H265", 160, 120, false)
+        );
+
+        let cam = Uuid::new_v4();
+        let held = format!("rtsp://127.0.0.1:{}/b", tcp_camera());
+        media.hold_live(cam, &held, None).await.unwrap();
+        tokio::time::timeout(secs(10), live_rx.recv())
+            .await
+            .unwrap();
+        let got = media.probe(&held, secs(10)).await.unwrap();
+        assert_eq!(
+            (got.codec.as_str(), got.width, got.height, got.shared),
+            ("H264", 160, 120, true)
+        );
+        assert!(media.is_running(cam), "the camera keeps its stream");
+
+        match media.probe(UNREACHABLE, secs(5)).await {
+            Err(ProbeError::Connect(_)) | Err(ProbeError::Timeout) => {}
+            other => panic!("{other:?}"),
+        }
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_event_picture_is_saved_while_the_camera_runs() {
+        let dir = ScratchDir::new("reeflow-event-pic");
+        let (media, mut live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(!media.save_event_snapshot(cam, first).await.unwrap());
+
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media.hold_live(cam, &url, None).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), live_rx.recv())
+            .await
+            .unwrap();
+        assert!(media.save_event_snapshot(cam, first).await.unwrap());
+        assert!(media.save_event_snapshot(cam, second).await.unwrap());
+        let a = std::fs::read(crate::event_snapshot::path(&dir.0, cam, first)).unwrap();
+        let b = std::fs::read(crate::event_snapshot::path(&dir.0, cam, second)).unwrap();
+        assert_eq!(&a[..2], &[0xFF, 0xD8], "a JPEG");
+        assert_eq!(a, b, "the second event reuses the first picture");
+        media.shutdown().await.unwrap();
     }
 }

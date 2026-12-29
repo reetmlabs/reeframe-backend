@@ -2,7 +2,9 @@ use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vms_db::{
-    entities::camera::{self, LiveViewStream, MotionDetectionMode, RingBufferStorage},
+    entities::camera::{
+        self, CameraStreams, LiveViewStream, MotionDetectionMode, RingBufferStorage,
+    },
     repos::camera::{CreateCamera, UpdateCamera},
 };
 use vms_media::{MotionMode, StreamQuality};
@@ -63,6 +65,12 @@ pub struct CameraDto {
     /// live view. `null` until that restream is started, or if the camera has
     /// no `sub_rtsp_url` configured.
     pub sub_restream_url: Option<String>,
+    /// Group names the camera is in, for grouping and filtering in the app.
+    pub groups: Vec<String>,
+    /// Codec and picture size the media engine last saw on the main and sub
+    /// stream, with when. Each is `null` until that stream was opened once;
+    /// the values stay while the camera is offline.
+    pub streams: CameraStreams,
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
     pub updated_at: chrono::DateTime<chrono::FixedOffset>,
 }
@@ -76,7 +84,11 @@ impl CameraDto {
         sub_restream_url: Option<String>,
         effective_motion_mode: Option<MotionMode>,
     ) -> Self {
+        let groups = m.group_names();
+        let streams = m.streams();
         Self {
+            groups,
+            streams,
             id: m.id,
             name: m.name,
             description: m.description,
@@ -125,6 +137,8 @@ pub struct CreateCameraBody {
     pub motion_detection_mode: Option<MotionDetectionMode>,
     pub thumbnails_enabled: Option<bool>,
     pub live_view_stream: Option<LiveViewStream>,
+    /// Group names. Names are trimmed and kept once each.
+    pub groups: Option<Vec<String>>,
 }
 
 /// All fields are optional; only supplied fields are updated.
@@ -149,7 +163,34 @@ pub struct UpdateCameraBody {
     pub motion_detection_mode: Option<MotionDetectionMode>,
     pub thumbnails_enabled: Option<bool>,
     pub live_view_stream: Option<LiveViewStream>,
+    /// Replaces the group names; `[]` removes the camera from every group.
+    pub groups: Option<Vec<String>>,
 }
+
+/// What `POST /cameras/probe` tests. Credentials are optional, as on
+/// `POST /cameras`, and never stored, logged or returned.
+#[derive(Deserialize, salvo::oapi::ToSchema)]
+pub struct ProbeCameraBody {
+    /// An `rtsp://` or `rtsps://` URL.
+    pub rtsp_url: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// The codec and picture size of the probed stream's first keyframe.
+#[derive(Serialize, salvo::oapi::ToSchema)]
+pub struct ProbeCameraDto {
+    /// `H264`, `H265` or `AV1`.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    /// `true` when a camera already had this stream open and it answered,
+    /// so the camera got no extra session.
+    pub shared: bool,
+}
+
+/// How long a probe waits for the first keyframe.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 // -- Internal helpers --
 
@@ -196,12 +237,23 @@ fn resolve_camera_urls(camera: &camera::Model, password: Option<&str>) -> (Strin
 // -- Handlers --
 
 /// GET /cameras
-#[endpoint]
-pub async fn list_cameras(depot: &mut Depot) -> Result<Json<Vec<CameraDto>>, ApiError> {
+#[endpoint(parameters(
+    ("group" = Option<String>, Query, description = "Only cameras in this group (exact name)."),
+))]
+pub async fn list_cameras(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<Vec<CameraDto>>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let group = req.query::<String>("group");
     let cameras = state.camera_repo.list().await?;
     let dtos = cameras
         .into_iter()
+        .filter(|m| {
+            group
+                .as_deref()
+                .is_none_or(|g| m.group_names().iter().any(|n| n == g.trim()))
+        })
         .map(|m| {
             let live = state.media_manager.is_running(m.id);
             let recording = state.media_manager.is_recording(m.id);
@@ -251,6 +303,7 @@ pub async fn create_camera(
         motion_detection_mode: body
             .motion_detection_mode
             .unwrap_or(MotionDetectionMode::Keyframes),
+        groups: body.groups.unwrap_or_default(),
     };
 
     let camera = state.camera_repo.create(input).await?;
@@ -275,6 +328,70 @@ pub async fn create_camera(
         None,
         effective_motion_mode,
     )))
+}
+
+/// POST /cameras/probe
+///
+/// Opens the stream, waits up to 8 s for a keyframe and answers its codec
+/// and size, then closes it; nothing is stored. A URL a running camera has
+/// open answers from that stream. Errors carry a `code`: `connect_failed`
+/// (502), `auth_failed`, `no_video` and `unsupported_codec` (422), `timeout`
+/// (504).
+#[endpoint(request_body = ProbeCameraBody)]
+pub async fn probe_camera(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<ProbeCameraDto>, ApiError> {
+    use salvo::http::StatusCode;
+    use vms_media::ProbeError;
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let body: ProbeCameraBody = parse_body(req).await?;
+    let url = body.rtsp_url.trim();
+    if !(url.starts_with("rtsp://") || url.starts_with("rtsps://")) {
+        return Err(ApiError::bad_request(
+            "rtsp_url must start with rtsp:// or rtsps://",
+        ));
+    }
+    let full = build_rtsp_url(url, body.username.as_deref(), body.password.as_deref());
+    // Engine messages may quote the URL; keep the password out of the reply.
+    let scrub = |msg: String| match body.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => msg.replace(&full, url).replace(p, "***"),
+        None => msg,
+    };
+    match state.media_manager.probe(&full, PROBE_TIMEOUT).await {
+        Ok(r) => Ok(Json(ProbeCameraDto {
+            codec: r.codec,
+            width: r.width,
+            height: r.height,
+            shared: r.shared,
+        })),
+        Err(ProbeError::Connect(m)) => Err(ApiError::with_code(
+            StatusCode::BAD_GATEWAY,
+            "connect_failed",
+            scrub(m),
+        )),
+        Err(ProbeError::Auth(m)) => Err(ApiError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "auth_failed",
+            scrub(m),
+        )),
+        Err(ProbeError::NoVideo(m)) => Err(ApiError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_video",
+            scrub(m),
+        )),
+        Err(ProbeError::UnsupportedCodec(c)) => Err(ApiError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_codec",
+            format!("the stream's video is {c}; H.264, H.265 and AV1 are supported"),
+        )),
+        Err(ProbeError::Timeout) => Err(ApiError::with_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "no video keyframe arrived within 8 seconds",
+        )),
+        Err(ProbeError::Engine(m)) => Err(ApiError::bad_request(scrub(m))),
+    }
 }
 
 /// GET /cameras/{id}
@@ -340,6 +457,7 @@ pub async fn update_camera(
         thumbnails_enabled: body.thumbnails_enabled,
         live_view_stream: body.live_view_stream,
         motion_detection_mode: body.motion_detection_mode,
+        groups: body.groups,
     };
 
     let camera = state.camera_repo.update(id, input).await?;
@@ -395,6 +513,10 @@ pub async fn delete_camera(req: &mut Request, depot: &mut Depot) -> Result<NoCon
     }
 
     state.camera_repo.delete(id).await?;
+    // Its events went with the row, so their pictures go too.
+    let dir = state.media_recording_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || vms_media::event_snapshot::remove_camera(&dir, id))
+        .await;
     Ok(NoContent)
 }
 
@@ -643,6 +765,8 @@ mod live_view_quality_tests {
             thumbnails_enabled: false,
             live_view_stream,
             motion_detection_mode: MotionDetectionMode::Keyframes,
+            groups: serde_json::json!([]),
+            stream_facts: None,
         }
     }
 

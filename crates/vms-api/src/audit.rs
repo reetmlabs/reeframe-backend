@@ -50,6 +50,7 @@ pub fn action_for(
         ["cameras", "{id}", "recording", "stop"] if post => ("recording.stop", Some("id")),
         ["cameras", "{id}", "retention-policy"] if patch => ("retention.update", Some("id")),
         ["cameras", "{id}", "ptz"] if post => ("ptz.move", Some("id")),
+        ["cameras", "{id}", "ptz", "presets"] if post => ("ptz.preset_save", Some("id")),
 
         ["events", "acknowledge"] if post => ("event.acknowledge", None),
         ["events", "{id}", "acknowledge"] if post => ("event.acknowledge", Some("id")),

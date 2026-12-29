@@ -36,6 +36,8 @@ pub enum ErrorKind {
     RetryAfter {
         secs: u64,
     },
+    /// A machine-readable reason, sent as `code`.
+    Code(&'static str),
 }
 
 /// Where the `pro_required` error points for more about Pro; `None` leaves
@@ -48,6 +50,15 @@ impl ApiError {
             status,
             message: msg.into(),
             kind: ErrorKind::Plain,
+        }
+    }
+
+    /// `status` with `{"error": msg, "code": code}`.
+    pub fn with_code(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: msg.into(),
+            kind: ErrorKind::Code(code),
         }
     }
 
@@ -116,6 +127,7 @@ impl ApiError {
             ErrorKind::Plain | ErrorKind::RetryAfter { .. } => {
                 serde_json::json!({"error": self.message})
             }
+            ErrorKind::Code(code) => serde_json::json!({"error": self.message, "code": code}),
             ErrorKind::Forbidden { permission } => {
                 let mut body = serde_json::json!({"error": self.message, "code": "forbidden"});
                 if let Some(p) = permission {

@@ -74,9 +74,23 @@ async fn exercise(db: &DatabaseConnection) {
             thumbnails_enabled: false,
             live_view_stream: LiveViewStream::Sub,
             motion_detection_mode: MotionDetectionMode::Keyframes,
+            groups: vec!["Lobby".into(), " Lobby ".into(), "Floor 2".into()],
         })
         .await
         .unwrap();
+    assert_eq!(cam.group_names(), ["Lobby", "Floor 2"]);
+    cameras
+        .set_stream_facts(
+            cam.id,
+            vms_db::repos::camera::StreamKind::Main,
+            "H264",
+            1920,
+            1080,
+        )
+        .await
+        .unwrap();
+    let streams = cameras.get(cam.id).await.unwrap().unwrap().streams();
+    assert_eq!(streams.main.map(|m| m.width), Some(1920));
     let decrypted = cameras.get_decrypted(cam.id).await.unwrap().unwrap();
     assert_eq!(decrypted.1.as_deref(), Some("secret"));
 

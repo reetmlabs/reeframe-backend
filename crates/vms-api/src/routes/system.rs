@@ -8,10 +8,9 @@ use std::time::Instant;
 use salvo::prelude::*;
 use serde::Serialize;
 use uuid::Uuid;
-use vms_core::action::PtzCommand;
 
 use crate::{
-    error::{parse_body, parse_id, ApiError},
+    error::ApiError,
     logs::{parse_level, LogLine, RECENT},
     state::AppState,
 };
@@ -259,26 +258,6 @@ pub async fn logs(req: &mut Request) -> Result<Json<LogPageDto>, ApiError> {
 pub async fn license(depot: &mut Depot) -> Json<vms_core::license::LicenseInfo> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     Json(state.license.info())
-}
-
-/// POST /cameras/{id}/ptz, with a `PtzCommand` body
-///
-/// The route and its permission are in place for the desktop app; moving
-/// cameras over ONVIF isn't implemented yet, so a valid command answers 501.
-#[endpoint(
-    request_body = PtzCommand,
-    status_codes(400, 401, 403, 404, 500, 501),
-    responses((status_code = 501, description = "PTZ control isn't implemented yet"))
-)]
-pub async fn ptz(req: &mut Request, res: &mut Response) -> Result<(), ApiError> {
-    parse_id(req)?;
-    let _command: PtzCommand = parse_body(req).await?;
-    res.status_code(StatusCode::NOT_IMPLEMENTED);
-    res.render(Json(serde_json::json!({
-        "error": "PTZ control is not supported yet",
-        "code": "not_implemented",
-    })));
-    Ok(())
 }
 
 /// Kept between requests: CPU use is measured from one refresh to the next.

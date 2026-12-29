@@ -41,6 +41,72 @@ const RING_QUEUE_BYTES: u64 = 16 << 20;
 /// What the frame-rate meter's tap may have waiting.
 const METER_QUEUE_BYTES: u64 = 1 << 20;
 
+/// What the stream facts tap may have waiting: room for one large keyframe.
+const FACTS_QUEUE_BYTES: u64 = 8 << 20;
+
+/// The codec and picture size of a camera stream, read from its first
+/// keyframe each time it opens or its parameters change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamFactsEvent {
+    pub camera_id: Uuid,
+    pub quality: StreamQuality,
+    /// `H264`, `H265` or `AV1`.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a probe of a camera URL saw on the first keyframe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeResult {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    /// `true` when a stream a camera already had open answered.
+    pub shared: bool,
+}
+
+/// Why a probe of a camera URL failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    /// No connection, a TLS failure, or no RTSP answer.
+    Connect(String),
+    /// The camera refused the credentials.
+    Auth(String),
+    /// The camera offers no video the engine can receive.
+    NoVideo(String),
+    /// Video in a codec other than H.264, H.265 or AV1.
+    UnsupportedCodec(String),
+    /// No keyframe arrived in time.
+    Timeout,
+    /// The engine couldn't open the URL.
+    Engine(String),
+}
+
+impl ProbeError {
+    /// Sorts the engine's reason for a dropped connection.
+    fn from_down_reason(reason: &str) -> Self {
+        let r = reason.to_ascii_lowercase();
+        if r.starts_with("authentication failed") || r.contains("answered 401") {
+            Self::Auth(reason.to_owned())
+        } else if r.starts_with("unsupported stream") || r.contains("no video") {
+            Self::NoVideo(reason.to_owned())
+        } else {
+            Self::Connect(reason.to_owned())
+        }
+    }
+}
+
+/// The SDK codec for a codec name the engine reports.
+pub(crate) fn sdk_codec(name: &str) -> Option<reeflow::Codec> {
+    match name.to_ascii_uppercase().as_str() {
+        "H264" => Some(reeflow::Codec::H264),
+        "H265" | "HEVC" => Some(reeflow::Codec::H265),
+        "AV1" => Some(reeflow::Codec::Av1),
+        _ => None,
+    }
+}
+
 /// A held stream's camera connection, from its hold's last state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Link {
@@ -59,6 +125,8 @@ struct Open {
     hold: Option<reeflow::Hold>,
     /// Measures the main stream's frame rate and bitrate while it is held.
     meter: Option<Tap>,
+    /// Reads codec and size from keyframes while the stream is held.
+    facts: Option<Tap>,
     /// The codec of the stream's video, once it sent some.
     codec: watch::Sender<Option<String>>,
     /// Where the held stream's camera connection is now.
@@ -107,6 +175,7 @@ pub(crate) struct ReeflowMedia {
     /// Main and sub URLs of each camera that has an open stream.
     urls: Mutex<HashMap<Uuid, (String, Option<String>)>>,
     live_tx: mpsc::UnboundedSender<Uuid>,
+    facts_tx: mpsc::UnboundedSender<StreamFactsEvent>,
     /// Each camera's main stream codec, which its Chunks carry.
     codecs: Codecs,
     disk: Disk,
@@ -124,6 +193,7 @@ impl ReeflowMedia {
         engine: &'static Engine,
         settings: ReeflowSettings,
         live_tx: mpsc::UnboundedSender<Uuid>,
+        facts_tx: mpsc::UnboundedSender<StreamFactsEvent>,
         chunk_tx: mpsc::UnboundedSender<vms_core::RecordingChunkEvent>,
         event_tx: mpsc::UnboundedSender<vms_core::event::Event>,
     ) -> Result<Self, VmsError> {
@@ -191,6 +261,7 @@ impl ReeflowMedia {
             open: Mutex::new(HashMap::new()),
             urls: Mutex::new(HashMap::new()),
             live_tx,
+            facts_tx,
             codecs,
             disk,
             event_tx,
@@ -237,6 +308,7 @@ impl ReeflowMedia {
             uses: HashSet::from([what]),
             hold: None,
             meter: None,
+            facts: None,
             codec: watch::Sender::new(None),
             link: watch::Sender::new(Link::Connecting),
             recorder: None,
@@ -255,6 +327,7 @@ impl ReeflowMedia {
     fn sync_hold(&self, camera_id: Uuid, quality: StreamQuality, o: &mut Open) {
         let wanted = o.uses.iter().any(|u| *u != Use::Live);
         if !wanted {
+            o.facts = None;
             if o.hold.take().is_some() && quality == StreamQuality::Main {
                 o.meter = None;
                 self.statuses.drop_meter(camera_id);
@@ -302,6 +375,7 @@ impl ReeflowMedia {
         if quality == StreamQuality::Main {
             o.meter = self.meter(camera_id, &o.stream);
         }
+        o.facts = self.facts_tap(camera_id, quality, &o.stream);
         match hold {
             Ok(h) => o.hold = Some(h),
             Err(e) => {
@@ -322,6 +396,121 @@ impl ReeflowMedia {
             })
             .inspect_err(|e| {
                 tracing::warn!(camera_id = %camera_id, error = %e, "reeflow can't measure the stream")
+            })
+            .ok()
+    }
+
+    /// Opens `url` (credentials in it), waits up to `timeout` for a keyframe
+    /// and returns its codec and size. A stream a camera has open with the
+    /// same URL answers instead, so the camera gets no extra session.
+    pub(crate) async fn probe(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<ProbeResult, ProbeError> {
+        type Answer = Result<(String, u32, u32), ProbeError>;
+        let shared = {
+            let open = self.open.lock().unwrap();
+            open.values()
+                .find(|o| o.url == url)
+                .map(|o| o.stream.clone())
+        };
+        let is_shared = shared.is_some();
+        let stream = match shared {
+            Some(s) => s,
+            None => Arc::new(
+                Stream::open(self.engine, None, &[url])
+                    .map_err(|e| ProbeError::Engine(e.to_string()))?,
+            ),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<Answer>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let answer = {
+            let tx = tx.clone();
+            move |a: Answer| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(a);
+                }
+            }
+        };
+        let on_frame = answer.clone();
+        let tap = stream
+            .tap(FACTS_QUEUE_BYTES, move |item| {
+                let TapItem::Frame(frame) = item else { return };
+                if !frame.keyframe {
+                    return;
+                }
+                let Some(codec) = sdk_codec(frame.codec) else {
+                    on_frame(Err(ProbeError::UnsupportedCodec(frame.codec.to_owned())));
+                    return;
+                };
+                if let Ok((w, h)) = reeflow::video_size(codec, frame.data) {
+                    on_frame(Ok((frame.codec.to_ascii_uppercase(), w, h)));
+                }
+            })
+            .map_err(|e| ProbeError::Engine(e.to_string()))?;
+        // A fresh stream also reports why it can't connect; a shared one is
+        // already connected.
+        let hold = if is_shared {
+            None
+        } else {
+            let on_state = answer.clone();
+            let hold = stream
+                .hold(timeout, move |state| match state {
+                    HoldState::Down { reason } => {
+                        on_state(Err(ProbeError::from_down_reason(&reason)))
+                    }
+                    HoldState::Live { codec } if sdk_codec(&codec).is_none() => {
+                        on_state(Err(ProbeError::UnsupportedCodec(codec)))
+                    }
+                    _ => {}
+                })
+                .map_err(|e| ProbeError::Engine(e.to_string()))?;
+            Some(hold)
+        };
+        let result = tokio::time::timeout(timeout, rx).await;
+        drop(tap);
+        drop(hold);
+        drop(stream);
+        match result {
+            Ok(Ok(Ok((codec, width, height)))) => Ok(ProbeResult {
+                codec,
+                width,
+                height,
+                shared: is_shared,
+            }),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) | Err(_) => Err(ProbeError::Timeout),
+        }
+    }
+
+    /// A tap that reports the codec and size of the first keyframe, and again
+    /// after the camera redials or changes its parameters.
+    fn facts_tap(&self, camera_id: Uuid, quality: StreamQuality, stream: &Stream) -> Option<Tap> {
+        let tx = self.facts_tx.clone();
+        let reported = AtomicBool::new(false);
+        stream
+            .tap(FACTS_QUEUE_BYTES, move |item| match item {
+                TapItem::Frame(frame) if frame.keyframe && !reported.load(Ordering::Relaxed) => {
+                    let Some(codec) = sdk_codec(frame.codec) else {
+                        return;
+                    };
+                    if let Ok((width, height)) = reeflow::video_size(codec, frame.data) {
+                        reported.store(true, Ordering::Relaxed);
+                        let _ = tx.send(StreamFactsEvent {
+                            camera_id,
+                            quality,
+                            codec: frame.codec.to_ascii_uppercase(),
+                            width,
+                            height,
+                        });
+                    }
+                }
+                TapItem::Params | TapItem::Redial => reported.store(false, Ordering::Relaxed),
+                _ => {}
+            })
+            .inspect_err(|e| {
+                tracing::warn!(camera_id = %camera_id, ?quality, error = %e, "reeflow can't read the stream's size")
             })
             .ok()
     }
@@ -361,6 +550,7 @@ impl ReeflowMedia {
         self.unpublish(camera_id, quality);
         o.hold = None;
         o.meter = None;
+        o.facts = None;
         if quality == StreamQuality::Main {
             self.statuses.drop_meter(camera_id);
             self.codecs.lock().unwrap().remove(&camera_id);
@@ -822,6 +1012,29 @@ fn path_name(camera_id: Uuid, quality: StreamQuality) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn down_reasons_sort_into_probe_errors() {
+        use super::ProbeError;
+        let sort = ProbeError::from_down_reason;
+        assert!(matches!(
+            sort("authentication failed: credentials refused"),
+            ProbeError::Auth(_)
+        ));
+        assert!(matches!(sort("DESCRIBE answered 401"), ProbeError::Auth(_)));
+        assert!(matches!(
+            sort("unsupported stream: no media"),
+            ProbeError::NoVideo(_)
+        ));
+        assert!(matches!(
+            sort("cannot connect: Connection refused"),
+            ProbeError::Connect(_)
+        ));
+        assert!(matches!(
+            sort("no answer to DESCRIBE in time"),
+            ProbeError::Connect(_)
+        ));
+    }
+
     use super::*;
 
     #[test]

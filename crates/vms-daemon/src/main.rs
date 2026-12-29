@@ -482,6 +482,27 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // -- Stream facts --
+    // Stores each stream's codec and size as it opens, so the API has them
+    // while the camera is offline and after a restart.
+    if let Some(mut facts_rx) = media_manager.take_stream_facts() {
+        let camera_repo = camera_repo.clone();
+        tokio::spawn(async move {
+            while let Some(f) = facts_rx.recv().await {
+                let kind = match f.quality {
+                    vms_media::StreamQuality::Main => vms_db::repos::camera::StreamKind::Main,
+                    vms_media::StreamQuality::Sub => vms_db::repos::camera::StreamKind::Sub,
+                };
+                if let Err(e) = camera_repo
+                    .set_stream_facts(f.camera_id, kind, &f.codec, f.width, f.height)
+                    .await
+                {
+                    tracing::warn!(camera_id = %f.camera_id, error = %e, "Failed to store the stream's codec and size");
+                }
+            }
+        });
+    }
+
     // -- Ring Buffer Manager --
     let ring_buffer_manager = RingBufferManager::new(media_manager.clone());
     tracing::info!("Ring buffer manager ready");
@@ -500,12 +521,13 @@ async fn main() -> anyhow::Result<()> {
     let source_manager = SourceManager::new(media_event_tx);
     let bridge_event_bus = event_bus.clone();
     let bridge_events_repo = events_repo.clone();
+    let bridge_media = media_manager.clone();
     tokio::spawn(async move {
         while let Some(event) = media_event_rx.recv().await {
             let topic = if let Some(source_id) = event.source_id {
                 vms_core::TopicKey::Source(source_id)
             } else if let Some(camera_id) = event.camera_id {
-                if let Err(e) = bridge_events_repo
+                match bridge_events_repo
                     .record(vms_db::repos::event::CreateEvent {
                         camera_id,
                         event_type: event.event_type.clone(),
@@ -514,7 +536,19 @@ async fn main() -> anyhow::Result<()> {
                     })
                     .await
                 {
-                    tracing::error!(camera_id = %camera_id, error = %e, "Failed to record event history");
+                    // The picture is taken off this loop, so events keep flowing
+                    // while it waits for a keyframe.
+                    Ok(row) => {
+                        let media = bridge_media.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = media.save_event_snapshot(camera_id, row.id).await {
+                                tracing::debug!(camera_id = %camera_id, error = %e, "No picture for the event");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        tracing::error!(camera_id = %camera_id, error = %e, "Failed to record event history")
+                    }
                 }
                 vms_core::TopicKey::Camera(camera_id)
             } else {

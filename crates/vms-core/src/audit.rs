@@ -62,6 +62,7 @@ pub const ACTIONS: &[AuditAction] = &[
     action("recording.stop", "Recording stopped", "camera"),
     action("retention.update", "Retention changed", "camera"),
     action("ptz.move", "Camera moved (PTZ)", "camera"),
+    action("ptz.preset_save", "PTZ preset saved", "camera"),
     action("event.acknowledge", "Event acknowledged", "event"),
     action("recording.export", "Export started", "export"),
     action("export.download", "Export downloaded", "export"),

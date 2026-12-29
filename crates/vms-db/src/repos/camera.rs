@@ -5,7 +5,9 @@ use vms_core::VmsError;
 use super::{db_err, now};
 use crate::{
     crypto::Crypto,
-    entities::camera::{self, ActiveModel, LiveViewStream, MotionDetectionMode, RingBufferStorage},
+    entities::camera::{
+        self, ActiveModel, LiveViewStream, MotionDetectionMode, RingBufferStorage, StreamFacts,
+    },
 };
 
 // -- Input types --
@@ -28,8 +30,11 @@ pub struct CreateCamera {
     pub thumbnails_enabled: bool,
     pub live_view_stream: LiveViewStream,
     pub motion_detection_mode: MotionDetectionMode,
+    /// Group names; see [`normalize_groups`].
+    pub groups: Vec<String>,
 }
 
+#[derive(Default)]
 pub struct UpdateCamera {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
@@ -57,6 +62,28 @@ pub struct UpdateCamera {
     pub thumbnails_enabled: Option<bool>,
     pub live_view_stream: Option<LiveViewStream>,
     pub motion_detection_mode: Option<MotionDetectionMode>,
+    /// Replaces the group names; see [`normalize_groups`].
+    pub groups: Option<Vec<String>>,
+}
+
+/// Group names as stored: trimmed, empty ones dropped, and each name once,
+/// in the order given. Names compare case sensitive.
+pub fn normalize_groups(groups: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let g = g.trim();
+        if !g.is_empty() && !out.iter().any(|o| o == g) {
+            out.push(g.to_owned());
+        }
+    }
+    out
+}
+
+/// Which stream of a camera [`CameraRepo::set_stream_facts`] records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    Main,
+    Sub,
 }
 
 // -- Repository --
@@ -111,6 +138,8 @@ impl CameraRepo {
             thumbnails_enabled: Set(input.thumbnails_enabled),
             live_view_stream: Set(input.live_view_stream),
             motion_detection_mode: Set(input.motion_detection_mode),
+            groups: Set(serde_json::json!(normalize_groups(input.groups))),
+            stream_facts: Set(None),
         };
         model.insert(&self.db).await.map_err(db_err)
     }
@@ -216,6 +245,9 @@ impl CameraRepo {
         if let Some(v) = input.motion_detection_mode {
             active.motion_detection_mode = Set(v);
         }
+        if let Some(v) = input.groups {
+            active.groups = Set(serde_json::json!(normalize_groups(v)));
+        }
 
         active.updated_at = Set(now());
         active.update(&self.db).await.map_err(db_err)
@@ -231,6 +263,36 @@ impl CameraRepo {
         let mut active: ActiveModel = cam.into();
         active.codec = Set(Some(codec.to_owned()));
         active.updated_at = Set(now());
+        active.update(&self.db).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Records the codec and size the engine saw when `stream` opened, with
+    /// the time. A camera that no longer exists is ignored.
+    pub async fn set_stream_facts(
+        &self,
+        id: Uuid,
+        stream: StreamKind,
+        codec: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), VmsError> {
+        let Some(cam) = self.get(id).await? else {
+            return Ok(());
+        };
+        let mut streams = cam.streams();
+        let facts = Some(StreamFacts {
+            codec: codec.to_owned(),
+            width,
+            height,
+            seen_at: now(),
+        });
+        match stream {
+            StreamKind::Main => streams.main = facts,
+            StreamKind::Sub => streams.sub = facts,
+        }
+        let mut active: ActiveModel = cam.into();
+        active.stream_facts = Set(Some(serde_json::to_value(streams)?));
         active.update(&self.db).await.map_err(db_err)?;
         Ok(())
     }
@@ -259,5 +321,90 @@ impl CameraRepo {
             .ok_or(VmsError::CameraNotFound(id))?;
         cam.delete(&self.db).await.map_err(db_err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm_migration::MigratorTrait;
+
+    use super::*;
+    use crate::Migrator;
+
+    async fn repo() -> CameraRepo {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        CameraRepo::new(db, Crypto::from_key([1u8; 32]))
+    }
+
+    fn input(groups: &[&str]) -> CreateCamera {
+        CreateCamera {
+            name: "cam".into(),
+            description: None,
+            rtsp_url: "rtsp://192.0.2.1/main".into(),
+            sub_rtsp_url: None,
+            manufacturer: None,
+            model: None,
+            username: None,
+            password: None,
+            extra_config: serde_json::json!({}),
+            ring_buffer_duration_secs: 30,
+            ring_buffer_storage: RingBufferStorage::Memory,
+            enabled: true,
+            motion_detection_enabled: false,
+            thumbnails_enabled: false,
+            live_view_stream: LiveViewStream::Sub,
+            motion_detection_mode: MotionDetectionMode::Keyframes,
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn groups_are_trimmed_kept_once_and_replaced_on_update() {
+        let repo = repo().await;
+        let cam = repo
+            .create(input(&[" Lobby ", "lobby", "Lobby", "", "Floor 2"]))
+            .await
+            .unwrap();
+        assert_eq!(cam.group_names(), ["Lobby", "lobby", "Floor 2"]);
+        let cam = repo
+            .update(
+                cam.id,
+                UpdateCamera {
+                    groups: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cam.group_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_facts_are_kept_per_stream() {
+        let repo = repo().await;
+        let cam = repo.create(input(&[])).await.unwrap();
+        assert_eq!(cam.streams(), camera::CameraStreams::default());
+        repo.set_stream_facts(cam.id, StreamKind::Main, "H265", 2560, 1440)
+            .await
+            .unwrap();
+        repo.set_stream_facts(cam.id, StreamKind::Sub, "H264", 640, 360)
+            .await
+            .unwrap();
+        let streams = repo.get(cam.id).await.unwrap().unwrap().streams();
+        let main = streams.main.unwrap();
+        let sub = streams.sub.unwrap();
+        assert_eq!(
+            (main.codec.as_str(), main.width, main.height),
+            ("H265", 2560, 1440)
+        );
+        assert_eq!(
+            (sub.codec.as_str(), sub.width, sub.height),
+            ("H264", 640, 360)
+        );
+        // A camera deleted meanwhile is ignored.
+        repo.set_stream_facts(Uuid::new_v4(), StreamKind::Main, "H264", 1, 1)
+            .await
+            .unwrap();
     }
 }

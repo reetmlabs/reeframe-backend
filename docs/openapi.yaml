@@ -549,6 +549,11 @@ components:
         enabled:
           type: boolean
         extra_config: {}
+        groups:
+          description: Group names the camera is in, for grouping and filtering in the app.
+          items:
+            type: string
+          type: array
         id:
           format: uuid
           type: string
@@ -601,6 +606,13 @@ components:
           $ref: '#/components/schemas/RingBufferStorage'
         rtsp_url:
           type: string
+        streams:
+          allOf:
+          - $ref: '#/components/schemas/CameraStreams'
+          - description: |-
+              Codec and picture size the media engine last saw on the main and sub
+              stream, with when. Each is `null` until that stream was opened once;
+              the values stay while the camera is offline.
         sub_restream_url:
           description: |-
             Sub-quality (low resolution) RTSP restream URL, intended for tile/grid
@@ -639,6 +651,8 @@ components:
       - motion_detection_mode
       - thumbnails_enabled
       - live_view_stream
+      - groups
+      - streams
       - created_at
       - updated_at
       type: object
@@ -708,6 +722,18 @@ components:
       - enabled
       - running
       - recording
+      type: object
+    CameraStreams:
+      description: '[`StreamFacts`] for the main and the sub stream.'
+      properties:
+        main:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/StreamFacts'
+        sub:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/StreamFacts'
       type: object
     CameraTimezone:
       description: |-
@@ -894,6 +920,13 @@ components:
           - boolean
           - 'null'
         extra_config: {}
+        groups:
+          description: Group names. Names are trimmed and kept once each.
+          items:
+            type: string
+          type:
+          - array
+          - 'null'
         live_view_stream:
           oneOf:
           - type: 'null'
@@ -1390,6 +1423,11 @@ components:
         event_type:
           description: A camera event such as `motion_started`, or a system event kind.
           type: string
+        has_snapshot:
+          description: |-
+            Whether `GET /events/{id}/snapshot` has a picture: one taken when
+            the event happened, or a timeline thumbnail within 5 s of it.
+          type: boolean
         id:
           format: uuid
           type: string
@@ -1427,6 +1465,7 @@ components:
       - severity
       - occurred_at
       - payload
+      - has_snapshot
       type: object
     EventPage:
       properties:
@@ -2154,6 +2193,50 @@ components:
       - message
       - feature
       type: object
+    ProbeCamera:
+      description: The codec and picture size of the probed stream's first keyframe.
+      properties:
+        codec:
+          description: '`H264`, `H265` or `AV1`.'
+          type: string
+        height:
+          format: uint32
+          minimum: 0
+          type: integer
+        shared:
+          description: |-
+            `true` when a camera already had this stream open and it answered,
+            so the camera got no extra session.
+          type: boolean
+        width:
+          format: uint32
+          minimum: 0
+          type: integer
+      required:
+      - codec
+      - width
+      - height
+      - shared
+      type: object
+    ProbeCameraBody:
+      description: |-
+        What `POST /cameras/probe` tests. Credentials are optional, as on
+        `POST /cameras`, and never stored, logged or returned.
+      properties:
+        password:
+          type:
+          - string
+          - 'null'
+        rtsp_url:
+          description: An `rtsp://` or `rtsps://` URL.
+          type: string
+        username:
+          type:
+          - string
+          - 'null'
+      required:
+      - rtsp_url
+      type: object
     Process:
       properties:
         cpu_percent:
@@ -2173,10 +2256,8 @@ components:
       type: object
     PtzCommand:
       description: |-
-        A PTZ movement command dispatched to a camera via the `ptz_move` action.
-
-        Serialized with a `mode` tag to allow the three movement modes to share the
-        same JSON envelope.
+        A PTZ command for a camera, sent with `POST /cameras/{id}/ptz` or by the
+        `ptz_move` action, tagged by `mode`.
       discriminator:
         propertyName: mode
       oneOf:
@@ -2192,15 +2273,61 @@ components:
             - preset
             type: string
           preset_id:
-            description: |-
-              Preset slot number (1-indexed, camera-specific).
-
-              Mapped to an ONVIF `PresetToken` string at dispatch time.
+            description: Preset slot number, sent as the ONVIF preset token `"<n>"`.
             format: uint32
             minimum: 0
-            type: integer
+            type:
+            - integer
+            - 'null'
+          preset_token:
+            description: |-
+              The camera's preset token from `GET /cameras/{id}/ptz/presets`;
+              wins over `preset_id`. One of the two is required.
+            type:
+            - string
+            - 'null'
         required:
-        - preset_id
+        - mode
+        type: object
+      - description: Pan, tilt and zoom at these speeds until `stop` or `timeout_ms`.
+        properties:
+          mode:
+            enum:
+            - continuous
+            type: string
+          pan:
+            description: -1 (left) to 1 (right).
+            format: float
+            type: number
+          tilt:
+            description: -1 (down) to 1 (up).
+            format: float
+            type: number
+          timeout_ms:
+            description: |-
+              Stop after this many milliseconds, 1 to 60000; without it the
+              camera keeps moving until `stop` or its own limit.
+            format: uint32
+            minimum: 0
+            type:
+            - integer
+            - 'null'
+          zoom:
+            description: -1 (out) to 1 (in).
+            format: float
+            type: number
+        required:
+        - pan
+        - tilt
+        - zoom
+        - mode
+        type: object
+      - properties:
+          mode:
+            enum:
+            - stop
+            type: string
+        required:
         - mode
         type: object
       - description: Move to an absolute pan/tilt/zoom position.
@@ -2269,6 +2396,19 @@ components:
           - description: The movement to perform.
       required:
       - command
+      type: object
+    PtzPreset:
+      description: A preset stored on the camera.
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        token:
+          description: The camera's id for the preset, for `preset_token` in commands.
+          type: string
+      required:
+      - token
       type: object
     RecordedInterval:
       description: One merged stretch of recording within the requested window.
@@ -2538,6 +2678,20 @@ components:
       - failed
       - cancelled
       type: string
+    SavePresetBody:
+      description: |-
+        `POST /cameras/{id}/ptz/presets`: a new preset, or `preset_token`
+        overwritten. Both fields at most 64 characters.
+      properties:
+        name:
+          type:
+          - string
+          - 'null'
+        preset_token:
+          type:
+          - string
+          - 'null'
+      type: object
     ScheduleMode:
       description: Defines the cadence for a [`TriggerConfig::Schedule`] trigger.
       discriminator:
@@ -2776,6 +2930,31 @@ components:
       - recording_dir
       - total_bytes
       - available_bytes
+      type: object
+    StreamFacts:
+      description: The codec and picture size the media engine saw on one camera stream.
+      properties:
+        codec:
+          description: '`H264`, `H265` or `AV1`.'
+          type: string
+        height:
+          format: uint32
+          minimum: 0
+          type: integer
+        seen_at:
+          allOf:
+          - format: date-time
+            type: string
+          - description: When the stream last opened with these values.
+        width:
+          format: uint32
+          minimum: 0
+          type: integer
+      required:
+      - codec
+      - width
+      - height
+      - seen_at
       type: object
     Subject:
       properties:
@@ -3218,6 +3397,13 @@ components:
           - boolean
           - 'null'
         extra_config: {}
+        groups:
+          description: Replaces the group names; `[]` removes the camera from every group.
+          items:
+            type: string
+          type:
+          - array
+          - 'null'
         live_view_stream:
           oneOf:
           - type: 'null'
@@ -4120,6 +4306,13 @@ paths:
     get:
       description: Needs `cameras.read` (Admin, Auditor, Operator, Viewer).
       operationId: listCameras
+      parameters:
+      - description: Only cameras in this group (exact name).
+        in: query
+        name: group
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           content:
@@ -4172,6 +4365,37 @@ paths:
         '500':
           $ref: '#/components/responses/Internal'
       summary: Create camera
+      x-permission: cameras.write
+  /cameras/probe:
+    post:
+      description: Needs `cameras.write` (Admin).
+      operationId: probeCamera
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProbeCameraBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProbeCamera'
+          description: Response with json format data
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: 'Opens the stream, waits up to 8 s for a keyframe and answers its codec and size, then closes it; nothing is stored. A URL a running camera has open answers from that stream. Errors carry a `code`: `connect_failed` (502), `auth_failed`, `no_video` and `unsupported_codec` (422), `timeout` (504).'
       x-permission: cameras.write
   /cameras/{id}:
     delete:
@@ -4385,6 +4609,8 @@ paths:
               $ref: '#/components/schemas/PtzCommand'
         required: true
       responses:
+        '204':
+          description: No content
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -4393,11 +4619,70 @@ paths:
           $ref: '#/components/responses/ForbiddenOrPro'
         '404':
           $ref: '#/components/responses/NotFound'
-        '500':
-          $ref: '#/components/responses/Internal'
         '501':
-          description: PTZ control isn't implemented yet
-      summary: The route and its permission are in place for the desktop app; moving cameras over ONVIF isn't implemented yet, so a valid command answers 501.
+          description: '`absolute` and `relative` aren''t supported'
+      summary: 'Sends the command to the camera''s ONVIF PTZ service, at `extra_config.onvif_url` or else `http://<rtsp host>/onvif/device_service`, with the camera''s credentials. `absolute` and `relative` answer 501. Errors carry a `code`: `onvif_unreachable`, `onvif_auth_failed` or `onvif_refused` (502), `no_ptz` (422), `unknown_preset` (404).'
+      x-permission: ptz.control
+  /cameras/{id}/ptz/presets:
+    get:
+      description: Needs `ptz.control` (Admin, Operator).
+      operationId: listPresets
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          format: uuid
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/PtzPreset'
+                type: array
+          description: Response with json format data
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      summary: The presets stored on the camera, in the camera's order. Errors as for `POST /cameras/{id}/ptz`.
+      x-permission: ptz.control
+    post:
+      description: Needs `ptz.control` (Admin, Operator).
+      operationId: savePreset
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          format: uuid
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SavePresetBody'
+        required: true
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PtzPreset'
+          description: Response with json format data
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      summary: Saves the camera's current position as a preset and answers it. Errors as for `POST /cameras/{id}/ptz`.
       x-permission: ptz.control
   /cameras/{id}/recording/start:
     post:
@@ -5599,6 +5884,34 @@ paths:
           $ref: '#/components/responses/Internal'
       summary: An event keeps its first acknowledgement; acknowledging it again returns it unchanged.
       x-permission: events.acknowledge
+  /events/{id}/snapshot:
+    get:
+      description: Needs `events.read` (Admin, Auditor, Operator, Viewer).
+      operationId: getEventSnapshot
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          format: uuid
+          type: string
+      responses:
+        '200':
+          description: Ok
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: 'A JPEG of the event: the picture taken when it happened, or else the timeline thumbnail nearest to it within 5 s; `404` without either.'
+      x-permission: events.read
   /export-jobs/{id}:
     get:
       description: Needs `recordings.export` (Admin, Operator).

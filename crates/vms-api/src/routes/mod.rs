@@ -14,6 +14,7 @@ mod pipeline_graph;
 mod pipeline_nodes;
 mod pipeline_triggers;
 mod pipelines;
+mod ptz;
 mod recordings;
 mod restream;
 mod retention;
@@ -145,7 +146,8 @@ fn guarded_routes() -> Router {
                 .push(Router::with_path("acknowledge").post(events::acknowledge_events))
                 .push(
                     Router::with_path("{id}")
-                        .push(Router::with_path("acknowledge").post(events::acknowledge_event)),
+                        .push(Router::with_path("acknowledge").post(events::acknowledge_event))
+                        .push(Router::with_path("snapshot").get(events::get_event_snapshot)),
                 ),
         )
         .push(
@@ -173,6 +175,7 @@ fn guarded_routes() -> Router {
             Router::with_path("cameras")
                 .get(cameras::list_cameras)
                 .post(cameras::create_camera)
+                .push(Router::with_path("probe").post(cameras::probe_camera))
                 .push(
                     Router::with_path("{id}")
                         .get(cameras::get_camera)
@@ -203,7 +206,13 @@ fn guarded_routes() -> Router {
                                 ),
                         )
                         .push(Router::with_path("playback").get(recordings::get_playback))
-                        .push(Router::with_path("ptz").post(system::ptz))
+                        .push(
+                            Router::with_path("ptz").post(ptz::ptz).push(
+                                Router::with_path("presets")
+                                    .get(ptz::list_presets)
+                                    .post(ptz::save_preset),
+                            ),
+                        )
                         .push(Router::with_path("events").get(events::list_camera_events))
                         .push(
                             Router::with_path("retention-policy")
@@ -592,6 +601,10 @@ mod tests {
             ("GET", "system/health".into(), P(HealthRead)),
             ("GET", "system/logs".into(), P(HealthRead)),
             ("POST", format!("{c}/ptz"), P(PtzControl)),
+            ("GET", format!("{c}/ptz/presets"), P(PtzControl)),
+            ("POST", format!("{c}/ptz/presets"), P(PtzControl)),
+            ("POST", "cameras/probe".into(), P(CamerasWrite)),
+            ("GET", format!("events/{ID}/snapshot"), P(EventsRead)),
             ("POST", "discovery/onvif/probe".into(), P(CamerasWrite)),
             ("POST", "discovery/onvif/resolve".into(), P(CamerasWrite)),
         ]

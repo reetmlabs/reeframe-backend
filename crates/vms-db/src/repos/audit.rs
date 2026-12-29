@@ -306,6 +306,7 @@ mod tests {
                 thumbnails_enabled: false,
                 live_view_stream: LiveViewStream::Sub,
                 motion_detection_mode: MotionDetectionMode::Keyframes,
+                groups: Vec::new(),
             })
             .await
             .unwrap();

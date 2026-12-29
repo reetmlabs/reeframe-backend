@@ -9,6 +9,8 @@
 //!   (`GetCapabilities` -> `GetProfiles` -> `GetStreamUri`) to get its main
 //!   and optional sub-stream RTSP URLs, the values for the `rtsp_url` and
 //!   `sub_rtsp_url` fields of `POST /cameras`.
+//! - [`PtzCamera`]: the PTZ service of one camera: continuous moves, stop
+//!   and presets.
 //!
 //! No ONVIF crate is used. We only need one UDP probe and three SOAP calls,
 //! and the available crates either panic when discovery finds nothing or
@@ -344,32 +346,55 @@ fn password_digest(nonce: &[u8], created: &str, password: &str) -> String {
 }
 
 async fn soap_call(url: &str, body: &str) -> Result<String, VmsError> {
+    soap_request(url, body).await.map_err(|e| match e {
+        SoapError::Transport(m) => VmsError::Media(format!("ONVIF: {m}")),
+        SoapError::Fault { status, reason, .. } => {
+            VmsError::Media(format!("ONVIF: {url} returned HTTP {status}: {reason}"))
+        }
+    })
+}
+
+/// A SOAP request that failed.
+#[derive(Debug)]
+enum SoapError {
+    /// No HTTP answer.
+    Transport(String),
+    /// An HTTP error, with the SOAP fault's reason when there is one.
+    /// `auth` is set for HTTP 401 and the `NotAuthorized` fault.
+    Fault {
+        status: u16,
+        auth: bool,
+        reason: String,
+    },
+}
+
+async fn soap_request(url: &str, body: &str) -> Result<String, SoapError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
-        .map_err(|e| VmsError::Media(format!("ONVIF: failed to build HTTP client: {e}")))?;
-
+        .map_err(|e| SoapError::Transport(format!("failed to build HTTP client: {e}")))?;
     let response = client
         .post(url)
         .header("Content-Type", "application/soap+xml; charset=utf-8")
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| VmsError::Media(format!("ONVIF: request to {url} failed: {e}")))?;
-
+        .map_err(|e| SoapError::Transport(format!("request to {url} failed: {e}")))?;
     let status = response.status();
-    let text = response.text().await.map_err(|e| {
-        VmsError::Media(format!(
-            "ONVIF: failed to read response body from {url}: {e}"
-        ))
-    })?;
-
-    if !status.is_success() {
-        return Err(VmsError::Media(format!(
-            "ONVIF: {url} returned HTTP {status}"
-        )));
+    let text = response
+        .text()
+        .await
+        .map_err(|e| SoapError::Transport(format!("failed to read the answer from {url}: {e}")))?;
+    if status.is_success() {
+        return Ok(text);
     }
-    Ok(text)
+    let reason = first_text(&text, b"Text").unwrap_or_else(|| format!("HTTP {status}"));
+    let auth = status.as_u16() == 401 || text.contains("NotAuthorized");
+    Err(SoapError::Fault {
+        status: status.as_u16(),
+        auth,
+        reason,
+    })
 }
 
 // -- Response parsing --
@@ -378,6 +403,12 @@ async fn soap_call(url: &str, body: &str) -> Result<String, VmsError> {
 /// Each sibling service block (`Device`, `Media`, `PTZ`, ...) has its own
 /// `XAddr`; only the one inside `Media` is returned.
 fn parse_media_xaddr(xml: &str) -> Option<String> {
+    parse_service_xaddr(xml, b"Media")
+}
+
+/// The `XAddr` inside the `service` block (`Media`, `PTZ`, ...) of a
+/// `GetCapabilitiesResponse`.
+fn parse_service_xaddr(xml: &str, service: &[u8]) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -388,7 +419,7 @@ fn parse_media_xaddr(xml: &str) -> Option<String> {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"Media" => in_media = true,
+                n if n == service => in_media = true,
                 b"XAddr" if in_media => awaiting_xaddr_text = true,
                 _ => {}
             },
@@ -399,7 +430,7 @@ fn parse_media_xaddr(xml: &str) -> Option<String> {
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 b"XAddr" => awaiting_xaddr_text = false,
-                b"Media" => in_media = false,
+                n if n == service => in_media = false,
                 _ => {}
             },
             Err(_) => break,
@@ -500,6 +531,282 @@ fn parse_stream_uri(xml: &str) -> Option<String> {
         }
     }
     None
+}
+
+// -- PTZ --
+
+/// A PTZ command that failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PtzError {
+    #[error("the camera's ONVIF service can't be reached: {0}")]
+    Unreachable(String),
+    #[error("the camera refused the ONVIF credentials")]
+    NotAuthorized,
+    #[error("the camera has no PTZ service")]
+    NoPtz,
+    #[error("the camera has no preset {0}")]
+    UnknownPreset(String),
+    #[error("the camera refused the command: {0}")]
+    Refused(String),
+}
+
+impl From<SoapError> for PtzError {
+    fn from(e: SoapError) -> Self {
+        match e {
+            SoapError::Transport(m) => Self::Unreachable(m),
+            SoapError::Fault { auth: true, .. } => Self::NotAuthorized,
+            SoapError::Fault { reason, .. } => Self::Refused(reason),
+        }
+    }
+}
+
+/// A preset stored on the camera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtzPreset {
+    /// The camera's id for the preset; often a number such as `"1"`.
+    pub token: String,
+    /// `null` when the camera gives none.
+    pub name: Option<String>,
+}
+
+/// The PTZ service of one camera, reached through its ONVIF device service.
+#[derive(Debug, Clone)]
+pub struct PtzCamera {
+    ptz_url: String,
+    profile: String,
+    credentials: Option<(String, String)>,
+}
+
+impl PtzCamera {
+    /// Finds the camera's PTZ service and the media profile to steer, from
+    /// `GetCapabilities` and `GetProfiles` on the device service.
+    pub async fn connect(
+        device_url: &str,
+        credentials: Option<(&str, &str)>,
+    ) -> Result<Self, PtzError> {
+        let mut cam = Self {
+            ptz_url: device_url.to_owned(),
+            profile: String::new(),
+            credentials: credentials.map(|(u, p)| (u.to_owned(), p.to_owned())),
+        };
+        let caps = cam.call(device_url, GET_CAPABILITIES_BODY).await?;
+        cam.ptz_url = parse_service_xaddr(&caps, b"PTZ").ok_or(PtzError::NoPtz)?;
+        let media_url =
+            parse_service_xaddr(&caps, b"Media").unwrap_or_else(|| device_url.to_owned());
+        let profiles = cam.call(&media_url, GET_PROFILES_BODY).await?;
+        cam.profile = parse_ptz_profile(&profiles)
+            .or_else(|| pick_main_and_sub(parse_profiles(&profiles)).map(|(main, _)| main.token))
+            .ok_or_else(|| PtzError::Refused("the camera has no media profile".into()))?;
+        Ok(cam)
+    }
+
+    /// Moves at the given speeds, each from -1 to 1 (pan right, tilt up and
+    /// zoom in are positive), until [`Self::stop`] or `timeout`.
+    pub async fn continuous_move(
+        &self,
+        pan: f32,
+        tilt: f32,
+        zoom: f32,
+        timeout: Option<Duration>,
+    ) -> Result<(), PtzError> {
+        let timeout = timeout
+            .map(|t| format!("<Timeout>PT{:.3}S</Timeout>", t.as_secs_f64()))
+            .unwrap_or_default();
+        let body = format!(
+            r#"<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{}</ProfileToken><Velocity><PanTilt xmlns="http://www.onvif.org/ver10/schema" x="{pan}" y="{tilt}"/><Zoom xmlns="http://www.onvif.org/ver10/schema" x="{zoom}"/></Velocity>{timeout}</ContinuousMove>"#,
+            self.profile_xml()
+        );
+        self.call(&self.ptz_url, &body).await.map(drop)
+    }
+
+    /// Stops panning, tilting and zooming.
+    pub async fn stop(&self) -> Result<(), PtzError> {
+        let body = format!(
+            r#"<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{}</ProfileToken><PanTilt>true</PanTilt><Zoom>true</Zoom></Stop>"#,
+            self.profile_xml()
+        );
+        self.call(&self.ptz_url, &body).await.map(drop)
+    }
+
+    /// The presets stored on the camera, in the camera's order.
+    pub async fn presets(&self) -> Result<Vec<PtzPreset>, PtzError> {
+        let body = format!(
+            r#"<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{}</ProfileToken></GetPresets>"#,
+            self.profile_xml()
+        );
+        Ok(parse_presets(&self.call(&self.ptz_url, &body).await?))
+    }
+
+    /// Moves to the preset with this token.
+    pub async fn goto_preset(&self, token: &str) -> Result<(), PtzError> {
+        let body = format!(
+            r#"<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{}</ProfileToken><PresetToken>{}</PresetToken></GotoPreset>"#,
+            self.profile_xml(),
+            quick_xml::escape::escape(token)
+        );
+        match self.call(&self.ptz_url, &body).await {
+            // Faults name a missing preset in vendor wording, so look it up.
+            Err(PtzError::Refused(_)) if !self.has_preset(token).await? => {
+                Err(PtzError::UnknownPreset(token.to_owned()))
+            }
+            other => other.map(drop),
+        }
+    }
+
+    /// Saves the current position as a preset and returns its token. With
+    /// `token`, that preset is overwritten; without, the camera adds one.
+    pub async fn set_preset(
+        &self,
+        name: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<String, PtzError> {
+        let esc = |s: &str| quick_xml::escape::escape(s).into_owned();
+        let name = name
+            .map(|n| format!("<PresetName>{}</PresetName>", esc(n)))
+            .unwrap_or_default();
+        let token_xml = token
+            .map(|t| format!("<PresetToken>{}</PresetToken>", esc(t)))
+            .unwrap_or_default();
+        let body = format!(
+            r#"<SetPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{}</ProfileToken>{name}{token_xml}</SetPreset>"#,
+            self.profile_xml()
+        );
+        let response = self.call(&self.ptz_url, &body).await?;
+        first_text(&response, b"PresetToken")
+            .or_else(|| token.map(str::to_owned))
+            .ok_or_else(|| PtzError::Refused("SetPreset answered no PresetToken".into()))
+    }
+
+    async fn has_preset(&self, token: &str) -> Result<bool, PtzError> {
+        Ok(self.presets().await?.iter().any(|p| p.token == token))
+    }
+
+    fn profile_xml(&self) -> String {
+        quick_xml::escape::escape(&self.profile).into_owned()
+    }
+
+    /// One SOAP request with a fresh WS-Security header, since cameras
+    /// refuse a reused nonce.
+    async fn call(&self, url: &str, body: &str) -> Result<String, PtzError> {
+        let security = self
+            .credentials
+            .as_ref()
+            .map(|(u, p)| ws_security_header(u, p));
+        Ok(soap_request(url, &envelope(security.as_deref(), body)).await?)
+    }
+}
+
+/// The token of the first profile that has a `PTZConfiguration`.
+fn parse_ptz_profile(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut current: Option<String> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                b"Profiles" => current = attribute(&e, b"token"),
+                b"PTZConfiguration" if current.is_some() => return current,
+                _ => {}
+            },
+            Ok(Event::End(e)) if e.local_name().as_ref() == b"Profiles" => current = None,
+            _ => {}
+        }
+    }
+}
+
+/// Every `Preset` of a `GetPresetsResponse`: its `token` and `Name`.
+fn parse_presets(xml: &str) -> Vec<PtzPreset> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut presets = Vec::new();
+    let mut current: Option<PtzPreset> = None;
+    let mut in_name = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                b"Preset" => {
+                    current = attribute(&e, b"token").map(|token| PtzPreset { token, name: None })
+                }
+                b"Name" => in_name = current.is_some(),
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if e.local_name().as_ref() == b"Preset" => {
+                if let Some(token) = attribute(&e, b"token") {
+                    presets.push(PtzPreset { token, name: None });
+                }
+            }
+            Ok(Event::Text(t)) if in_name => {
+                if let (Some(p), Ok(text)) = (current.as_mut(), t.decode()) {
+                    p.name.get_or_insert_with(String::new).push_str(&text);
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_name => {
+                if let (Some(p), Some(text)) = (current.as_mut(), resolve_ref(&r)) {
+                    p.name.get_or_insert_with(String::new).push_str(&text);
+                }
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                b"Name" => {
+                    in_name = false;
+                    if let Some(p) = current.as_mut() {
+                        p.name = p
+                            .name
+                            .take()
+                            .map(|n| n.trim().to_owned())
+                            .filter(|n| !n.is_empty());
+                    }
+                }
+                b"Preset" => presets.extend(current.take()),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    presets
+}
+
+fn attribute(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+    e.attributes().flatten().find_map(|a| {
+        (a.key.local_name().as_ref() == name)
+            .then(|| {
+                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .ok()
+                    .map(|v| v.into_owned())
+            })
+            .flatten()
+    })
+}
+
+/// The text of a `&name;` or `&#n;` reference.
+fn resolve_ref(r: &quick_xml::events::BytesRef<'_>) -> Option<String> {
+    if let Ok(Some(c)) = r.resolve_char_ref() {
+        return Some(c.to_string());
+    }
+    let name = r.decode().ok()?;
+    quick_xml::escape::resolve_predefined_entity(&name).map(str::to_owned)
+}
+
+/// The text of the first element with this local name.
+fn first_text(xml: &str, name: &[u8]) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut inside = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(Event::Start(e)) => inside = e.local_name().as_ref() == name,
+            Ok(Event::Text(t)) if inside => text.push_str(&t.decode().ok()?),
+            Ok(Event::GeneralRef(r)) if inside => text.push_str(&resolve_ref(&r)?),
+            Ok(Event::End(_)) if inside => {
+                let text = text.trim();
+                return (!text.is_empty()).then(|| text.to_owned());
+            }
+            _ => {}
+        }
+    }
 }
 
 // -- Tests --
