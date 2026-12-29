@@ -7061,6 +7061,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "chrono",
+ "hkdf 0.12.4",
  "rand 0.8.6",
  "salvo-oapi",
  "sea-orm",

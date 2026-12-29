@@ -283,15 +283,12 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // -- Crypto --
-    let crypto = Crypto::from_b64(&cfg.encryption_key).map_err(|e| {
-        tracing::error!(error = %e, "Invalid encryption key");
-        anyhow::anyhow!(e)
-    })?;
-    tracing::info!("Encryption key loaded");
+    let crypto = load_crypto(&cfg)?;
+    tracing::info!(key_id = crypto.key_id(), "Encryption key loaded");
     let restream_credentials = restream_credentials(&settings_repo, &crypto).await?;
 
     // -- Repositories --
-    let encryption_key = crypto.key_bytes();
+    let encryption_key = crypto.file_key();
     let camera_repo = CameraRepo::new(db.clone(), crypto.clone());
     let source_repo = SourceRepo::new(db.clone(), crypto.clone());
     let dest_repo = DestinationRepo::new(db.clone(), crypto);
@@ -840,6 +837,16 @@ async fn main() -> anyhow::Result<()> {
 
 // -- Helpers --
 
+/// The configured encryption key plus the previous ones that still decrypt.
+pub(crate) fn load_crypto(cfg: &config::AppConfig) -> anyhow::Result<Crypto> {
+    Crypto::from_b64(&cfg.encryption_key)
+        .and_then(|c| c.with_previous_b64(&cfg.encryption_key_previous))
+        .map_err(|e| {
+            tracing::error!(error = %e, "Invalid encryption key");
+            anyhow::anyhow!(e)
+        })
+}
+
 /// Settings key of the site's restream credentials, kept out of the
 /// settings API.
 const RESTREAM_CREDENTIALS_KEY: &str = "restream.credentials";
@@ -855,9 +862,10 @@ async fn restream_credentials(
         username: String,
         password: String,
     }
+    let context = vms_db::reencrypt::setting_context(RESTREAM_CREDENTIALS_KEY);
     if let Some(row) = settings.get(RESTREAM_CREDENTIALS_KEY).await? {
         let sealed: String = serde_json::from_str(&row.value)?;
-        let stored: Stored = serde_json::from_str(&crypto.decrypt(&sealed)?)?;
+        let stored: Stored = serde_json::from_str(&crypto.decrypt(&context, &sealed)?)?;
         return Ok(vms_media::RestreamCredentials {
             username: stored.username,
             password: stored.password,
@@ -867,7 +875,7 @@ async fn restream_credentials(
         username: "restream".into(),
         password: uuid::Uuid::new_v4().simple().to_string(),
     };
-    let sealed = crypto.encrypt(&serde_json::to_string(&stored)?)?;
+    let sealed = crypto.encrypt(&context, &serde_json::to_string(&stored)?)?;
     settings
         .upsert(
             RESTREAM_CREDENTIALS_KEY,

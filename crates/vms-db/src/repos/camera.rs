@@ -67,21 +67,27 @@ pub struct CameraRepo {
     crypto: Crypto,
 }
 
+/// Encryption context of a camera's password.
+pub fn password_context(id: Uuid) -> String {
+    super::credential_context("cameras", id, "password")
+}
+
 impl CameraRepo {
     pub fn new(db: DatabaseConnection, crypto: Crypto) -> Self {
         Self { db, crypto }
     }
 
     pub async fn create(&self, input: CreateCamera) -> Result<camera::Model, VmsError> {
+        let id = Uuid::new_v4();
         let password_enc = input
             .password
             .as_deref()
-            .map(|p| self.crypto.encrypt(p))
+            .map(|p| self.crypto.encrypt(&password_context(id), p))
             .transpose()?;
 
         let ts = now();
         let model = ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(id),
             name: Set(input.name),
             description: Set(input.description),
             rtsp_url: Set(input.rtsp_url),
@@ -131,7 +137,7 @@ impl CameraRepo {
         let password = cam
             .password_enc
             .as_deref()
-            .map(|enc| self.crypto.decrypt(enc))
+            .map(|enc| self.crypto.decrypt(&password_context(id), enc))
             .transpose()?;
         Ok(Some((cam, password)))
     }
@@ -173,7 +179,7 @@ impl CameraRepo {
         if let Some(maybe_pw) = input.password {
             let enc = maybe_pw
                 .as_deref()
-                .map(|p| self.crypto.encrypt(p))
+                .map(|p| self.crypto.encrypt(&password_context(id), p))
                 .transpose()?;
             active.password_enc = Set(enc);
         }

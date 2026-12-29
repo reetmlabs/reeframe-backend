@@ -114,6 +114,7 @@ aes-gcm      = "0.10"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 bcrypt       = "0.15"
 sha2         = "0.10"
+hkdf         = "0.12"
 sha1         = "0.10"
 rand         = "0.8"
 base64       = "0.22"

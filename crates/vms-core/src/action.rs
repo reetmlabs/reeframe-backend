@@ -288,6 +288,23 @@ pub struct EncryptConfig {
     pub key_ref: String,
 }
 
+/// Refuses a `key_ref` that isn't a plain name: letters, digits, `_` and
+/// `-`, at most 64, since it becomes a file name.
+pub fn check_key_ref(key_ref: &str) -> Result<(), String> {
+    let plain = !key_ref.is_empty()
+        && key_ref.len() <= 64
+        && key_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "key_ref {key_ref:?} may only use letters, digits, _ and -, at most 64"
+        ))
+    }
+}
+
 /// Configuration for the `watermark` action.
 ///
 /// Burns a text watermark onto every frame of a video or onto an image.

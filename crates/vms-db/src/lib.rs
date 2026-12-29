@@ -43,6 +43,7 @@
 pub mod crypto;
 pub mod entities;
 pub mod migration;
+pub mod reencrypt;
 pub mod repos;
 
 pub use crypto::Crypto;
