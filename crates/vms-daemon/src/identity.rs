@@ -22,6 +22,14 @@ pub struct SiteIdentity {
     seed_b64: String,
 }
 
+/// A new random Ed25519 key, from a seed the OS provides.
+pub fn generate_key() -> SigningKey {
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
 impl SiteIdentity {
     /// Builds an identity for `key`, enrolled as `be_id` at `coordinator_url`.
     pub fn new(be_id: Uuid, coordinator_url: String, key: &SigningKey) -> Self {
@@ -109,7 +117,6 @@ pub fn resolve_be_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     fn scratch_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vms-identity-{}", Uuid::new_v4()));
@@ -125,7 +132,7 @@ mod tests {
     fn a_saved_identity_loads_back_with_the_same_key() {
         let dir = scratch_dir();
         let path = dir.join("site_identity.json");
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::identity::generate_key();
         let be_id = Uuid::new_v4();
 
         save(
@@ -148,7 +155,7 @@ mod tests {
         fs::write(temp_path(&path), "left over").unwrap();
         fs::set_permissions(temp_path(&path), Permissions::from_mode(0o644)).unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::identity::generate_key();
         save(&path, &SiteIdentity::new(Uuid::new_v4(), "u".into(), &key)).unwrap();
 
         assert_eq!(mode(&path), 0o600);

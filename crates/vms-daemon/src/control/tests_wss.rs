@@ -244,7 +244,7 @@ fn client_without_quic(
 
 #[tokio::test]
 async fn the_client_falls_back_to_the_websocket_when_quic_never_answers() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = WsServer::start(Behavior::Pong, key.verifying_key()).await;
     let timings = Timings {
         quic_fallback_after: Timings::default().quic_fallback_after,
@@ -272,7 +272,7 @@ async fn the_client_falls_back_to_the_websocket_when_quic_never_answers() {
 
 #[tokio::test]
 async fn a_websocket_session_logs_in_keeps_alive_and_closes_cleanly() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = WsServer::start(Behavior::Pong, key.verifying_key()).await;
     let (client, _black_hole) = client_without_quic(&server, &key, fast_timings());
     let shutdown = CancellationToken::new();
@@ -302,7 +302,7 @@ async fn a_websocket_session_logs_in_keeps_alive_and_closes_cleanly() {
 
 #[tokio::test]
 async fn a_close_code_from_the_coordinator_maps_to_its_reason() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = WsServer::start(
         Behavior::CloseAfterLogin(CloseReason::Replaced.ws_code()),
         key.verifying_key(),
@@ -338,8 +338,8 @@ async fn a_close_code_from_the_coordinator_maps_to_its_reason() {
 
 #[tokio::test]
 async fn a_key_the_coordinator_rejects_ends_the_login_with_unknown_key() {
-    let key = SigningKey::generate(&mut OsRng);
-    let enrolled = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
+    let enrolled = crate::identity::generate_key();
     let server = WsServer::start(Behavior::Pong, enrolled.verifying_key()).await;
 
     let result = transport(&server, &key, None)
@@ -361,7 +361,7 @@ async fn a_key_the_coordinator_rejects_ends_the_login_with_unknown_key() {
 
 #[tokio::test]
 async fn a_missing_challenge_fails_the_attempt_after_the_login_timeout() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = WsServer::start(Behavior::NoChallenge, key.verifying_key()).await;
 
     let started = Instant::now();
@@ -378,7 +378,7 @@ async fn a_missing_challenge_fails_the_attempt_after_the_login_timeout() {
 
 #[tokio::test]
 async fn the_websocket_goes_through_the_outbound_proxy() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = WsServer::start(Behavior::Pong, key.verifying_key()).await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -427,7 +427,7 @@ async fn the_websocket_goes_through_the_outbound_proxy() {
 async fn the_websocket_trusts_a_coordinator_signed_by_a_ca_from_the_ca_file() {
     let ca = crate::test_ca::TestCa::new();
     let (cert, cert_key) = ca.leaf("localhost");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = crate::identity::generate_key();
     let server = WsServer::start_with(Behavior::Pong, key.verifying_key(), cert, cert_key).await;
     let ca_file = ca.pem_file();
 

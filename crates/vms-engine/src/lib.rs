@@ -16,6 +16,7 @@ pub mod system_events;
 mod test_support;
 pub mod time_helpers;
 pub mod trigger_evaluator;
+pub mod tz;
 
 pub use chunk_reconciliation::reconcile_orphaned_chunks;
 pub use event_bus::{EventBus, DEFAULT_CAPACITY};

@@ -1,6 +1,6 @@
 //! Time-related helpers shared across the engine.
 
-use chrono_tz::Tz;
+use crate::tz::Zone;
 
 /// Normalise a cron expression to the 6-field format required by `croner`
 /// (the parser used by `tokio-cron-scheduler`).
@@ -18,11 +18,11 @@ pub fn normalize_cron(expr: &str) -> String {
 
 /// Parse an IANA timezone string (e.g. `"America/New_York"`).
 ///
-/// Returns `Tz::UTC` and logs a warning if the string is not recognised.
-pub fn parse_iana_tz(timezone: &str) -> Tz {
-    timezone.parse().unwrap_or_else(|_| {
+/// Returns `Zone::UTC` and logs a warning if the string is not recognised.
+pub fn parse_iana_tz(timezone: &str) -> Zone {
+    Zone::get(timezone).unwrap_or_else(|| {
         tracing::warn!(timezone, "Unknown IANA timezone, falling back to UTC");
-        Tz::UTC
+        Zone::UTC
     })
 }
 
@@ -31,7 +31,7 @@ pub fn parse_iana_tz(timezone: &str) -> Tz {
 /// the earlier of its two instants; a nonexistent (clocks-forward) time is
 /// nudged an hour later before retrying, falling back to treating it as
 /// already UTC if that still doesn't resolve.
-pub fn local_to_utc(tz: Tz, naive: chrono::NaiveDateTime) -> chrono::DateTime<chrono::Utc> {
+pub fn local_to_utc(tz: &Zone, naive: chrono::NaiveDateTime) -> chrono::DateTime<chrono::Utc> {
     use chrono::TimeZone;
     match tz.from_local_datetime(&naive) {
         chrono::LocalResult::Single(dt) => dt.with_timezone(&chrono::Utc),
@@ -63,13 +63,13 @@ mod tests {
     #[test]
     fn parse_iana_tz_known() {
         let tz = parse_iana_tz("America/New_York");
-        assert_eq!(tz, chrono_tz::America::New_York);
+        assert_eq!(tz.name(), "America/New_York");
     }
 
     #[test]
     fn parse_iana_tz_unknown_falls_back_to_utc() {
         let tz = parse_iana_tz("Not/A/Timezone");
-        assert_eq!(tz, Tz::UTC);
+        assert_eq!(tz.name(), "UTC");
     }
 
     #[test]
@@ -80,7 +80,7 @@ mod tests {
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        let utc = local_to_utc(chrono_tz::Asia::Tehran, midnight);
+        let utc = local_to_utc(&Zone::get("Asia/Tehran").unwrap(), midnight);
         assert_eq!(utc.to_string(), "2026-09-21 20:30:00 UTC");
     }
 
@@ -92,7 +92,7 @@ mod tests {
             .unwrap()
             .and_hms_opt(1, 30, 0)
             .unwrap();
-        let utc = local_to_utc(chrono_tz::America::New_York, ambiguous);
+        let utc = local_to_utc(&Zone::get("America/New_York").unwrap(), ambiguous);
         assert!(utc.to_string().starts_with("2026-11-01"));
     }
 }

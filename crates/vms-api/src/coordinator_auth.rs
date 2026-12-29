@@ -287,7 +287,6 @@ mod tests {
         OctetKeyPairType, PublicKeyUse,
     };
     use jsonwebtoken::{encode, EncodingKey, Header};
-    use rand::rngs::OsRng;
     use serde::Serialize;
 
     use super::*;
@@ -320,7 +319,7 @@ mod tests {
     /// Generates an Ed25519 keypair plus the JWK shape the Coordinator serves
     /// from `.well-known/jwks.json` (RFC 8037 OKP).
     fn generate_keypair(kid: &str) -> (SigningKey, Jwk) {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
         let x = base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
             signing_key.verifying_key().to_bytes(),

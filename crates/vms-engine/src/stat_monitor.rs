@@ -16,7 +16,10 @@ use crate::time_helpers::{local_to_utc, parse_iana_tz};
 use crate::{PipelineRegistry, TriggerEvaluator};
 
 /// A camera's own `timezone` override, if set, else `default_timezone`.
-fn resolve_camera_timezone(camera_timezone: Option<&str>, default_timezone: &str) -> chrono_tz::Tz {
+fn resolve_camera_timezone(
+    camera_timezone: Option<&str>,
+    default_timezone: &str,
+) -> crate::tz::Zone {
     parse_iana_tz(camera_timezone.unwrap_or(default_timezone))
 }
 
@@ -371,7 +374,7 @@ impl StatMonitor {
                 .flatten()
                 .and_then(|c| c.timezone);
             let tz = resolve_camera_timezone(camera_timezone.as_deref(), &default_timezone);
-            self.recompute_and_store_day(recording_repo, &coverage_repo, camera_id, day, tz, true)
+            self.recompute_and_store_day(recording_repo, &coverage_repo, camera_id, day, &tz, true)
                 .await;
         }
     }
@@ -427,7 +430,7 @@ impl StatMonitor {
                 &coverage_repo,
                 camera.id,
                 today,
-                tz,
+                &tz,
                 false,
             )
             .await;
@@ -463,7 +466,7 @@ impl StatMonitor {
                     &coverage_repo,
                     camera.id,
                     day,
-                    tz,
+                    &tz,
                     false,
                 )
                 .await;
@@ -483,7 +486,7 @@ impl StatMonitor {
         coverage_repo: &DailyRecordingCoverageRepo,
         camera_id: Uuid,
         day: chrono::NaiveDate,
-        tz: chrono_tz::Tz,
+        tz: &crate::tz::Zone,
         mark_purged_if_empty: bool,
     ) {
         let (Some(day_start_local), Some(next_day_start_local)) = (
@@ -512,7 +515,7 @@ impl StatMonitor {
         };
 
         let result = compute_day_coverage(&chunks);
-        let today_in_tz = chrono::Utc::now().with_timezone(&tz).date_naive();
+        let today_in_tz = chrono::Utc::now().with_timezone(tz).date_naive();
         let is_finalized = day < today_in_tz;
         let purged_by_retention = mark_purged_if_empty && result.chunk_count == 0;
 
@@ -1022,18 +1025,18 @@ mod tests {
     #[test]
     fn resolve_camera_timezone_prefers_the_camera_override() {
         let tz = resolve_camera_timezone(Some("Asia/Tehran"), "UTC");
-        assert_eq!(tz, chrono_tz::Asia::Tehran);
+        assert_eq!(tz.name(), "Asia/Tehran");
     }
 
     #[test]
     fn resolve_camera_timezone_falls_back_to_the_default() {
         let tz = resolve_camera_timezone(None, "Europe/Berlin");
-        assert_eq!(tz, chrono_tz::Europe::Berlin);
+        assert_eq!(tz.name(), "Europe/Berlin");
     }
 
     #[test]
     fn resolve_camera_timezone_falls_back_to_utc_when_both_are_unset() {
         let tz = resolve_camera_timezone(None, "UTC");
-        assert_eq!(tz, chrono_tz::Tz::UTC);
+        assert_eq!(tz.name(), "UTC");
     }
 }
