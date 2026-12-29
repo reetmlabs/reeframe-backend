@@ -13,6 +13,7 @@ salvo-oapi = { version = "0.91", default-features = false, features = ["chrono",
 vms-core          = { path = "../vms-core" }
 sea-orm           = { workspace = true }
 sea-orm-migration = { workspace = true }
+sqlx              = { workspace = true }
 serde             = { workspace = true }
 serde_json        = { workspace = true }
 uuid              = { workspace = true }

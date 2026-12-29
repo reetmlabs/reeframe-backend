@@ -39,9 +39,9 @@ impl Transport {
         proxy: Option<OutboundProxy>,
         roots: RootCertStore,
     ) -> anyhow::Result<Self> {
-        // Same explicit provider as QUIC. TLS 1.2 stays allowed because the
-        // WebSocket may end at a reverse proxy in front of the Coordinator.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // TLS 1.2 stays allowed because the WebSocket may end at a reverse
+        // proxy in front of the Coordinator.
+        let provider = crate::tls::provider();
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)

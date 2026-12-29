@@ -3,7 +3,6 @@
 //! same certificates.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -59,13 +58,13 @@ pub(crate) fn https_url(coordinator_url: &str) -> anyhow::Result<reqwest::Url> {
 pub(crate) const JWKS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An HTTP client for the Coordinator that trusts exactly `roots`. It uses
-/// rustls with ring like the control channel, not the system TLS library,
-/// so enrollment and the control channel cannot disagree about a certificate.
+/// the same TLS provider as the control channel, so enrollment and the
+/// control channel cannot disagree about a certificate.
 pub(crate) fn http_client(
     roots: RootCertStore,
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Client> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
@@ -170,14 +169,17 @@ mod tests {
         use super::super::*;
         use crate::test_ca::TestCa;
 
+        /// Key exchange groups the test server agreed on, one per connection.
+        type Groups = Arc<std::sync::Mutex<Vec<rustls::NamedGroup>>>;
+
         /// Serves `body` as the answer to every HTTPS request, at
         /// `https://localhost:<port>/.well-known/jwks.json`.
         async fn serve_jwks(
             body: String,
             cert: CertificateDer<'static>,
             key: PrivateKeyDer<'static>,
-        ) -> String {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+        ) -> (String, Groups) {
+            let provider = crate::tls::provider();
             let tls = rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
@@ -187,12 +189,17 @@ mod tests {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
+            let groups = Groups::default();
+            let agreed = groups.clone();
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
                     // A client that rejects the certificate ends here.
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         continue;
                     };
+                    if let Some(group) = tls.get_ref().1.negotiated_key_exchange_group() {
+                        agreed.lock().unwrap().push(group.name());
+                    }
                     let mut head = Vec::new();
                     while !head.ends_with(b"\r\n\r\n") {
                         let Ok(byte) = tls.read_u8().await else {
@@ -209,7 +216,10 @@ mod tests {
                     let _ = tls.shutdown().await;
                 }
             });
-            format!("https://localhost:{port}/.well-known/jwks.json")
+            (
+                format!("https://localhost:{port}/.well-known/jwks.json"),
+                groups,
+            )
         }
 
         fn jwks_body(key: &SigningKey) -> String {
@@ -277,7 +287,7 @@ mod tests {
             let ca = TestCa::new();
             let (cert, cert_key) = ca.leaf("localhost");
             let key = SigningKey::generate(&mut OsRng);
-            let url = serve_jwks(jwks_body(&key), cert, cert_key).await;
+            let (url, _) = serve_jwks(jwks_body(&key), cert, cert_key).await;
             let ca_file = ca.pem_file();
 
             let with_ca = trusted_roots(ca_file.to_str().unwrap()).unwrap();
@@ -285,6 +295,24 @@ mod tests {
 
             let public_only = trusted_roots("").unwrap();
             assert!(!verify_with(public_only, &url, &key).await);
+        }
+
+        #[tokio::test]
+        async fn https_to_the_coordinator_agrees_on_the_hybrid_post_quantum_group() {
+            let ca = TestCa::new();
+            let (cert, cert_key) = ca.leaf("localhost");
+            let key = SigningKey::generate(&mut OsRng);
+            let (url, groups) = serve_jwks(jwks_body(&key), cert, cert_key).await;
+            let roots = trusted_roots(ca.pem_file().to_str().unwrap()).unwrap();
+            assert!(verify_with(roots, &url, &key).await);
+            let groups = groups.lock().unwrap().clone();
+            assert!(!groups.is_empty());
+            assert!(
+                groups
+                    .iter()
+                    .all(|g| *g == rustls::NamedGroup::X25519MLKEM768),
+                "{groups:?}"
+            );
         }
     }
 }
