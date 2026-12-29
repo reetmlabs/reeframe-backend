@@ -4,7 +4,7 @@
 //! /system/settings` or a config-file upload, in addition to the startup
 //! config file and env vars. `database.url` and `encryption_key` are absent
 //! because both are needed before the DB connection that would store them
-//! exists.
+//! exists, and `auth.jwt_secret` because secrets are never stored in the DB.
 
 /// Metadata for one dynamically-configurable setting.
 pub struct SettingMeta {
@@ -18,7 +18,7 @@ pub struct SettingMeta {
     /// construction time, so changes apply on the next startup.
     pub hot: bool,
     /// `true` if the value is write-only and never returned by `GET
-    /// /system/settings`. Currently only `auth.jwt_secret`.
+    /// /system/settings`.
     pub sensitive: bool,
 }
 
@@ -62,11 +62,6 @@ pub const KNOWN_SETTINGS: &[SettingMeta] = &[
         key: "auth.mode",
         hot: false,
         sensitive: false,
-    },
-    SettingMeta {
-        key: "auth.jwt_secret",
-        hot: false,
-        sensitive: true,
     },
     SettingMeta {
         key: "auth.access_token_ttl_secs",
@@ -114,16 +109,10 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_key_is_marked() {
-        let meta = setting_meta("auth.jwt_secret").expect("known key");
-        assert!(meta.sensitive);
-        assert!(!meta.hot);
-    }
-
-    #[test]
-    fn bootstrap_secrets_are_excluded() {
+    fn secrets_are_never_stored_settings() {
         assert!(setting_meta("database.url").is_none());
         assert!(setting_meta("encryption_key").is_none());
+        assert!(setting_meta("auth.jwt_secret").is_none());
     }
 
     #[test]

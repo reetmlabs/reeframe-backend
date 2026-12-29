@@ -31,9 +31,10 @@ timezone = "Europe/Berlin"
 | Key | Environment variable | |
 |---|---|---|
 | `encryption_key` | `VMS_ENCRYPTION_KEY` | Base64, 32 bytes. Encrypts camera credentials at rest (AES-256-GCM). Changing it makes stored credentials unreadable. |
-| `auth.jwt_secret` | `VMS_AUTH__JWT_SECRET` | Base64, 32 bytes. Signs access and refresh tokens. Changing it logs everyone out. |
 
-Generate each with `openssl rand -base64 32`.
+Generate it with `openssl rand -base64 32`.
+
+`auth.jwt_secret` (`VMS_AUTH__JWT_SECRET`) signs access and refresh tokens and must be at least 32 bytes; a shorter one stops startup. When it is unset, the backend generates one into `jwt-secret` in `data_dir` (mode 600) and keeps it. A secret stored in the database by an older version moves to that file on the first start, and the database copy is deleted. `PATCH /system/settings` can set a new one (at least 32 bytes) for the next start; it goes to the same file and is refused while the config file or environment sets it. Changing it logs everyone out.
 
 ## All settings
 
@@ -87,7 +88,7 @@ curl -k -X PATCH https://localhost:8080/system/settings -H "authorization: Beare
   -H 'content-type: application/json' -d '{"recordings.retention_days": 14}'
 ```
 
-The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned. `database.url` and `encryption_key` can only be set in a file or the environment.
+The two retention settings take effect immediately. Every other setting is stored and applied on the next start, and the response marks it `pending_restart`. `auth.jwt_secret` can be written but is never returned or stored in the database. `database.url` and `encryption_key` can only be set in a file or the environment.
 
 `POST /system/config-file` replaces `./reeframe.toml` with an uploaded TOML file, after backing up the old one. The upload is rejected unchanged if it doesn't parse.
 

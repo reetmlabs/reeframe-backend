@@ -26,6 +26,10 @@ use crate::coordinator_auth::CoordinatorJwksAuthProvider;
 pub type ConfigFileParser =
     dyn Fn(&[u8]) -> Result<Vec<(&'static str, serde_json::Value)>, String> + Send + Sync;
 
+/// Checks and stores a new JWT secret for the next start, or says why not.
+/// Implemented in `vms-daemon`, which owns the secret's file.
+pub type SecretWriter = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+
 /// Shared application state injected into every Salvo handler via `affix-state`.
 ///
 /// Constructed once in `main.rs` and cloned into the router. All inner types
@@ -62,6 +66,9 @@ pub struct AppState {
     pub user_repo: UserRepo,
     /// The one-time token first-run setup needs; empty once an admin exists.
     pub setup_token: Arc<crate::setup_token::SetupToken>,
+    /// Stores a JWT secret set through `PATCH /system/settings`. `None` when
+    /// the config file or environment sets it, which would win.
+    pub jwt_secret_writer: Option<Arc<SecretWriter>>,
     /// The activity log's storage, for `GET /audit/events`.
     pub audit_repo: AuditRepo,
     /// Where activity log entries go. The database sink on Community; the

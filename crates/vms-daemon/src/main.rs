@@ -7,6 +7,7 @@ mod coordinator;
 mod enroll;
 mod fd_limit;
 mod identity;
+mod jwt_secret;
 mod private_file;
 mod proxy;
 mod reconnect;
@@ -193,15 +194,13 @@ async fn main() -> anyhow::Result<()> {
         );
         return Err(anyhow::anyhow!("unsupported auth mode: {}", cfg.auth.mode));
     }
-    if cfg.auth.jwt_secret.is_empty() {
-        tracing::error!(
-            "VMS_AUTH__JWT_SECRET is not set. \
-             Generate one with: openssl rand -base64 32"
-        );
-        return Err(anyhow::anyhow!("missing JWT secret"));
-    }
+    let jwt_secret_file = cfg.data_dir.join(jwt_secret::FILE);
+    let jwt_secret_configured = !cfg.auth.jwt_secret.is_empty();
+    let jwt_secret = jwt_secret::resolve(&cfg.auth.jwt_secret, &jwt_secret_file, &settings_repo)
+        .await
+        .inspect_err(|e| tracing::error!(error = %e, "Cannot load the JWT secret"))?;
     let auth_provider = LocalJwtAuthProvider::new(
-        cfg.auth.jwt_secret.clone(),
+        jwt_secret,
         cfg.auth.access_token_ttl_secs,
         cfg.auth.refresh_token_ttl_secs,
     );
@@ -736,6 +735,13 @@ async fn main() -> anyhow::Result<()> {
         config_parser: Arc::new(config::parse_uploaded_config),
         user_repo,
         setup_token,
+        jwt_secret_writer: (!jwt_secret_configured).then(|| {
+            let writer: Arc<vms_api::state::SecretWriter> = Arc::new(move |secret: &str| {
+                jwt_secret::check(secret)?;
+                jwt_secret::store(&jwt_secret_file, secret).map_err(|e| e.to_string())
+            });
+            writer
+        }),
         api_key_repo,
         audit_repo,
         audit_sink,
