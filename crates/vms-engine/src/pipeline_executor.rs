@@ -565,7 +565,7 @@ pub(crate) async fn execute_node(
                 map.remove(&(run_id, node_id));
             });
 
-            dispatch_with_retry(run_id, node_id, || {
+            let output = dispatch_with_retry(run_id, node_id, || {
                 TransportDispatcher::dispatch(
                     node.id,
                     &dest,
@@ -575,7 +575,37 @@ pub(crate) async fn execute_node(
                     Some(&progress_tx),
                 )
             })
-            .await
+            .await;
+            pin_sftp_host_key(&transport_repos.destinations, &dest, &output).await;
+            output
+        }
+    }
+}
+
+/// Pins the host key an SFTP destination's first successful upload saw, so
+/// later uploads refuse a server whose key changed.
+async fn pin_sftp_host_key(
+    repo: &DestinationRepo,
+    dest: &vms_db::entities::destination::Model,
+    output: &NodeOutput,
+) {
+    if dest.dest_type != vms_db::entities::destination::DestinationType::Sftp || !output.success {
+        return;
+    }
+    let Some(fingerprint) = output
+        .metadata
+        .get(vms_db::repos::destination::HOST_KEY_FIELD)
+        .and_then(|v| v.as_str())
+    else {
+        return;
+    };
+    match repo.pin_host_key(dest.id, fingerprint).await {
+        Ok(true) => {
+            tracing::info!(dest_id = %dest.id, host_key = fingerprint, "Pinned the SFTP server's host key")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(dest_id = %dest.id, error = %e, "Could not pin the SFTP server's host key")
         }
     }
 }
