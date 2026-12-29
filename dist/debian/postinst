@@ -86,6 +86,11 @@ EOF
                     echo "reeframe:   $fingerprint"
                     echo "reeframe: check that your app shows the same fingerprint before you accept it."
                 fi
+                # Present only until the first admin exists.
+                if [ -f /var/lib/reeframe/setup-token ]; then
+                    echo "reeframe: first-run setup token, needed once to create the first admin:"
+                    echo "reeframe:   $(cat /var/lib/reeframe/setup-token)"
+                fi
             fi
         fi
         ;;

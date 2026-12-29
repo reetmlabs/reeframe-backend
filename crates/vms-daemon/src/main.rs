@@ -10,6 +10,7 @@ mod identity;
 mod private_file;
 mod proxy;
 mod reconnect;
+mod setup_token;
 mod system_events;
 #[cfg(test)]
 mod test_ca;
@@ -289,6 +290,10 @@ async fn main() -> anyhow::Result<()> {
     let daily_coverage_repo = DailyRecordingCoverageRepo::new(db.clone());
     let export_job_repo = ExportJobRepo::new(db.clone());
     let user_repo = UserRepo::new(db.clone());
+    let setup_token = Arc::new(setup_token::prepare(
+        &cfg.data_dir.join(setup_token::FILE),
+        user_repo.count().await?,
+    )?);
     let api_key_repo = ApiKeyRepo::new(db.clone());
     let tile_layout_repo = TileLayoutRepo::new(db.clone());
     let events_repo = EventsRepo::new(db.clone());
@@ -730,6 +735,7 @@ async fn main() -> anyhow::Result<()> {
         config_file_path: PathBuf::from(config::CONFIG_FILE_PATH),
         config_parser: Arc::new(config::parse_uploaded_config),
         user_repo,
+        setup_token,
         api_key_repo,
         audit_repo,
         audit_sink,

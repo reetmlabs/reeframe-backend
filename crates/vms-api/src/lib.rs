@@ -10,4 +10,5 @@ pub mod middleware;
 pub mod openapi;
 pub mod reply;
 pub mod routes;
+pub mod setup_token;
 pub mod state;

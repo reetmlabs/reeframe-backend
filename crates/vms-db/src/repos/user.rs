@@ -1,6 +1,6 @@
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, ModelTrait,
-    PaginatorTrait, QueryFilter,
+    PaginatorTrait, QueryFilter, TransactionTrait,
 };
 use uuid::Uuid;
 use vms_core::VmsError;
@@ -55,6 +55,31 @@ impl UserRepo {
         .insert(&self.db)
         .await
         .map_err(db_err)
+    }
+
+    /// Creates `input` only while no user exists, counting and inserting in
+    /// one transaction. `None` when a user exists already.
+    pub async fn create_first(&self, input: CreateUser) -> Result<Option<user::Model>, VmsError> {
+        let password_hash = hash_password(&input.password)?;
+        let txn = self.db.begin().await.map_err(db_err)?;
+        if user::Entity::find().count(&txn).await.map_err(db_err)? > 0 {
+            return Ok(None);
+        }
+        let ts = now();
+        let created = ActiveModel {
+            id: Set(Uuid::new_v4()),
+            username: Set(input.username),
+            password_hash: Set(password_hash),
+            role: Set(input.role),
+            enabled: Set(true),
+            created_at: Set(ts),
+            updated_at: Set(ts),
+        }
+        .insert(&txn)
+        .await
+        .map_err(db_err)?;
+        txn.commit().await.map_err(db_err)?;
+        Ok(Some(created))
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<user::Model>, VmsError> {
@@ -206,6 +231,19 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_first_user_is_created_by_create_first() {
+        let repo = test_repo().await;
+        let input = |name: &str| CreateUser {
+            username: name.into(),
+            password: "long enough".into(),
+            role: UserRole::Admin,
+        };
+        assert!(repo.create_first(input("first")).await.unwrap().is_some());
+        assert!(repo.create_first(input("second")).await.unwrap().is_none());
+        assert_eq!(repo.count().await.unwrap(), 1);
     }
 
     #[tokio::test]

@@ -60,6 +60,8 @@ pub struct AppState {
     pub config_file_path: PathBuf,
     pub config_parser: Arc<ConfigFileParser>,
     pub user_repo: UserRepo,
+    /// The one-time token first-run setup needs; empty once an admin exists.
+    pub setup_token: Arc<crate::setup_token::SetupToken>,
     /// The activity log's storage, for `GET /audit/events`.
     pub audit_repo: AuditRepo,
     /// Where activity log entries go. The database sink on Community; the
