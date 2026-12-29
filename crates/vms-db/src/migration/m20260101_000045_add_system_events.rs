@@ -225,7 +225,7 @@ enum System {
 #[cfg(test)]
 mod tests {
     use sea_orm::{ConnectionTrait, Database, Statement};
-    use sea_orm_migration::MigratorTrait;
+    use sea_orm_migration::{MigrationName, MigratorTrait};
 
     use crate::migration::Migrator;
 
@@ -293,7 +293,13 @@ mod tests {
             .unwrap();
         assert_eq!(left.len(), 1);
 
-        Migrator::down(&db, Some(1)).await.unwrap();
+        // Undo this migration and every newer one.
+        let newer = Migrator::migrations()
+            .iter()
+            .rev()
+            .take_while(|m| m.name() != super::Migration.name())
+            .count() as u32;
+        Migrator::down(&db, Some(newer + 1)).await.unwrap();
         let after_down = db
             .query_all_raw(Statement::from_string(
                 db.get_database_backend(),

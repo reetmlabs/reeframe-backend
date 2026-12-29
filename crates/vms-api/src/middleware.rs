@@ -236,6 +236,7 @@ mod tests {
             password_hash: "unused".into(),
             role: UserRole::Admin,
             enabled: true,
+            tokens_revoked_at: None,
             created_at: Utc::now().with_timezone(&FixedOffset::east_opt(0).unwrap()),
             updated_at: Utc::now().with_timezone(&FixedOffset::east_opt(0).unwrap()),
         }

@@ -59,6 +59,10 @@ pub struct Model {
     pub password_hash: String,
     pub role: UserRole,
     pub enabled: bool,
+    /// Refresh tokens issued before this are refused. Never serialized into an
+    /// API response either.
+    #[serde(skip)]
+    pub tokens_revoked_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

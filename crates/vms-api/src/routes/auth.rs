@@ -27,6 +27,26 @@ const MAX_LOGGED_NAME: usize = 64;
 /// floor against trivially weak values, not a full password policy.
 pub(crate) const MIN_PASSWORD_LEN: usize = 8;
 
+/// bcrypt ignores everything past 72 bytes, so longer passwords are refused
+/// instead of silently shortened.
+pub(crate) const MAX_PASSWORD_BYTES: usize = 72;
+
+/// Refuses a password under [`MIN_PASSWORD_LEN`] characters or over
+/// [`MAX_PASSWORD_BYTES`] bytes.
+pub(crate) fn check_password(password: &str) -> Result<(), ApiError> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(ApiError::bad_request(format!(
+            "password must be at least {MIN_PASSWORD_LEN} characters"
+        )));
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "password must be at most {MAX_PASSWORD_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Generic message for every login failure (unknown username, wrong password,
 /// disabled account), so a caller can't enumerate usernames or account state.
 const INVALID_CREDENTIALS: &str = "invalid username or password";
@@ -155,11 +175,7 @@ pub async fn setup(
         .await;
         return Err(error);
     }
-    if body.password.len() < MIN_PASSWORD_LEN {
-        return Err(ApiError::bad_request(format!(
-            "password must be at least {MIN_PASSWORD_LEN} characters"
-        )));
-    }
+    check_password(&body.password)?;
 
     let Some(user) = state
         .user_repo
@@ -193,10 +209,39 @@ pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: LoginBody = parse_body(req).await?;
 
+    let addr = crate::audit::client_addr(req);
+    if let Some(wait) = state.login_throttle.locked(&body.username, addr.as_deref()) {
+        record_auth(
+            state,
+            req,
+            "auth.sign_in",
+            &body.username,
+            None,
+            AuditOutcome::Denied,
+            "locked after too many failed sign-ins",
+        )
+        .await;
+        let minutes = wait.as_secs().div_ceil(60);
+        return Err(ApiError::too_many_requests(
+            format!("too many failed sign-ins; try again in {minutes} minutes"),
+            wait.as_secs().max(1),
+        ));
+    }
+
     let found = state.user_repo.get_by_username(&body.username).await?;
+    // An unknown user still costs a bcrypt check, so timing doesn't reveal it.
+    let password_ok = verify_password(
+        &body.password,
+        found
+            .as_ref()
+            .map_or(vms_db::repos::user::dummy_password_hash(), |u| {
+                u.password_hash.as_str()
+            }),
+    );
     let user = match found {
-        Some(u) if u.enabled && verify_password(&body.password, &u.password_hash) => u,
+        Some(u) if u.enabled && password_ok => u,
         other => {
+            state.login_throttle.failed(&body.username, addr.as_deref());
             // The log says why; the caller only learns that sign-in failed.
             let reason = match &other {
                 None => "unknown user",
@@ -216,6 +261,7 @@ pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
             return Err(ApiError::unauthorized(INVALID_CREDENTIALS));
         }
     };
+    state.login_throttle.succeeded(&body.username);
 
     record_auth(
         state,
@@ -232,11 +278,15 @@ pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
 
 /// POST /auth/logout
 ///
-/// Tokens are stateless, so this only records the sign-out in the activity
-/// log (the audit middleware does) and the app discards its tokens.
+/// Ends every session of the caller: refresh tokens issued until now stop
+/// working. Access tokens run out on their own within minutes. The audit
+/// middleware records the sign-out.
 #[endpoint]
-pub async fn logout() -> NoContent {
-    NoContent
+pub async fn logout(depot: &mut Depot) -> Result<NoContent, ApiError> {
+    if let (Ok(state), Ok(claims)) = (depot.obtain::<AppState>(), depot.obtain::<AuthClaims>()) {
+        state.user_repo.revoke_tokens(claims.user_id).await?;
+    }
+    Ok(NoContent)
 }
 
 /// Records a sign-in or setup attempt for `username`, which `user` is when it
@@ -282,7 +332,7 @@ pub async fn refresh(
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: RefreshBody = parse_body(req).await?;
 
-    let claims = state
+    let (claims, issued_ms) = state
         .auth_provider
         .verify_refresh_token(&body.refresh_token)?;
 
@@ -295,6 +345,14 @@ pub async fn refresh(
         .await?
         .filter(|u| u.enabled)
         .ok_or_else(|| ApiError::unauthorized("account no longer exists or is disabled"))?;
+    if user
+        .tokens_revoked_at
+        .is_some_and(|revoked| issued_ms < revoked.timestamp_millis())
+    {
+        return Err(ApiError::unauthorized(
+            "this session has ended; sign in again",
+        ));
+    }
 
     let access_token = state.auth_provider.issue_access_token(&user)?;
     Ok(Json(AccessTokenResponse { access_token }))
@@ -394,7 +452,7 @@ mod tests {
         auth_provider.verify_token(&login_access).await.unwrap();
 
         // -- POST /auth/refresh --
-        let refresh_claims = auth_provider.verify_refresh_token(&setup_refresh).unwrap();
+        let (refresh_claims, _) = auth_provider.verify_refresh_token(&setup_refresh).unwrap();
         let refreshed_user = user_repo
             .get(refresh_claims.user_id)
             .await
@@ -402,5 +460,48 @@ mod tests {
             .unwrap();
         let new_access = auth_provider.issue_access_token(&refreshed_user).unwrap();
         auth_provider.verify_token(&new_access).await.unwrap();
+    }
+
+    /// The check `POST /auth/refresh` makes: a refresh token issued before
+    /// the user's sessions were ended is refused, one issued after works.
+    #[tokio::test]
+    async fn a_refresh_token_from_before_a_sign_out_is_refused() {
+        let user_repo = test_user_repo().await;
+        let auth_provider = LocalJwtAuthProvider::new("test-secret", 900, 2_592_000);
+        let user = user_repo
+            .create(CreateUser {
+                username: "admin".into(),
+                password: "correct horse battery staple".into(),
+                role: UserRole::Admin,
+            })
+            .await
+            .unwrap();
+        let old = auth_provider.issue_refresh_token(&user).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        user_repo.revoke_tokens(user.id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let new = auth_provider.issue_refresh_token(&user).unwrap();
+
+        let revoked = user_repo
+            .get(user.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tokens_revoked_at
+            .unwrap()
+            .timestamp_millis();
+        let (_, old_ms) = auth_provider.verify_refresh_token(&old).unwrap();
+        let (_, new_ms) = auth_provider.verify_refresh_token(&new).unwrap();
+        assert!(old_ms < revoked);
+        assert!(new_ms >= revoked);
+    }
+
+    #[test]
+    fn passwords_must_be_8_characters_to_72_bytes() {
+        assert!(check_password("short").is_err());
+        assert!(check_password("eight ch").is_ok());
+        assert!(check_password(&"x".repeat(72)).is_ok());
+        assert!(check_password(&"x".repeat(73)).is_err());
+        assert!(check_password(&"ä".repeat(37)).is_err());
     }
 }

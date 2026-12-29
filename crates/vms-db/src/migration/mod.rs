@@ -45,6 +45,7 @@ mod m20260101_000042_create_audit_events;
 mod m20260101_000043_add_event_acknowledgement;
 mod m20260101_000044_add_audit_target_name;
 mod m20260101_000045_add_system_events;
+mod m20260101_000046_add_user_tokens_revoked_at;
 
 pub struct Migrator;
 
@@ -97,6 +98,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260101_000043_add_event_acknowledgement::Migration),
             Box::new(m20260101_000044_add_audit_target_name::Migration),
             Box::new(m20260101_000045_add_system_events::Migration),
+            Box::new(m20260101_000046_add_user_tokens_revoked_at::Migration),
         ]
     }
 }

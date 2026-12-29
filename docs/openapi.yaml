@@ -4006,7 +4006,19 @@ paths:
       responses:
         '204':
           description: No content
-      summary: Tokens are stateless, so this only records the sign-out in the activity log (the audit middleware does) and the app discards its tokens.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: 'Ends every session of the caller: refresh tokens issued until now stop working. Access tokens run out on their own within minutes. The audit middleware records the sign-out.'
   /auth/me:
     get:
       description: Any signed-in user.

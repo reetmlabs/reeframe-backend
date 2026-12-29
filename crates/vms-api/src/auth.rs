@@ -28,9 +28,17 @@ struct Claims {
     username: String,
     role: UserRole,
     token_type: TokenType,
+    /// [`AUDIENCE`], so a token meant for another service is never accepted.
+    aud: String,
     iat: i64,
+    /// `iat` in milliseconds, to tell a token issued just after a revocation
+    /// from one issued just before it.
+    iat_ms: i64,
     exp: i64,
 }
+
+/// The audience of tokens this backend issues for itself.
+pub const AUDIENCE: &str = "reeframe-backend";
 
 /// HS256 JWTs signed with a locally configured secret. This lets
 /// `[auth] mode = "local"` work without any external service.
@@ -59,15 +67,17 @@ impl LocalJwtAuthProvider {
     }
 
     /// Verify a refresh token specifically, rejecting an access token
-    /// presented in its place. Kept off the generic [`AuthProvider`] trait
-    /// because refresh grants are specific to local JWT issuance and other
-    /// backends (SAML, OIDC) handle them differently.
-    pub fn verify_refresh_token(&self, token: &str) -> Result<AuthClaims, VmsError> {
+    /// presented in its place, and return its claims with when it was issued
+    /// in milliseconds. Kept off the generic [`AuthProvider`] trait because
+    /// refresh grants are specific to local JWT issuance and other backends
+    /// (SAML, OIDC) handle them differently.
+    pub fn verify_refresh_token(&self, token: &str) -> Result<(AuthClaims, i64), VmsError> {
         let claims = self.decode_token(token)?;
         if claims.token_type != TokenType::Refresh {
             return Err(VmsError::Unauthorized("not a refresh token".into()));
         }
-        Ok(claims_to_auth_claims(claims))
+        let issued_ms = claims.iat_ms;
+        Ok((claims_to_auth_claims(claims), issued_ms))
     }
 
     fn encode_for(
@@ -76,14 +86,16 @@ impl LocalJwtAuthProvider {
         token_type: TokenType,
         ttl_secs: i64,
     ) -> Result<String, VmsError> {
-        let now = Utc::now().timestamp();
+        let now = Utc::now();
         let claims = Claims {
             sub: user.id,
             username: user.username.clone(),
             role: user.role.clone(),
             token_type,
-            iat: now,
-            exp: now + ttl_secs,
+            aud: AUDIENCE.into(),
+            iat: now.timestamp(),
+            iat_ms: now.timestamp_millis(),
+            exp: now.timestamp() + ttl_secs,
         };
         encode(
             &Header::new(Algorithm::HS256),
@@ -94,10 +106,12 @@ impl LocalJwtAuthProvider {
     }
 
     fn decode_token(&self, token: &str) -> Result<Claims, VmsError> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_audience(&[AUDIENCE]);
         decode::<Claims>(
             token,
             &DecodingKey::from_secret(self.secret.as_bytes()),
-            &Validation::new(Algorithm::HS256),
+            &validation,
         )
         .map(|data| data.claims)
         .map_err(|e| VmsError::Unauthorized(format!("invalid token: {e}")))
@@ -143,6 +157,7 @@ mod tests {
             password_hash: "unused".into(),
             role: UserRole::Admin,
             enabled: true,
+            tokens_revoked_at: None,
             created_at: Utc::now().with_timezone(&FixedOffset::east_opt(0).unwrap()),
             updated_at: Utc::now().with_timezone(&FixedOffset::east_opt(0).unwrap()),
         }
@@ -190,6 +205,39 @@ mod tests {
         let token = issuer.issue_access_token(&test_user()).unwrap();
 
         assert!(verifier.verify_token(&token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_token_without_this_audience_is_rejected() {
+        #[derive(Serialize)]
+        struct Other {
+            sub: Uuid,
+            username: String,
+            role: UserRole,
+            token_type: TokenType,
+            aud: String,
+            iat: i64,
+            iat_ms: i64,
+            exp: i64,
+        }
+        let now = Utc::now();
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &Other {
+                sub: Uuid::new_v4(),
+                username: "alice".into(),
+                role: UserRole::Admin,
+                token_type: TokenType::Access,
+                aud: "another-service".into(),
+                iat: now.timestamp(),
+                iat_ms: now.timestamp_millis(),
+                exp: now.timestamp() + 900,
+            },
+            &EncodingKey::from_secret(b"test-secret"),
+        )
+        .unwrap();
+        let provider = LocalJwtAuthProvider::new("test-secret", 900, 2_592_000);
+        assert!(provider.verify_token(&token).await.is_err());
     }
 
     #[tokio::test]
