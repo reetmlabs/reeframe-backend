@@ -113,6 +113,24 @@ pub struct ApiConfig {
     /// client. Set via VMS_API__TRUSTED_PROXIES='["10.0.0.5"]'.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Serve HTTPS. Turning it off is allowed on a loopback bind address, or
+    /// anywhere with `allow_insecure_http`.
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    /// PEM certificate chain to serve. Empty: a self-signed certificate is
+    /// generated on first start and kept in the data directory.
+    #[serde(default)]
+    pub tls_cert_file: String,
+    /// PEM private key for `tls_cert_file`.
+    #[serde(default)]
+    pub tls_key_file: String,
+    /// Allow `tls = false` on an address other than loopback.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ApiConfig {
@@ -120,6 +138,10 @@ impl Default for ApiConfig {
         Self {
             bind: "0.0.0.0:8080".into(),
             trusted_proxies: Vec::new(),
+            tls: true,
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
+            allow_insecure_http: false,
         }
     }
 }
@@ -391,6 +413,10 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_RECORDINGS__RETENTION_DAYS` | `recordings.retention_days` |
 /// | `VMS_RECORDINGS__RETENTION_DISK_THRESHOLD_PERCENT` | `recordings.retention_disk_threshold_percent` |
 /// | `VMS_API__BIND`            | `api.bind`                  |
+/// | `VMS_API__TLS`             | `api.tls`                   |
+/// | `VMS_API__TLS_CERT_FILE`   | `api.tls_cert_file`         |
+/// | `VMS_API__TLS_KEY_FILE`    | `api.tls_key_file`          |
+/// | `VMS_API__ALLOW_INSECURE_HTTP` | `api.allow_insecure_http` |
 /// | `VMS_RTSP__BIND`           | `rtsp.bind`                 |
 /// | `VMS_RTSP__PUBLIC_HOST`    | `rtsp.public_host`          |
 /// | `VMS_RTSP__PUBLIC_PORT`    | `rtsp.public_port`          |

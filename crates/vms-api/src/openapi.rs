@@ -45,7 +45,7 @@ pub fn spec() -> Value {
 fn finish(spec: &mut Value) {
     spec["info"]["description"] = format!("{INTRO}\n{}", roles_table()).into();
     spec["info"]["license"] = json!({"name": "Apache-2.0", "identifier": "Apache-2.0"});
-    spec["servers"] = json!([{"url": "http://localhost:8080"}]);
+    spec["servers"] = json!([{"url": "https://localhost:8080"}]);
     spec["security"] = json!([{"bearer": []}, {"apiKey": []}]);
 
     let components = object(&mut spec["components"]);

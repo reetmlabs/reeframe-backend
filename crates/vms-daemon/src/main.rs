@@ -1,3 +1,4 @@
+mod api_tls;
 mod audit_purge;
 mod cli;
 mod config;
@@ -6,6 +7,7 @@ mod coordinator;
 mod enroll;
 mod fd_limit;
 mod identity;
+mod private_file;
 mod proxy;
 mod reconnect;
 mod system_events;
@@ -145,6 +147,9 @@ async fn main() -> anyhow::Result<()> {
             anyhow::anyhow!(e)
         })?;
     apply_log_level(&log_filter_handle, &cfg.log_level);
+
+    // -- API TLS --
+    let api_tls_config = prepare_api_tls(&cfg.api)?;
 
     // -- Activity log --
     // Community keeps a plain history in the database; the Pro build swaps
@@ -747,12 +752,19 @@ async fn main() -> anyhow::Result<()> {
 
     let router = build_router(state);
 
-    tracing::info!(bind = %cfg.api.bind, "Starting HTTP API server");
-
-    let acceptor = TcpListener::new(cfg.api.bind.clone()).bind().await;
-    let server = Server::new(acceptor);
-    let server_handle = server.handle();
-    let server_task = tokio::spawn(server.serve(router));
+    let listener = TcpListener::new(cfg.api.bind.clone());
+    let (server_handle, server_task) = match api_tls_config {
+        Some(config) => {
+            tracing::info!(bind = %cfg.api.bind, "Starting HTTPS API server");
+            let server = Server::new(listener.rustls(config).bind().await);
+            (server.handle(), tokio::spawn(server.serve(router)))
+        }
+        None => {
+            tracing::warn!(bind = %cfg.api.bind, "Starting the API server on plain HTTP (api.tls = false)");
+            let server = Server::new(listener.bind().await);
+            (server.handle(), tokio::spawn(server.serve(router)))
+        }
+    };
 
     let control_shutdown = tokio_util::sync::CancellationToken::new();
     let control_task =
@@ -760,8 +772,9 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("VMS Daemon started, press Ctrl+C or send SIGTERM to stop");
     eprintln!(
-        "Reeframe VMS daemon v{}, listening on {}",
+        "Reeframe VMS daemon v{}, listening on {}://{}",
         env!("CARGO_PKG_VERSION"),
+        if cfg.api.tls { "https" } else { "http" },
         cfg.api.bind
     );
 
@@ -1128,6 +1141,29 @@ impl Drop for OtelGuard {
 
 /// Wait for SIGINT (Ctrl+C) or SIGTERM (systemd / docker stop).
 /// Whichever arrives first triggers a clean shutdown.
+/// The API's TLS config, or `None` for plain HTTP where that is allowed.
+/// Logs the certificate fingerprint clients pin.
+fn prepare_api_tls(api: &config::ApiConfig) -> anyhow::Result<Option<api_tls::FixedConfig>> {
+    if !api.tls {
+        api_tls::check_plain_http(api).map_err(|e| {
+            tracing::error!("{e}");
+            anyhow::anyhow!(e)
+        })?;
+        return Ok(None);
+    }
+    let cert = api_tls::load_or_create(api).inspect_err(|e| {
+        tracing::error!(error = %e, "Cannot load the API TLS certificate");
+    })?;
+    tracing::info!(
+        fingerprint_sha256 = %cert.fingerprint,
+        self_signed = cert.self_signed,
+        "API TLS certificate"
+    );
+    eprintln!("API certificate SHA-256 fingerprint: {}", cert.fingerprint);
+    let config = api_tls::server_config(cert)?;
+    Ok(Some(api_tls::FixedConfig(Arc::new(config))))
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()

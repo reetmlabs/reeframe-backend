@@ -102,6 +102,8 @@ COPY --from=builder /build/target/release/vms-daemon /usr/local/bin/vms-daemon
 COPY LICENSE NOTICE /usr/share/doc/reeframe-backend/
 
 USER reeframe
+# Relative paths (the generated API certificate, the site identity) live in the data volume.
+WORKDIR /var/lib/reeframe
 
 # Default runtime configuration. All values can be overridden through environment
 # variables or a mounted config file at /etc/reeframe/config.toml.
@@ -114,7 +116,7 @@ ENV VMS_DATABASE__URL="sqlite:///var/lib/reeframe/reeframe.db?mode=rwc" \
 # Mount a named volume here so data survives container restarts.
 VOLUME ["/var/lib/reeframe"]
 
-# 8080: REST API. 8554: RTSP restream for live view. 8556/udp: WebRTC media.
+# 8080: REST API (HTTPS). 8554: RTSP restream for live view. 8556/udp: WebRTC media.
 EXPOSE 8080 8554 8556/udp
 
 ENTRYPOINT ["/usr/local/bin/vms-daemon"]
@@ -123,4 +125,4 @@ ENTRYPOINT ["/usr/local/bin/vms-daemon"]
 # is alive and serving traffic.  start_period gives the process time to run
 # migrations and bind the socket before the first check fires.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+    CMD curl -fsk https://localhost:8080/health || curl -fs http://localhost:8080/health || exit 1
