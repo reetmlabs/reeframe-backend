@@ -93,11 +93,12 @@ Keep both keys. The encryption key protects stored camera credentials, and chang
 
 The API serves HTTPS on `:8080` and the RTSP restream listens on `:8554`. Unless you configure a certificate, the backend makes a self-signed one on its first start and logs its SHA-256 fingerprint; `docker compose exec vms vms-daemon fingerprint` prints it again. Compare it with what your client shows before trusting the connection. The examples below use `curl -k`, which skips that check, so only run them on the backend's own machine.
 
-Create the first admin, then log in:
+On a fresh install the backend also prints a one-time setup token, which creating the first admin needs. It is in the `setup-token` file in the data directory until the admin exists. Create the first admin, then log in:
 
 ```bash
+SETUP_TOKEN=$(docker compose exec vms cat setup-token)
 curl -k -X POST https://localhost:8080/auth/setup -H 'content-type: application/json' \
-  -d '{"username":"admin","password":"change-me-please"}'
+  -d '{"username":"admin","password":"change-me-please","setup_token":"'"$SETUP_TOKEN"'"}'
 TOKEN=$(curl -ks -X POST https://localhost:8080/auth/login -H 'content-type: application/json' \
   -d '{"username":"admin","password":"change-me-please"}' | jq -r .access_token)
 ```

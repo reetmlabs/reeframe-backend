@@ -2614,6 +2614,13 @@ components:
       properties:
         password:
           type: string
+        setup_token:
+          description: |-
+            The one-time token the daemon prints on its first start and keeps in
+            `setup-token` in its data directory.
+          type:
+          - string
+          - 'null'
         username:
           type: string
       required:
@@ -4064,7 +4071,7 @@ paths:
               $ref: '#/components/schemas/SetupBody'
         required: true
       responses:
-        '200':
+        '201':
           content:
             application/json:
               schema:
@@ -4083,7 +4090,7 @@ paths:
         '500':
           $ref: '#/components/responses/Internal'
       security: []
-      summary: Creates the first admin user. Returns `409` once any user exists.
+      summary: Creates the first admin user. Returns `409` once any user exists, whatever the token; otherwise `401` without a setup token and `403` with a wrong one.
   /cameras:
     get:
       description: Needs `cameras.read` (Admin, Auditor, Operator, Viewer).

@@ -120,7 +120,7 @@ GLib.MainLoop().run()
 #   MODE=rec:  idle, recording only
 # Usage: BIN=target/release/vms-daemon MODE=live ./bench.sh 4
 set -u
-BIN=${BIN:?path to vms-daemon}
+BIN=$(realpath "${BIN:?path to vms-daemon}")
 MODE=${MODE:-live}
 N=${1:?camera count}
 WINDOW=${WINDOW:-30}                   # seconds each sample averages over
@@ -143,13 +143,14 @@ for i in $(seq 1 "$N"); do
   gst-discoverer-1.0 -t 8 "rtsp://$CAMS/high$i" | grep -q "video #" || { echo "camera $i not serving"; exit 1; }
 done
 
-VMS_ENCRYPTION_KEY=$(openssl rand -base64 32) \
+(cd "$DIR" && VMS_ENCRYPTION_KEY=$(openssl rand -base64 32) \
 VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32) \
 VMS_DATABASE__URL="sqlite://$DIR/bench.db?mode=rwc" \
 VMS_MEDIA__RECORDING_DIR="$DIR/rec" \
 VMS_API__BIND=127.0.0.1:28080 \
+VMS_API__TLS=false \
 VMS_RTSP__BIND=127.0.0.1:28554 \
-RUST_LOG=warn "$BIN" > "$DIR/daemon.log" 2>&1 &
+RUST_LOG=warn exec "$BIN") > "$DIR/daemon.log" 2>&1 &
 DAEMON_PID=$!
 until curl -sf "$API/health" > /dev/null; do sleep 0.5; done
 sleep 5
@@ -169,7 +170,8 @@ each() { for id in "${IDS[@]}"; do api "$1" "${2//ID/$id}" ${3:+"$3"} > /dev/nul
 
 sample "idle"
 
-curl -sf -X POST "$API/auth/setup" -H 'content-type: application/json' -d '{"username":"bench","password":"benchbench"}' > /dev/null
+curl -sf -X POST "$API/auth/setup" -H 'content-type: application/json' \
+  -d '{"username":"bench","password":"benchbench","setup_token":"'"$(cat "$DIR/setup-token")"'"}' > /dev/null
 TOKEN=$(curl -sf -X POST "$API/auth/login" -H 'content-type: application/json' \
   -d '{"username":"bench","password":"benchbench"}' | jq -r .access_token)
 IDS=()

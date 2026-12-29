@@ -73,7 +73,7 @@ Generate each with `openssl rand -base64 32`.
 | `webrtc.max_sessions` | `16` | Most WebRTC sessions the Coordinator may open at once. Sessions run on reeflow's WebRTC server, and only on an enrolled backend. Their site tokens are checked against `auth.jwks_url`, or the enrolled Coordinator URL plus `/.well-known/jwks.json` when it is unset. |
 | `webrtc.udp_bind` | `0.0.0.0:8556` | UDP address for the media of every WebRTC session. Sessions pick cameras over their `ctl` DataChannel; open this port to clients. |
 | `webrtc.announce_ip` | unset | Address offered to clients for `webrtc.udp_bind`. When unset and the bind address is unspecified, the primary LAN address is used. |
-| `data_dir` | `.` | Directory for files the backend makes itself: the generated API certificate and key (`tls/`). Relative to the working directory, which is `/var/lib/reeframe` for the Debian package and the Docker image. Set it (`VMS_DATA_DIR`) to run the backend as a normal user from elsewhere. |
+| `data_dir` | `.` | Directory for files the backend makes itself: the generated API certificate and key (`tls/`) and the first-run `setup-token`. Relative to the working directory, which is `/var/lib/reeframe` for the Debian package and the Docker image. Set it (`VMS_DATA_DIR`) to run the backend as a normal user from elsewhere. |
 | `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. Changes apply on restart. |
 
 Setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or the traces or logs variant) turns on OpenTelemetry export. Prometheus metrics are always available at `/metrics`.

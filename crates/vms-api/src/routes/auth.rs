@@ -1,8 +1,9 @@
 //! Local authentication: first-run admin setup and username/password login.
 //!
 //! `POST /auth/setup` is the only unauthenticated write endpoint in the API,
-//! because there is no admin to authenticate as yet. It refuses to run once
-//! any user exists.
+//! because there is no admin to authenticate as yet. It needs the one-time
+//! setup token the daemon shows on the console, and refuses to run once any
+//! user exists.
 
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use vms_db::{
 
 use crate::{
     error::{parse_body, ApiError},
-    reply::NoContent,
+    reply::{Created, NoContent},
     state::AppState,
 };
 
@@ -75,6 +76,10 @@ pub struct AuthResponse {
 pub struct SetupBody {
     pub username: String,
     pub password: String,
+    /// The one-time token the daemon prints on its first start and keeps in
+    /// `setup-token` in its data directory.
+    #[serde(default)]
+    pub setup_token: Option<String>,
 }
 
 #[derive(Deserialize, salvo::oapi::ToSchema)]
@@ -97,13 +102,18 @@ pub struct AccessTokenResponse {
 
 /// POST /auth/setup
 ///
-/// Creates the first admin user. Returns `409` once any user exists.
+/// Creates the first admin user. Returns `409` once any user exists, whatever
+/// the token; otherwise `401` without a setup token and `403` with a wrong one.
 #[endpoint(request_body = SetupBody)]
-pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResponse>, ApiError> {
+pub async fn setup(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Created<AuthResponse>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: SetupBody = parse_body(req).await?;
 
-    if state.user_repo.count().await? > 0 {
+    let setup_token = state.setup_token.lock().await;
+    let already_done = || async {
         record_auth(
             state,
             req,
@@ -114,7 +124,36 @@ pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
             "setup has already been completed",
         )
         .await;
-        return Err(ApiError::conflict("setup has already been completed"));
+        ApiError::conflict("setup has already been completed")
+    };
+    if state.user_repo.count().await? > 0 {
+        return Err(already_done().await);
+    }
+    let token_error = match body.setup_token.as_deref().filter(|t| !t.is_empty()) {
+        None => Some((
+            "missing setup token",
+            ApiError::unauthorized(
+                "setup_token is required; the daemon prints it on first start and keeps it in the setup-token file in its data directory",
+            ),
+        )),
+        Some(token) if !setup_token.matches(token) => Some((
+            "wrong setup token",
+            ApiError::forbidden("setup_token is wrong"),
+        )),
+        Some(_) => None,
+    };
+    if let Some((reason, error)) = token_error {
+        record_auth(
+            state,
+            req,
+            "auth.setup",
+            &body.username,
+            None,
+            AuditOutcome::Denied,
+            reason,
+        )
+        .await;
+        return Err(error);
     }
     if body.password.len() < MIN_PASSWORD_LEN {
         return Err(ApiError::bad_request(format!(
@@ -122,14 +161,18 @@ pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
         )));
     }
 
-    let user = state
+    let Some(user) = state
         .user_repo
-        .create(CreateUser {
-            username: body.username,
+        .create_first(CreateUser {
+            username: body.username.clone(),
             password: body.password,
             role: UserRole::Admin,
         })
-        .await?;
+        .await?
+    else {
+        return Err(already_done().await);
+    };
+    setup_token.consume();
 
     record_auth(
         state,
@@ -141,7 +184,7 @@ pub async fn setup(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
         "",
     )
     .await;
-    issue_tokens(state, user)
+    issue_tokens(state, user).map(|Json(reply)| Created(reply))
 }
 
 /// POST /auth/login
