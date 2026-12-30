@@ -35,8 +35,10 @@ use tracing_subscriber::{
     Layer, Registry,
 };
 use vms_api::{
-    auth::LocalJwtAuthProvider, coordinator_auth::CoordinatorJwksAuthProvider,
-    routes::build_router, state::AppState,
+    auth::LocalJwtAuthProvider,
+    coordinator_auth::{self, CoordinatorJwksAuthProvider},
+    routes::build_router,
+    state::AppState,
 };
 use vms_db::{
     ApiKeyRepo, AuditRepo, CameraRepo, ContactListRepo, ContactRepo, Crypto,
@@ -261,6 +263,12 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Users whose access the Coordinator revoked. Every verifier of
+    // Coordinator-issued tokens checks it; the control channel fills it.
+    let revocations = Arc::new(coordinator_auth::AccessRevocations::new(
+        reeframe_protocol::ACCESS_REVOCATION_TTL,
+    ));
+
     // Local auth stays active in every `mode`. Trusting Coordinator tokens
     // is added on top, and the BE works without any `jwks_url`.
     let coordinator_auth_provider = if cfg.auth.mode == "oidc" {
@@ -278,12 +286,15 @@ async fn main() -> anyhow::Result<()> {
         })?;
         let client =
             coordinator::http_client(coordinator_roots.clone(), coordinator::JWKS_TIMEOUT)?;
-        let provider = Arc::new(CoordinatorJwksAuthProvider::new(
-            jwks_url.clone(),
-            client,
-            std::time::Duration::from_secs(cfg.auth.jwks_refresh_interval_secs),
-            be_id,
-        ));
+        let provider = Arc::new(
+            CoordinatorJwksAuthProvider::new(
+                jwks_url.clone(),
+                client,
+                std::time::Duration::from_secs(cfg.auth.jwks_refresh_interval_secs),
+                be_id,
+            )
+            .with_revocations(revocations.clone()),
+        );
         // The Coordinator may start after this server, so its keys load in
         // the background instead of holding up startup.
         tokio::spawn({
@@ -334,6 +345,12 @@ async fn main() -> anyhow::Result<()> {
     // vms-engine. `chunk_event_tx` carries recording-chunk lifecycle events;
     // `vms-media` has no DB access, so a consumer task turns them into
     // `RecordingRepo` calls.
+    let restream_networks = Arc::new(
+        vms_core::net::Networks::parse(&cfg.rtsp.allowed_networks).map_err(|e| {
+            tracing::error!(error = %e, "Invalid rtsp.allowed_networks");
+            anyhow::anyhow!("rtsp.allowed_networks: {e}")
+        })?,
+    );
     let trusted_proxies = Arc::new(
         vms_core::net::TrustedProxies::parse(&cfg.api.trusted_proxies).map_err(|e| {
             tracing::error!(error = %e, "Invalid api.trusted_proxies");
@@ -341,6 +358,12 @@ async fn main() -> anyhow::Result<()> {
         })?,
     );
     tracing::info!(bind = %cfg.rtsp.bind, "Starting RTSP restream server");
+    if cfg.rtsp.allow_digest_rfc2069 {
+        tracing::warn!(
+            "rtsp.allow_digest_rfc2069 is on: restream viewers whose Digest login sends no qop \
+             (RFC 2069) are taken, and their requests can be replayed"
+        );
+    }
     let (media_event_tx, mut media_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chunk_event_tx, mut chunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (pipeline_live_tx, mut pipeline_live_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -357,6 +380,8 @@ async fn main() -> anyhow::Result<()> {
                 reeflow_worker_threads: cfg.media.reeflow_worker_threads,
                 restream_credentials: Some(restream_credentials),
                 trusted_proxies: trusted_proxies.clone(),
+                restream_networks,
+                restream_digest_rfc2069: cfg.rtsp.allow_digest_rfc2069,
                 restream_tls,
                 ..Default::default()
             },
@@ -372,31 +397,73 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Media manager and RTSP restream server ready");
 
     // -- WebRTC sessions --
-    // Started with the control channel, which carries their signaling, on
-    // reeflow's WebRTC server.
+    // reeflow's WebRTC server always runs, for `/live/sessions` on the API.
+    // With a Coordinator, its sessions' signaling also comes over the
+    // control channel.
+    let session_roles = Arc::new(vms_media::SessionRoles::default());
+    let live = live_sessions(
+        &media_manager,
+        &cfg.webrtc,
+        audit_sink.clone(),
+        session_roles.clone(),
+    )
+    .await?;
+    tracing::info!(
+        max_sessions = cfg.webrtc.max_sessions,
+        "WebRTC sessions enabled"
+    );
+    // On the Coordinator's `access_revoked`, the user's older site tokens are
+    // refused and the sessions opened with them close.
+    let on_access_revoked: control::OnAccessRevoked = {
+        let (revocations, live, roles) = (revocations.clone(), live.clone(), session_roles.clone());
+        Arc::new(move |user, revoked_at| {
+            revocations.revoke(user, revoked_at);
+            let (live, roles) = (live.clone(), roles.clone());
+            tokio::spawn(async move {
+                vms_webrtc::close_revoked_sessions(&live, &roles, user, revoked_at).await;
+            });
+        })
+    };
     let webrtc_shutdown = tokio_util::sync::CancellationToken::new();
     let (control_client, webrtc_task) = match (control_client, &identity) {
         (Some(client), Some(identity)) => {
             let verifier: Arc<dyn vms_core::AuthProvider> = match &coordinator_auth_provider {
                 Some(provider) => provider.clone(),
-                None => site_token_verifier(identity, &cfg.auth, coordinator_roots)?,
+                None => site_token_verifier(
+                    identity,
+                    &cfg.auth,
+                    coordinator_roots,
+                    revocations.clone(),
+                )?,
             };
             let (to_sessions, inbound) = tokio::sync::mpsc::unbounded_channel();
             let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();
-            let live = live_sessions(&media_manager, &cfg.webrtc, audit_sink.clone()).await?;
-            let manager = vms_webrtc::SessionManager::new(verifier, outbound, live);
-            tracing::info!(
-                max_sessions = cfg.webrtc.max_sessions,
-                "WebRTC sessions enabled"
+            let manager = vms_webrtc::SessionManager::new(
+                verifier,
+                outbound,
+                live.clone(),
+                session_roles.clone(),
             );
             let task = tokio::spawn(manager.run(inbound, webrtc_shutdown.clone()));
-            let client = client.with_sessions(control::SessionLink {
-                to_sessions,
-                from_sessions,
-            });
+            let client = client
+                .with_sessions(control::SessionLink {
+                    to_sessions,
+                    from_sessions,
+                })
+                .on_access_revoked(on_access_revoked);
             (Some(client), Some(task))
         }
-        (client, _) => (client, None),
+        (client, _) => {
+            // Nobody reports ended sessions to a Coordinator; drain them.
+            if let Some(mut ended) = live.ended() {
+                tokio::spawn(async move {
+                    while let Some((session_id, reason)) = ended.recv().await {
+                        tracing::info!(session_id, reason, "WebRTC session ended");
+                    }
+                });
+            }
+            (client.map(|c| c.on_access_revoked(on_access_revoked)), None)
+        }
     };
 
     // -- Recording-chunk indexing bridge --
@@ -481,6 +548,15 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+
+    // -- Camera certificates --
+    // rtsps:// cameras that didn't answer when saved are pinned on their
+    // first successful handshake.
+    tokio::spawn(vms_engine::camera_tls::run(
+        camera_repo.clone(),
+        media_manager.clone(),
+        std::time::Duration::from_secs(60),
+    ));
 
     // -- Stream facts --
     // Stores each stream's codec and size as it opens, so the API has them
@@ -681,6 +757,7 @@ async fn main() -> anyhow::Result<()> {
     // referenced by an enabled automation pipeline. A camera recording
     // because an operator clicked "start" has no such reference, so it
     // needs its own pass over `desired_recording`.
+    vms_engine::live_offer::sync_all(&camera_repo, &media_manager).await;
     {
         let wanted: Vec<_> = camera_repo
             .list()
@@ -816,6 +893,8 @@ async fn main() -> anyhow::Result<()> {
         auth_provider,
         coordinator_auth_provider,
         media_manager: media_manager.clone(),
+        live_sessions: live.clone(),
+        session_roles,
         ring_buffer_manager,
         event_bus,
         pipeline_registry,
@@ -866,6 +945,9 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(task) = webrtc_task {
         task.await.ok();
+    }
+    for session_id in live.answered() {
+        live.close(&session_id).await;
     }
     if let Some(task) = control_task {
         task.await.ok();
@@ -987,6 +1069,7 @@ async fn live_sessions(
     media: &MediaManager,
     cfg: &config::WebRtcConfig,
     audit: Arc<dyn vms_core::AuditSink>,
+    access: Arc<vms_media::SessionRoles>,
 ) -> anyhow::Result<vms_webrtc::Reeflow> {
     let live = vms_media::LiveConfig {
         bind: cfg.udp_bind.parse()?,
@@ -995,13 +1078,7 @@ async fn live_sessions(
         ..vms_media::LiveConfig::default()
     };
     let sessions = media
-        .start_live_sessions(
-            live,
-            vms_media::LiveHosts {
-                access: Arc::new(vms_media::AnySession),
-                audit,
-            },
-        )
+        .start_live_sessions(live, vms_media::LiveHosts { access, audit })
         .await?;
     Ok(Arc::new(sessions))
 }
@@ -1014,6 +1091,7 @@ fn site_token_verifier(
     identity: &identity::SiteIdentity,
     auth: &config::AuthConfig,
     roots: rustls::RootCertStore,
+    revocations: Arc<coordinator_auth::AccessRevocations>,
 ) -> anyhow::Result<Arc<CoordinatorJwksAuthProvider>> {
     let jwks_url = auth.jwks_url.clone().unwrap_or_else(|| {
         format!(
@@ -1021,12 +1099,15 @@ fn site_token_verifier(
             identity.coordinator_url.trim_end_matches('/')
         )
     });
-    let provider = Arc::new(CoordinatorJwksAuthProvider::new(
-        jwks_url.clone(),
-        coordinator::http_client(roots, coordinator::JWKS_TIMEOUT)?,
-        std::time::Duration::from_secs(auth.jwks_refresh_interval_secs),
-        identity.be_id,
-    ));
+    let provider = Arc::new(
+        CoordinatorJwksAuthProvider::new(
+            jwks_url.clone(),
+            coordinator::http_client(roots, coordinator::JWKS_TIMEOUT)?,
+            std::time::Duration::from_secs(auth.jwks_refresh_interval_secs),
+            identity.be_id,
+        )
+        .with_revocations(revocations),
+    );
     tokio::spawn({
         let provider = provider.clone();
         async move { provider.load_with_retry().await }

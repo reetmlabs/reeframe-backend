@@ -83,6 +83,9 @@ pub enum Permission {
     /// Moving PTZ cameras.
     #[serde(rename = "ptz.control")]
     PtzControl,
+    /// Talk-back to cameras in WebRTC sessions.
+    #[serde(rename = "talk")]
+    Talk,
 }
 
 use Permission::*;
@@ -110,6 +113,7 @@ const OPERATOR: &[Permission] = &[
     ContactsRead,
     HealthRead,
     PtzControl,
+    Talk,
 ];
 
 const AUDITOR: &[Permission] = &[
@@ -154,6 +158,7 @@ const ADMIN: &[Permission] = &[
     AuditRead,
     HealthRead,
     PtzControl,
+    Talk,
 ];
 
 impl Role {
@@ -219,6 +224,7 @@ impl Permission {
             AuditRead => "audit.read",
             HealthRead => "health.read",
             PtzControl => "ptz.control",
+            Talk => "talk",
         }
     }
 }
@@ -380,6 +386,7 @@ mod tests {
             RecordingsExport,
             EventsAcknowledge,
             PtzControl,
+            Talk,
         ] {
             assert!(!a.can(p), "auditor has {p:?}");
         }
@@ -396,6 +403,7 @@ mod tests {
             PipelinesRun,
             HealthRead,
             PtzControl,
+            Talk,
         ] {
             assert!(o.can(p), "operator lacks {p:?}");
         }

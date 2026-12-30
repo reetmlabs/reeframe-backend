@@ -1909,6 +1909,7 @@ components:
       - audit.read
       - health.read
       - ptz.control
+      - talk
       type: string
     Pipeline:
       properties:
@@ -2208,6 +2209,14 @@ components:
             `true` when a camera already had this stream open and it answered,
             so the camera got no extra session.
           type: boolean
+        tls_fingerprint:
+          description: |-
+            For `rtsps://`: the SHA-256 of the camera's certificate the probe
+            accepted, the given `#fingerprint=` or the one it presented now.
+            Saving the camera pins the same one.
+          type:
+          - string
+          - 'null'
         width:
           format: uint32
           minimum: 0
@@ -3911,11 +3920,12 @@ info:
     | audit.read | yes | yes | no | no |
     | health.read | yes | yes | yes | no |
     | ptz.control | yes | no | yes | no |
+    | talk | yes | no | yes | no |
   license:
     identifier: Apache-2.0
     name: Apache-2.0
   title: Reeframe backend API
-  version: 0.4.0
+  version: 0.4.1
 openapi: 3.1.0
 paths:
   /audit/actions:
@@ -4217,7 +4227,27 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Internal'
-      summary: 'Ends every session of the caller: refresh tokens issued until now stop working. Access tokens run out on their own within minutes. The audit middleware records the sign-out.'
+      summary: 'Signs out this device: the refresh token of the sign-in the access token belongs to stops working and that sign-in''s live sessions close. Other devices stay signed in. A token from before 0.4.1, which names no sign-in, signs out everywhere instead. Access tokens run out on their own within minutes. The audit middleware records the sign-out.'
+  /auth/logout/all:
+    post:
+      description: Any signed-in user.
+      operationId: logoutAll
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: 'Signs out everywhere: every refresh token of the caller issued until now stops working and all their live sessions close, on every device. Access tokens run out on their own within minutes. The audit middleware records the sign-out.'
   /auth/me:
     get:
       description: Any signed-in user.
@@ -5990,6 +6020,77 @@ paths:
           description: 'Not ready: `{"status": "unavailable", "reason": "..."}`'
       security: []
       summary: The daemon applies pending migrations at startup before serving requests, so the pending check mainly catches two daemon versions sharing one database.
+  /live/sessions:
+    post:
+      description: "Needs `live.view` (Admin, Auditor, Operator, Viewer).\n\nAnswers with the server's SDP, ICE candidates included. The session plays\nnothing until the client asks for cameras on its `ctl` DataChannel, as\nbelow. Errors carry a `code`: `invalid_offer` (400, 413, 415) or\n`too_many_sessions` (503).\n\n## Session flow\n\n1. Create a peer connection with the transceivers and DataChannels below, make an offer, set it as the local description and wait for ICE gathering to finish, so the offer carries the client's candidates. There is no endpoint for trickling candidates later.\n2. `POST /live/sessions` with the offer as the body, `Content-Type: application/sdp`, and the usual `Authorization: Bearer <JWT>` or `X-API-Key`.\n3. The reply is `201 Created`, `Content-Type: application/sdp`, with the answer as the body and `Location: /live/sessions/{id}`. Set it as the remote description. The answer carries every server candidate: a host candidate on the UDP port of `webrtc.udp_bind` (default 8556) at `webrtc.announce_ip`, or the server's LAN address. No STUN or TURN servers are used.\n4. When the `ctl` DataChannel opens, send `ping` every second and ask for cameras with `live.start`.\n5. `DELETE` the `Location` path to end the session. A session also ends when ICE doesn't connect within 30 s, or stays disconnected for 30 s. No message on `ctl` announces the end; the peer connection just closes.\n\nThe session is held to the current role of the user who opened it: live view needs `live.view`, playback and recorded stills need `recordings.read`, and talk-back needs `talk` (Admin and Operator by default). It keeps running after the token that opened it expires. The server closes it when the user is disabled or deleted or gets another role or a new password. It also closes when the user signs out on the device that opened it (`POST /auth/logout`), or signs out everywhere (`POST /auth/logout/all`). A token issued before such a change, or by a signed-out device, can't open new sessions, and gets 401. So does a Coordinator site token issued before the Coordinator revoked the user's access. Sessions opened with such a token close when the Coordinator revokes it. The server runs at most `webrtc.max_sessions` sessions (default 16), shared with sessions opened through the Coordinator.\n\n## The offer\n\n- **Video**: 1 to 16 `recvonly` video m-lines. Each mid shows one camera at a time; `live.start` on a mid replaces what it showed. Offer all the mids you'll need up front: a second offer for the same session isn't supported.\n- **Video codecs**: H.264, and H.265 if the client decodes it. Camera video is passed through, never transcoded, so the client receives the camera's own profile (often High) whatever `profile-level-id` it offered. If a camera's stream is H.265 and the offer has no H.265, the server uses the camera's other stream and says so with `reason: \"codec\"`. Keyframe requests (PLI/FIR) are ignored. Negotiate transport-wide congestion control (`transport-cc`): the server judges the link from it, and without it quality only changes when the client asks.\n- **Audio** (optional, one m-line): `recvonly` for camera audio, `sendonly` for talk-back, `sendrecv` for both. Opus, PCMU and PCMA can be offered. Camera audio is passed through, so its codec must be among those offered (cameras sending AAC get `stream_failed`). Talk-back audio goes to the camera unchanged, so send a codec the camera's backchannel takes (PCMU or PCMA for most cameras).\n- **DataChannels**: open them from the client, in-band (not pre-negotiated), ordered and reliable:\n  - `ctl`: required. JSON text messages; binary messages are ignored.\n  - `frames`: needed only for playback and stills. Binary messages of up to 65,536 bytes.\n- **ICE and DTLS**: the server is a full ICE agent. Offer `a=setup:actpass`; the server answers passive, so the client is the DTLS client (DTLS 1.2). The offer may be at most 64 KiB.\n\n## `ctl` messages\n\nEvery message is one JSON object with `id`, `type` and `v`. `v` is always `1`.\n- `id` is a number or a string of at most 64 bytes, and is echoed in the reply. `playback.index`, `playback.frames` and `still` need an integer `id` from 0 to 4294967295, because it tags their data on `frames`.\n- Messages the server sends on its own have `\"id\": null`.\n- Limits: 16 KiB per message, nesting at most 4 deep, at most 32 messages per second (pings included).\n- `camera` is the camera's id, as `GET /cameras` gives it. A `mid` is one of the offer's video mids.\n- Times are integer microseconds since 1970.\n- Unknown fields are ignored.\n\nRequests:\n\n| type | fields | reply on success |\n|---|---|---|\n| `live.start` | `camera`, `mid`, optional `quality`: `main` or `sub` | `quality.state` once the stream plays |\n| `live.stop` | `mid` | none |\n| `quality.set` | `mid`, `quality`: `main`, `sub` or `auto_floor` | `quality.state` at once |\n| `audio.start` | `camera` | none; the camera's audio plays on the audio m-line |\n| `audio.stop` | | none |\n| `talk.request` | `camera` | `talk.state` |\n| `talk.release` | `camera` | `talk.state` `released` |\n| `ping` | | `pong` |\n| `playback.index` | `camera`, `from`, `to` (at most 24 h apart) | none; the index comes on `frames` |\n| `playback.frames` | `camera`, `from`, `to` | none; the frames come on `frames` |\n| `still` | `camera`, optional `at` (a recorded frame; left out: the picture now), optional `width` and `height` (even, 16 to 3840; default 640x360) | none; a JPEG comes on `frames` |\n| `playback.stop` | `request`: the `id` of a running playback or still | none |\n\nExamples:\n\n```json\n{\"id\":1,\"type\":\"live.start\",\"v\":1,\"camera\":\"6f1c2a90-3b8e-4c2d-9a51-0d7e4b1f2c3a\",\"mid\":\"0\"}\n{\"id\":1,\"type\":\"quality.state\",\"v\":1,\"mid\":\"0\",\"requested\":\"sub\",\"actual\":\"sub\",\"reason\":\"requested\"}\n{\"id\":2,\"type\":\"talk.request\",\"v\":1,\"camera\":\"6f1c2a90-3b8e-4c2d-9a51-0d7e4b1f2c3a\"}\n{\"id\":2,\"type\":\"talk.state\",\"v\":1,\"camera\":\"6f1c2a90-3b8e-4c2d-9a51-0d7e4b1f2c3a\",\"state\":\"granted\",\"holder\":\"0b6a4c1e-7d2f-4e8a-b3c5-9f1d2e3a4b5c\"}\n{\"id\":3,\"type\":\"ping\",\"v\":1}\n{\"id\":3,\"type\":\"pong\",\"v\":1}\n```\n\nReplies and notices:\n\n- `quality.state`: `mid`, `requested` (`main`, `sub` or `auto_floor`), `actual` (`main`, `sub` or `keyframes`), `reason` (`requested`, `congested`, `recovered` or `codec`).\n  - Live starts on the sub stream. A camera without a sub stream starts on main.\n  - Asking for main switches at main's next keyframe, announced by a `quality.state` with `\"id\": null`. A switch with no keyframe within 10 s is cancelled.\n  - `main` and `auto_floor` follow the link: down to sub when it is congested, back up when it recovers. `auto_floor` also goes down to the sub stream's keyframes only when the link is very weak.\n- `talk.state`: `camera`, `state`, and `holder` (the holding session's id) when `granted` or `busy`. The states:\n  - `granted`\n  - `busy`: someone else holds the camera; one talker per camera, RTSP talkers included.\n  - `denied`: the role may not talk.\n  - `unsupported`: no audio m-line to send on, or no matching backchannel codec.\n  - `released`\n  \n  A grant with no talk audio for 60 s is released with a `released` notice.\n- `error`: `code` and `message`. The codes:\n  - `too_large`, `bad_message`, `bad_version`: the request can't be read.\n  - `rate`: over 32 messages a second.\n  - `unknown_mid`, `unknown_camera`\n  - `not_started`: nothing to stop or change.\n  - `no_audio`: no audio m-line to receive on.\n  - `stream_failed`: the camera's stream couldn't be joined; the message says why.\n  - `no_channel`: no `frames` channel.\n  - `duplicate`: the `id` is already running.\n  - `busy`: more than 4 playback or still requests at once.\n  - `denied`: the role may not play recordings.\n  - `bad_range`\n  - `no_recordings`\n  - `unsupported`: the request isn't available.\n- `pong`.\n- `{\"type\":\"unsupported\"}`: the request type is unknown to this server.\n\nWhen a camera's stream stops, the mids showing it stop receiving video; no message says so.\n\n## `frames` messages\n\nBinary, big-endian, at most 65,536 bytes each. Each message starts with an 8-byte header: `kind` (u8), `flags` (u8), two zero bytes, `request` (u32, the request's `id`). The body follows:\n\n| kind | body |\n|---|---|\n| 1 config | `width` u16, `height` u16, codec string length u8, codec string (WebCodecs form, such as `avc1.640028`), then the decoder configuration record (avcC or hvcC) to the end |\n| 2 frame | `time` i64 (presentation, µs since 1970), `duration` u32 (µs), `size` u32 (the whole frame), then this fragment's bytes. Flags: bit 0 keyframe, bit 1 first fragment, bit 2 last fragment. Frame data uses 4-byte length prefixes, not Annex B start codes. |\n| 3 index | 24-byte entries, one per keyframe: `time` i64 (µs), `duration` u32 (µs, the GOP's length), `frames` u32, `bytes` u64. Long indexes continue over several messages. |\n| 4 end | `reason` u8 (0 done, 1 size limit reached, 3 error), `resume` i64 (µs to ask from next after reason 1, -1 otherwise), `frames` u64, `bytes` u64 |\n| 5 image | `time` i64 (µs), `size` u32 (the whole JPEG), then this fragment's bytes. Flags: bit 1 first fragment, bit 2 last fragment. |\n\n- `playback.index` sends index messages, then an end message.\n- `playback.frames` sends a config message before the first frame of each recording file, then frames in decode order from the keyframe at or before `from`, then an end message. One request stops after 64 MiB with reason 1; ask again from `resume`.\n- `still` sends the image, then an end message; on failure only an end message with reason 3.\n- After `playback.stop`, no end message comes: treat the stop as the request's end.\n"
+      operationId: createSession
+      requestBody:
+        content:
+          application/sdp:
+            schema:
+              type: string
+        description: 'The client''s SDP offer: video transceivers to receive, an audio transceiver for talk-back if wanted, and the `ctl` DataChannel.'
+        required: true
+      responses:
+        '201':
+          content:
+            application/sdp:
+              schema:
+                type: string
+          description: The SDP answer, with the server's ICE candidates
+          headers:
+            Location:
+              description: The session's path, `/live/sessions/{id}`; DELETE it to end the session.
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          description: The offer is over 64 KiB (`invalid_offer`)
+        '415':
+          description: The body isn't `application/sdp` (`invalid_offer`)
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          description: The server runs `webrtc.max_sessions` sessions already (`too_many_sessions`)
+      summary: Opens a WebRTC live session (WHEP-style signaling)
+      x-permission: live.view
+  /live/sessions/{id}:
+    delete:
+      description: Needs `live.view` (Admin, Auditor, Operator, Viewer).
+      operationId: deleteSession
+      parameters:
+      - description: The session id from `Location`.
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: No content
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrPro'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+      summary: Ends a session opened with `POST /live/sessions`. Only its owner or an Admin may; anyone else, and a session that has ended, gets 404.
+      x-permission: live.view
   /metrics:
     get:
       operationId: scrape

@@ -163,6 +163,11 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot) -> Result<Json<Us
     if username.as_deref() == Some("") {
         return Err(ApiError::bad_request("username must not be empty"));
     }
+    let revoked_before = state
+        .user_repo
+        .get(id)
+        .await?
+        .and_then(|u| u.tokens_revoked_at);
     let user = state
         .user_repo
         .update(
@@ -175,6 +180,10 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot) -> Result<Json<Us
             },
         )
         .await?;
+    // The update revokes tokens on a new password, role or disable.
+    if user.tokens_revoked_at != revoked_before {
+        crate::routes::live::close_user_sessions(state, id, "account changed").await;
+    }
     Ok(Json(UserDto::from(user)))
 }
 
@@ -187,6 +196,7 @@ pub async fn delete_user(req: &mut Request, depot: &mut Depot) -> Result<NoConte
         return Err(ApiError::conflict("cannot delete your own account"));
     }
     state.user_repo.delete(id).await?;
+    crate::routes::live::close_user_sessions(state, id, "account deleted").await;
     Ok(NoContent)
 }
 

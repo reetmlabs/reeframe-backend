@@ -45,6 +45,11 @@ pub struct AuthClaims {
     pub roles: Vec<String>,
     /// Unix timestamp (seconds since epoch) at which the token expires.
     pub expires_at: i64,
+    /// The sign-in a local token belongs to; signing out ends just that one.
+    /// `None` for API keys, Coordinator tokens and tokens from before 0.4.1.
+    pub sign_in: Option<Uuid>,
+    /// When the token was issued, in Unix seconds. `None` for API keys.
+    pub issued_at: Option<i64>,
 }
 
 // -- Analytics provider --

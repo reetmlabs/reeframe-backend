@@ -5,6 +5,7 @@
 mod quic;
 mod wss;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -135,6 +136,7 @@ pub(crate) struct ControlClient {
     wss: wss::Transport,
     timings: Timings,
     sessions: Option<SessionLink>,
+    on_access_revoked: Option<OnAccessRevoked>,
 }
 
 impl ControlClient {
@@ -151,12 +153,20 @@ impl ControlClient {
             wss: wss::Transport::new(key, wss_target, proxy, roots)?,
             timings,
             sessions: None,
+            on_access_revoked: None,
         })
     }
 
     /// Forwards session messages to and from a session manager.
     pub(crate) fn with_sessions(mut self, link: SessionLink) -> Self {
         self.sessions = Some(link);
+        self
+    }
+
+    /// Calls `handler` with the user and `revoked_at` of each
+    /// `access_revoked` from the Coordinator.
+    pub(crate) fn on_access_revoked(mut self, handler: OnAccessRevoked) -> Self {
+        self.on_access_revoked = Some(handler);
         self
     }
 
@@ -181,7 +191,11 @@ impl ControlClient {
                         peer = %channel.peer(),
                         "Control channel connected"
                     );
-                    session(&mut channel, &self.timings, &shutdown, &mut self.sessions).await
+                    let inbound = Inbound {
+                        sessions: &mut self.sessions,
+                        on_access_revoked: self.on_access_revoked.as_deref(),
+                    };
+                    session(&mut channel, &self.timings, &shutdown, inbound).await
                 }
                 Err(end) => end,
             };
@@ -370,14 +384,27 @@ fn retry_delay(end: &SessionEnd, backoff: &mut Backoff, retry_max: Duration) -> 
     }
 }
 
+/// Handles an `access_revoked`: the user's UUID and `revoked_at`.
+pub(crate) type OnAccessRevoked = Arc<dyn Fn(uuid::Uuid, i64) + Send + Sync>;
+
+/// Where messages from the Coordinator go.
+pub(crate) struct Inbound<'a> {
+    pub sessions: &'a mut Option<SessionLink>,
+    pub on_access_revoked: Option<&'a (dyn Fn(uuid::Uuid, i64) + Send + Sync)>,
+}
+
 /// Runs one open channel: pings, and watches for silence until the channel
 /// ends or `shutdown` is cancelled.
 async fn session(
     channel: &mut Channel,
     timings: &Timings,
     shutdown: &CancellationToken,
-    sessions: &mut Option<SessionLink>,
+    inbound: Inbound<'_>,
 ) -> SessionEnd {
+    let Inbound {
+        sessions,
+        on_access_revoked,
+    } = inbound;
     let mut ping = interval_at(
         Instant::now() + timings.ping_interval,
         timings.ping_interval,
@@ -405,7 +432,11 @@ async fn session(
                 Received::Message(message) => {
                     deadline = Instant::now() + timings.silence_timeout;
                     tracing::trace!(?message, "Control message received");
-                    to_sessions(sessions, message);
+                    if let Message::AccessRevoked { user_id, revoked_at } = &message {
+                        access_revoked(on_access_revoked, user_id, *revoked_at);
+                    } else {
+                        to_sessions(sessions, message);
+                    }
                 }
                 Received::Other => deadline = Instant::now() + timings.silence_timeout,
                 Received::Ended(e) => return channel.end(e).await,
@@ -423,6 +454,24 @@ async fn from_sessions(sessions: &mut Option<SessionLink>) -> Option<Message> {
     match sessions {
         Some(link) => link.from_sessions.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+fn access_revoked(
+    handler: Option<&(dyn Fn(uuid::Uuid, i64) + Send + Sync)>,
+    user_id: &str,
+    revoked_at: i64,
+) {
+    let Ok(user) = user_id.parse() else {
+        tracing::warn!(
+            user_id,
+            "access_revoked for a user ID that is not a UUID, ignored"
+        );
+        return;
+    };
+    tracing::info!(%user, revoked_at, "Coordinator revoked a user's access");
+    if let Some(handler) = handler {
+        handler(user, revoked_at);
     }
 }
 

@@ -69,6 +69,7 @@ Pipelines reload without a restart, and each camera only runs what its enabled p
 - RTSP cameras with main and sub streams, ONVIF discovery, and credentials encrypted at rest (AES-256-GCM)
 - Chunked MP4 recording with retention by age and by disk usage, and daily coverage summaries per camera time zone
 - Built-in RTSP restream for live view, serving the sub stream by default
+- WebRTC live view, playback and talk-back on the LAN: apps open sessions with `POST /live/sessions` and pick cameras over a DataChannel ([docs/openapi.yaml](docs/openapi.yaml) has the protocol)
 - In-memory pre-event buffer for clips that start before the event
 - Optional motion, scene-change and tamper detection on keyframes, or on every frame for faster reaction ([docs/configuration.md](docs/configuration.md#motion-detection-mode)), and optional scrub-preview thumbnails
 - Playback and export over HTTP
@@ -134,7 +135,7 @@ Supported systems: Ubuntu 24.04 natively, and Debian 12 through the Docker image
 ```bash
 sudo install -d -m 0755 /etc/reeframe
 sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32); } > /etc/reeframe/env'
-sudo apt install ./reeframe-backend_0.4.0_ubuntu24.04_amd64.deb
+sudo apt install ./reeframe-backend_0.4.1_ubuntu24.04_amd64.deb
 ```
 
 The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe.service`, creates the `reeframe` user and `/var/lib/reeframe`, starts the service, and keeps an existing `/etc/reeframe/env` as it is. If the secrets are missing it installs anyway, skips the start and says what to set. Then create the first admin with `POST /auth/setup` as shown above.
@@ -145,7 +146,7 @@ Both packages run cameras on the reeflow SDK, which decodes and encodes video wi
 
 H.264 encoding (`transcode`, and `watermark` and `merge_clips` when available) runs on the GPU when one has an H.264 encoder: VA-API through the host's libva driver (such as `intel-media-va-driver` or `mesa-va-drivers`), then NVENC with NVIDIA's driver 530.41 or newer. Otherwise it uses Cisco's OpenH264, which Reeframe never ships: the `.deb` downloads it from Cisco while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256. Run that script again any time; without a GPU encoder or OpenH264, `watermark` and `merge_clips` write AV1. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
-A Docker image on GHCR is published from 0.4.0 on, once it is built against an FFmpeg without GPL libraries. Until then, run the backend in Docker by building it from source with `docker compose up -d --build` as in [Quick start](#quick-start).
+From 0.4.1 on, each release publishes a Docker image on GHCR for amd64: `docker pull ghcr.io/reetmlabs/reeframe-backend:0.4.1` (or `:latest`). It is the image `docker compose up -d --build` builds in [Quick start](#quick-start), with the same environment, volumes and ports.
 
 ## Building from source
 
@@ -189,7 +190,7 @@ Every endpoint checks the role and answers `403` when it isn't allowed. The acti
 
 ## Security
 
-The defaults assume a trusted local network. The API is plain HTTP. The RTSP restream on port 8554 needs the site's restream credentials and refuses viewers from outside the local network. To use Reeframe from outside your network, put the API behind a TLS reverse proxy or a VPN, and keep port 8554 local. [SECURITY.md](SECURITY.md) has the full list and explains how to report a vulnerability.
+The API is served over HTTPS. Without a configured certificate, the daemon makes a self-signed one on first start and prints its SHA-256 fingerprint for clients to pin. Plain HTTP is only allowed on a loopback address, for a reverse proxy on the same machine. The RTSP restream on port 8554 needs the site's restream credentials and serves RTSPS with the API certificate on new installs. It only takes viewers from `rtsp.allowed_networks`: by default private, loopback, link-local and Tailscale (100.64.0.0/10) addresses. To use Reeframe from outside your network, use a VPN such as Tailscale, or put the API behind a TLS reverse proxy and keep port 8554 local. [SECURITY.md](SECURITY.md) has the full list and explains how to report a vulnerability.
 
 ## Architecture
 
@@ -207,7 +208,7 @@ The defaults assume a trusted local network. The API is plain HTTP. The RTSP res
 
 ## Platforms
 
-Linux on amd64 and arm64, as a `.deb` package or a plain binary, or in Docker built from source (a published image follows in 0.4.0). Windows support is in progress.
+Linux on amd64, as a `.deb` package, a plain binary or the published Docker image. arm64 follows once the reeflow SDK has an arm64 build. Windows support is in progress.
 
 ## Status
 

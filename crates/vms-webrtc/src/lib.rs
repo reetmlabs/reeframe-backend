@@ -6,11 +6,13 @@
 //! `session_offer`; the [`SessionManager`] answers with `session_answer`,
 //! passes on trickled candidates and closes the session on `session_close`.
 //! Sessions do not depend on the control connection, so a reconnect leaves
-//! them running.
+//! them running. The same server also runs the sessions the API opens; only
+//! the Coordinator's own are reported to it.
 
 mod reeflow;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use reeframe_protocol::{session_error, IceServer, Message};
 use tokio::sync::mpsc;
@@ -33,6 +35,10 @@ struct Inner {
     /// is up.
     outbound: mpsc::UnboundedSender<Message>,
     live: Reeflow,
+    /// Who opened each session, which its talk and playback are held to.
+    roles: Arc<vms_media::SessionRoles>,
+    /// The Coordinator's sessions, offered or answered.
+    mine: Mutex<HashSet<String>>,
 }
 
 impl SessionManager {
@@ -40,12 +46,15 @@ impl SessionManager {
         verifier: Arc<dyn AuthProvider>,
         outbound: mpsc::UnboundedSender<Message>,
         live: Reeflow,
+        roles: Arc<vms_media::SessionRoles>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 verifier,
                 outbound,
                 live,
+                roles,
+                mine: Mutex::default(),
             }),
         }
     }
@@ -70,7 +79,8 @@ impl SessionManager {
                 Some(end) = recv_ended(&mut ended) => self.ended(end),
             }
         }
-        for id in self.inner.live.answered() {
+        let mine: Vec<String> = self.inner.mine.lock().unwrap().drain().collect();
+        for id in mine {
             self.inner.live.close(&id).await;
         }
         tracing::info!("WebRTC sessions stopped");
@@ -121,6 +131,16 @@ impl SessionManager {
                 );
             }
         };
+        self.inner.mine.lock().unwrap().insert(session_id.clone());
+        self.inner.roles.insert(
+            &session_id,
+            vms_media::SessionOwner {
+                user_id: claims.user_id,
+                roles: claims.roles.clone(),
+                sign_in: claims.sign_in,
+                issued_at: claims.issued_at,
+            },
+        );
         let viewer = vms_media::Viewer {
             user_id: Some(claims.user_id),
             name: claims.username,
@@ -145,11 +165,18 @@ impl SessionManager {
                     .send(Message::SessionAnswer { session_id, sdp });
             }
             vms_media::Offered::Refused(code, message) => {
+                self.inner.mine.lock().unwrap().remove(&session_id);
+                self.inner.roles.remove(&session_id);
                 tracing::warn!(session_id, code, message, "Refusing a WebRTC session");
                 self.send_error(session_id, &code, message);
             }
-            vms_media::Offered::Gone(why) if why.is_empty() => {}
+            vms_media::Offered::Gone(why) if why.is_empty() => {
+                self.inner.mine.lock().unwrap().remove(&session_id);
+                self.inner.roles.remove(&session_id);
+            }
             vms_media::Offered::Gone(why) => {
+                self.inner.mine.lock().unwrap().remove(&session_id);
+                self.inner.roles.remove(&session_id);
                 tracing::warn!(session_id, why, "WebRTC session setup failed");
                 self.send_close(session_id, format!("setup failed: {why}"));
             }
@@ -157,6 +184,10 @@ impl SessionManager {
     }
 
     fn close(&self, session_id: String, reason: String) {
+        if !self.inner.mine.lock().unwrap().remove(&session_id) {
+            return;
+        }
+        self.inner.roles.remove(&session_id);
         let live = self.inner.live.clone();
         tokio::spawn(async move {
             if live.close(&session_id).await {
@@ -169,10 +200,14 @@ impl SessionManager {
         });
     }
 
-    /// A session the reeflow server ended, for `session_close`.
+    /// A session the reeflow server ended, for `session_close` when it is
+    /// the Coordinator's.
     fn ended(&self, (session_id, reason): (String, String)) {
         tracing::info!(session_id, reason, "WebRTC session ended");
-        self.send_close(session_id, reason);
+        if self.inner.mine.lock().unwrap().remove(&session_id) {
+            self.inner.roles.remove(&session_id);
+            self.send_close(session_id, reason);
+        }
     }
 
     fn send_error(&self, session_id: String, code: &str, message: impl Into<String>) {
@@ -201,11 +236,36 @@ async fn recv_ended(
     }
 }
 
+/// Close reason of the sessions [`close_revoked_sessions`] ends.
+pub const ACCESS_REVOKED: &str = "access revoked";
+
+/// Closes the sessions of `user_id` opened with a token issued at or before
+/// `revoked_at`, after the Coordinator revoked the user's access. Coordinator
+/// sessions are reported to it with `session_close`. Returns how many closed.
+pub async fn close_revoked_sessions(
+    live: &vms_media::LiveSessions,
+    roles: &vms_media::SessionRoles,
+    user_id: uuid::Uuid,
+    revoked_at: i64,
+) -> usize {
+    let mut closed = 0;
+    for session_id in roles.sessions_revoked_by(user_id, revoked_at) {
+        if live.revoke(&session_id, ACCESS_REVOKED).await {
+            tracing::info!(session_id, user_id = %user_id, reason = ACCESS_REVOKED, "Closed a live session");
+            closed += 1;
+        }
+    }
+    closed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
     use vms_core::{AuthClaims, VmsError};
+
+    /// `iat` of the token "valid".
+    const TOKEN_IAT: i64 = 1_000;
 
     /// Accepts only the token "valid".
     struct FixedToken;
@@ -221,6 +281,8 @@ mod tests {
                 username: "test".into(),
                 roles: vec!["viewer".into()],
                 expires_at: i64::MAX,
+                sign_in: None,
+                issued_at: Some(TOKEN_IAT),
             })
         }
 
@@ -259,7 +321,12 @@ mod tests {
                 .await
                 .unwrap();
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
-        let manager = SessionManager::new(Arc::new(FixedToken), outbound, Arc::new(engine));
+        let manager = SessionManager::new(
+            Arc::new(FixedToken),
+            outbound,
+            Arc::new(engine),
+            Arc::default(),
+        );
         (manager, outbound_rx)
     }
 
@@ -344,6 +411,108 @@ mod tests {
             Message::SessionClose { session_id, .. } => assert_eq!(session_id, "s1"),
             other => panic!("expected session_close, got {other:?}"),
         }
+        shutdown.cancel();
+        run.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_opened_on_the_api_are_neither_reported_nor_closed_by_the_coordinator() {
+        let (manager, mut outbound) = reeflow_manager(Duration::from_secs(1)).await;
+        let live = manager.inner.live.clone();
+        let (_inbound_tx, inbound) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(manager.clone().run(inbound, shutdown.clone()));
+
+        let answered = live
+            .offer("api-1", client_offer().await, Vec::new(), None)
+            .await;
+        assert!(matches!(answered, vms_media::Offered::Answer(_)));
+        manager.handle(Message::SessionClose {
+            session_id: "api-1".into(),
+            reason: "not the Coordinator's".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(live.answered(), ["api-1"]);
+        // The session ends without ICE; nothing goes to the Coordinator.
+        let sent = tokio::time::timeout(Duration::from_secs(3), outbound.recv()).await;
+        assert!(sent.is_err(), "sent {sent:?}");
+        assert!(live.answered().is_empty());
+        shutdown.cancel();
+        run.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_coordinator_session_is_closed_toward_the_coordinator() {
+        let (manager, mut outbound) = reeflow_manager(Duration::from_secs(30)).await;
+        let (live, roles) = (manager.inner.live.clone(), manager.inner.roles.clone());
+        let (_inbound_tx, inbound) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(manager.clone().run(inbound, shutdown.clone()));
+
+        manager.handle(offer("s1", &client_offer().await, "valid"));
+        assert!(matches!(
+            next(&mut outbound).await,
+            Message::SessionAnswer { .. }
+        ));
+        assert_eq!(roles.sessions_of(uuid::Uuid::nil()), ["s1"]);
+        assert_eq!(roles.owner("s1").unwrap().roles, ["viewer"]);
+
+        assert!(live.revoke("s1", "account deleted").await);
+        match next(&mut outbound).await {
+            Message::SessionClose { session_id, reason } => {
+                assert_eq!(
+                    (session_id.as_str(), reason.as_str()),
+                    ("s1", "account deleted")
+                );
+            }
+            other => panic!("expected session_close, got {other:?}"),
+        }
+        assert_eq!(roles.owner("s1"), None);
+        assert!(!live.revoke("s1", "again").await);
+        shutdown.cancel();
+        run.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn access_revoked_closes_sessions_from_tokens_issued_until_then() {
+        let (manager, mut outbound) = reeflow_manager(Duration::from_secs(30)).await;
+        let (live, roles) = (manager.inner.live.clone(), manager.inner.roles.clone());
+        let (_inbound_tx, inbound) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(manager.clone().run(inbound, shutdown.clone()));
+
+        manager.handle(offer("s1", &client_offer().await, "valid"));
+        assert!(matches!(
+            next(&mut outbound).await,
+            Message::SessionAnswer { .. }
+        ));
+        let user = uuid::Uuid::nil();
+
+        // A revocation older than the token leaves the session alone.
+        assert_eq!(
+            close_revoked_sessions(&live, &roles, user, TOKEN_IAT - 1).await,
+            0
+        );
+        assert_eq!(
+            close_revoked_sessions(&live, &roles, uuid::Uuid::new_v4(), TOKEN_IAT).await,
+            0
+        );
+        assert_eq!(live.answered(), ["s1"]);
+
+        assert_eq!(
+            close_revoked_sessions(&live, &roles, user, TOKEN_IAT).await,
+            1
+        );
+        match next(&mut outbound).await {
+            Message::SessionClose { session_id, reason } => {
+                assert_eq!(
+                    (session_id.as_str(), reason.as_str()),
+                    ("s1", ACCESS_REVOKED)
+                );
+            }
+            other => panic!("expected session_close, got {other:?}"),
+        }
+        assert_eq!(roles.owner("s1"), None);
         shutdown.cancel();
         run.await.unwrap();
     }

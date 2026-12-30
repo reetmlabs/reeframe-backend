@@ -1,7 +1,7 @@
 //! What WebRTC sessions on reeflow may do besides live, and what they may
-//! read. Sessions are only checked by their site token today, so every
-//! session may play and talk; [`SessionAccess`] is where a per-session
-//! capability plugs in.
+//! read. Every session is held to the role of the user who opened it, from
+//! the API sign-in or the Coordinator's site token, through
+//! [`SessionRoles`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,10 +12,103 @@ use reeflow::{PlayEvent, PlayEventKind, PlayKind, TalkEvent, TalkEventKind, Who,
 use uuid::Uuid;
 use vms_core::{AuditEntry, AuditOutcome, AuditSink};
 
-/// Decides what a session may do, by the Coordinator's session id.
+/// Decides what a session may do, by its session id.
 pub trait SessionAccess: Send + Sync {
     fn may_play(&self, session_id: Option<&str>, camera: &str) -> bool;
     fn may_talk(&self, session_id: Option<&str>, camera: &str) -> bool;
+    /// The session ended or was closed.
+    fn left(&self, _session_id: &str) {}
+}
+
+/// Who opened a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOwner {
+    pub user_id: Uuid,
+    pub roles: Vec<String>,
+    /// The sign-in whose token opened it, for local tokens.
+    pub sign_in: Option<Uuid>,
+    /// When the token that opened it was issued, in Unix seconds.
+    pub issued_at: Option<i64>,
+}
+
+/// The sessions by session id, held to their owner's role: playback needs
+/// `recordings.read` and talk-back `talk`. A session not listed may do both;
+/// the WebRTC hosts list every session before offering it.
+#[derive(Default)]
+pub struct SessionRoles {
+    by_session: Mutex<HashMap<String, SessionOwner>>,
+}
+
+impl SessionRoles {
+    pub fn insert(&self, session_id: &str, owner: SessionOwner) {
+        self.by_session
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), owner);
+    }
+
+    pub fn owner(&self, session_id: &str) -> Option<SessionOwner> {
+        self.by_session.lock().unwrap().get(session_id).cloned()
+    }
+
+    /// The sessions `user_id` opened.
+    pub fn sessions_of(&self, user_id: Uuid) -> Vec<String> {
+        self.by_session
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| o.user_id == user_id)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The sessions opened with tokens of `sign_in`.
+    pub fn sessions_of_sign_in(&self, sign_in: Uuid) -> Vec<String> {
+        self.by_session
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| o.sign_in == Some(sign_in))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The sessions of `user_id` opened with a token issued at or before
+    /// `revoked_at`, or with a token of unknown age.
+    pub fn sessions_revoked_by(&self, user_id: Uuid, revoked_at: i64) -> Vec<String> {
+        self.by_session
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| o.user_id == user_id && o.issued_at.is_none_or(|i| i <= revoked_at))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn remove(&self, session_id: &str) {
+        self.by_session.lock().unwrap().remove(session_id);
+    }
+
+    fn may(&self, session_id: Option<&str>, permission: vms_core::rbac::Permission) -> bool {
+        match session_id.and_then(|s| self.owner(s)) {
+            Some(owner) => vms_core::rbac::roles_can(&owner.roles, permission),
+            None => true,
+        }
+    }
+}
+
+impl SessionAccess for SessionRoles {
+    fn may_play(&self, session_id: Option<&str>, _: &str) -> bool {
+        self.may(session_id, vms_core::rbac::Permission::RecordingsRead)
+    }
+
+    fn may_talk(&self, session_id: Option<&str>, _: &str) -> bool {
+        self.may(session_id, vms_core::rbac::Permission::Talk)
+    }
+
+    fn left(&self, session_id: &str) {
+        self.remove(session_id);
+    }
 }
 
 /// Lets every session play and talk: the site token was checked when the
@@ -319,6 +412,55 @@ fn unix_us(t: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revocation_covers_the_users_sessions_from_tokens_issued_until_then() {
+        let roles = SessionRoles::default();
+        let user = Uuid::new_v4();
+        let owner = |user_id, issued_at| SessionOwner {
+            user_id,
+            roles: vec!["viewer".into()],
+            sign_in: None,
+            issued_at,
+        };
+        roles.insert("older", owner(user, Some(99)));
+        roles.insert("tie", owner(user, Some(100)));
+        roles.insert("newer", owner(user, Some(101)));
+        roles.insert("api-key", owner(user, None));
+        roles.insert("other-user", owner(Uuid::new_v4(), Some(50)));
+
+        let mut revoked = roles.sessions_revoked_by(user, 100);
+        revoked.sort();
+        assert_eq!(revoked, ["api-key", "older", "tie"]);
+    }
+
+    #[test]
+    fn sessions_follow_their_owners_role_and_unlisted_ones_pass() {
+        let roles = SessionRoles::default();
+        let device = Uuid::new_v4();
+        let owner = |role: &str| SessionOwner {
+            user_id: Uuid::nil(),
+            roles: vec![role.into()],
+            sign_in: (role == "viewer").then_some(device),
+            issued_at: None,
+        };
+        roles.insert("viewer", owner("viewer"));
+        roles.insert("operator", owner("operator"));
+        assert!(roles.may_play(Some("viewer"), "cam"));
+        assert!(!roles.may_talk(Some("viewer"), "cam"));
+        roles.insert("auditor", owner("auditor"));
+        assert!(!roles.may_talk(Some("auditor"), "cam"));
+        assert!(roles.may_talk(Some("operator"), "cam"));
+        assert!(roles.may_talk(Some("coordinator-session"), "cam"));
+        assert!(roles.may_talk(None, "cam"));
+        roles.insert("unknown", owner("nobody"));
+        assert!(!roles.may_play(Some("unknown"), "cam"));
+        assert_eq!(roles.sessions_of(Uuid::nil()).len(), 4);
+        assert!(roles.sessions_of(Uuid::new_v4()).is_empty());
+        assert_eq!(roles.sessions_of_sign_in(device), vec!["viewer".to_owned()]);
+        roles.left("viewer");
+        assert_eq!(roles.owner("viewer"), None);
+    }
 
     #[test]
     fn the_catalog_gives_the_chunks_of_the_range_and_the_one_running_into_it() {

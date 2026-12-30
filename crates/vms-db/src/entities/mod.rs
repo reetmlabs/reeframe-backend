@@ -17,6 +17,7 @@ pub mod pipeline_source_ref;
 pub mod pipeline_trigger;
 pub mod profile_site_assignment;
 pub mod recording;
+pub mod revoked_sign_in;
 pub mod run_node_result;
 pub mod setting;
 pub mod source;

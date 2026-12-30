@@ -54,6 +54,14 @@ async fn exercise(db: &DatabaseConnection) {
         users.get_by_username("admin").await.unwrap().unwrap().id,
         admin.id
     );
+    let sign_in = Uuid::new_v4();
+    let until = (Utc::now() + Duration::days(30)).fixed_offset();
+    users
+        .revoke_sign_in(sign_in, admin.id, until)
+        .await
+        .unwrap();
+    assert!(users.is_sign_in_revoked(sign_in).await.unwrap());
+    assert!(!users.is_sign_in_revoked(Uuid::new_v4()).await.unwrap());
 
     let cameras = CameraRepo::new(db.clone(), Crypto::from_key([7u8; 32]));
     let cam = cameras

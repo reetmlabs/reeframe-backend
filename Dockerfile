@@ -47,7 +47,7 @@ FROM chef AS builder
 # reeflow-sys checks the archive's signature and SHA256SUMS before it links
 # it, and the binary finds the libraries at run time in
 # /usr/lib/reeframe/reeflow. The version is the one fetch-sdk.sh pins.
-ARG REEFLOW_SDK_VERSION=0.5.2
+ARG REEFLOW_SDK_VERSION=0.6.1
 COPY --from=sdk /sdk /sdk
 ENV REEFLOW_SDK_ARCHIVE=/sdk/reeflow-sdk-${REEFLOW_SDK_VERSION}-x86_64-unknown-linux-gnu.tar.xz \
     REEFRAME_REEFLOW_RPATH=/usr/lib/reeframe/reeflow
@@ -63,7 +63,7 @@ COPY . .
 RUN cargo build --release --locked --bin vms-daemon
 
 # ── Stage 5: runtime ──────────────────────────────────────────────────────────
-# Ubuntu 24.04, since the reeflow SDK 0.5.2 libraries need glibc 2.38 and
+# Ubuntu 24.04, since the reeflow SDK 0.6.1 libraries need glibc 2.38 and
 # Debian 12 has 2.36. The binary is built on Debian 12 and runs on either.
 FROM ubuntu:24.04 AS runtime
 

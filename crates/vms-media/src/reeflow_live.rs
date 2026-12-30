@@ -12,7 +12,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use vms_core::VmsError;
 
-use crate::reeflow_access::{ChunkCatalog, LiveHosts, TalkGate, Viewer, Viewers};
+use crate::reeflow_access::{
+    AnySession, ChunkCatalog, LiveHosts, SessionAccess, TalkGate, Viewer, Viewers,
+};
 use crate::reeflow_media::ReeflowMedia;
 use crate::restream::{primary_ip, StreamQuality};
 
@@ -71,7 +73,10 @@ pub struct LiveSessions {
     server: Arc<WebRtc>,
     ids: Arc<Mutex<HashSet<String>>>,
     viewers: Arc<Viewers>,
+    access: Arc<dyn SessionAccess>,
     ended: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
+    /// Feeds `ended`, for sessions the backend revokes.
+    revoked: mpsc::UnboundedSender<(String, String)>,
 }
 
 impl LiveSessions {
@@ -84,8 +89,14 @@ impl LiveSessions {
             ice_timeout,
             ..WebRtcConfig::default()
         };
-        Self::start(engine, config, WebRtcHosts::default(), Viewers::unlogged())
-            .map_err(std::io::Error::other)
+        Self::start(
+            engine,
+            config,
+            WebRtcHosts::default(),
+            Viewers::unlogged(),
+            Arc::new(AnySession),
+        )
+        .map_err(std::io::Error::other)
     }
 
     fn start(
@@ -93,12 +104,15 @@ impl LiveSessions {
         config: WebRtcConfig,
         mut hosts: WebRtcHosts,
         viewers: Arc<Viewers>,
+        access: Arc<dyn SessionAccess>,
     ) -> Result<Self, reeflow::Error> {
         let ids: Arc<Mutex<HashSet<String>>> = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let (known, gone) = (ids.clone(), viewers.clone());
+        let revoked = tx.clone();
+        let (known, gone, access_gone) = (ids.clone(), viewers.clone(), access.clone());
         hosts.ended = Some(Box::new(move |session: &str, reason: &str| {
             gone.left(session);
+            access_gone.left(session);
             if known.lock().unwrap().remove(session) {
                 let _ = tx.send((session.to_owned(), reason.to_owned()));
             }
@@ -108,7 +122,9 @@ impl LiveSessions {
             server: Arc::new(server),
             ids,
             viewers,
+            access,
             ended: Mutex::new(Some(rx)),
+            revoked,
         })
     }
 
@@ -165,10 +181,24 @@ impl LiveSessions {
     pub async fn close(&self, session_id: &str) -> bool {
         let known = self.ids.lock().unwrap().remove(session_id);
         self.viewers.left(session_id);
+        self.access.left(session_id);
         if let Err(e) = self.server.close(session_id) {
             tracing::debug!(session_id, error = %e, "Session close failed");
         }
         known
+    }
+
+    /// Closes an answered session the backend no longer allows, and reports
+    /// it with `reason` like a session the server ended; false if it wasn't
+    /// answered here.
+    pub async fn revoke(&self, session_id: &str, reason: &str) -> bool {
+        if !self.close(session_id).await {
+            return false;
+        }
+        let _ = self
+            .revoked
+            .send((session_id.to_owned(), reason.to_owned()));
+        true
     }
 
     /// Sessions on the server, including those being set up.
@@ -208,6 +238,7 @@ pub(crate) async fn start(
     };
     let resolver = Arc::downgrade(media);
     let viewers = Viewers::new(hosts.audit);
+    let access = hosts.access.clone();
     let (play, talk) = (
         hosts.access.clone(),
         Arc::new(TalkGate::new(hosts.access, viewers.clone())),
@@ -229,12 +260,13 @@ pub(crate) async fn start(
         ended: None,
         live_event: None,
     };
-    let live = LiveSessions::start(media.engine(), webrtc, callbacks, viewers).map_err(|e| {
-        VmsError::Media(format!(
-            "cannot bind the WebRTC server to {}: {e}",
-            config.bind
-        ))
-    })?;
+    let live =
+        LiveSessions::start(media.engine(), webrtc, callbacks, viewers, access).map_err(|e| {
+            VmsError::Media(format!(
+                "cannot bind the WebRTC server to {}: {e}",
+                config.bind
+            ))
+        })?;
     let port = live.server.port().unwrap_or(0);
     tracing::info!(bind = %config.bind, port, announce = ?announce, "reeflow WebRTC server listening");
     tokio::spawn(sweep(Arc::downgrade(media), Arc::downgrade(&live.server)));
@@ -317,8 +349,14 @@ mod tests {
             announce: Some("10.9.8.7:40000".into()),
             ..WebRtcConfig::default()
         };
-        let live = LiveSessions::start(engine, config, WebRtcHosts::default(), Viewers::unlogged())
-            .unwrap();
+        let live = LiveSessions::start(
+            engine,
+            config,
+            WebRtcHosts::default(),
+            Viewers::unlogged(),
+            Arc::new(AnySession),
+        )
+        .unwrap();
         let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new(), None).await else {
             panic!("the offer was not answered");
         };

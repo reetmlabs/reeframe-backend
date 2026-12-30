@@ -1,3 +1,0 @@
-### What's new
-
-- PTZ cameras can be moved over ONVIF. `POST /cameras/{id}/ptz` takes `{"mode": "continuous", "pan", "tilt", "zoom", "timeout_ms"?}` (speeds from -1 to 1), `{"mode": "stop"}` and `{"mode": "preset", "preset_id" or "preset_token"}`. `GET /cameras/{id}/ptz/presets` lists the camera's presets, and `POST /cameras/{id}/ptz/presets` with `{name?, preset_token?}` saves the current position as one. All three need `ptz.control`. The daemon reaches the camera at `extra_config.onvif_url`, or `http://<camera host>/onvif/device_service` when that is unset, with the camera's username and password. `absolute` and `relative` moves still answer 501. Saving a preset is audited as `ptz.preset_save`.

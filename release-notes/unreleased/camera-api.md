@@ -1,6 +1,0 @@
-### What's new
-
-- Cameras report the codec and picture size of each stream. `GET /cameras` and `GET /cameras/{id}` carry `streams.main` and `streams.sub` with `codec`, `width`, `height` and `seen_at`, filled in the first time each stream delivers video and updated when it changes; `null` until then.
-- `POST /cameras/probe` with `{rtsp_url, username?, password?}` connects to a camera URL, reads the codec and size of its first keyframe and disconnects, without saving anything. A URL a running camera already has open answers from that stream, so cameras with a session limit aren't asked for another. Failures carry a `code`: `connect_failed`, `auth_failed`, `no_video`, `unsupported_codec` or `timeout`. Needs `cameras.write`.
-- Cameras can be put in groups: `groups` (a list of names) on create, update and in every camera, and `GET /cameras?group=<name>` lists one group. Names are trimmed and case sensitive.
-- Camera events get a picture. When an event is recorded while the camera's main stream is open, the daemon saves a JPEG of the next keyframe; `GET /events/{id}/snapshot` serves it, or the timeline thumbnail within 5 s of the event when there is none. Events carry `has_snapshot`. Pictures are kept as long as the camera's recordings (age-based retention) and deleted with the camera. They live in `<recording_dir>/snapshots/`.

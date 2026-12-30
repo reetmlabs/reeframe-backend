@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reeflow::{Engine, Feed, HoldState, Recording, RtspConfig, RtspServer, Stream, Tap, TapItem};
+use reeflow::{
+    Engine, Feed, HoldState, Recording, RtspConfig, RtspServer, RtspTls, Stream, Tap, TapItem,
+};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use vms_core::VmsError;
@@ -157,6 +159,9 @@ pub(crate) struct ReeflowSettings {
     /// Digest credentials RTSP viewers need; none asked when `None`.
     pub credentials: Option<crate::RestreamCredentials>,
     pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
+    pub restream_networks: std::sync::Arc<vms_core::net::Networks>,
+    /// Also take Digest viewers that send no `qop` (RFC 2069).
+    pub digest_rfc2069: bool,
     pub tls: Option<crate::RestreamTls>,
 }
 
@@ -224,13 +229,26 @@ impl ReeflowMedia {
             engine,
             RtspConfig {
                 bind: settings.rtsp_bind.clone(),
+                // The SDK's default is its own self-signed certificate; the
+                // restream serves the API's, or plain RTSP when told to.
+                tls: match &settings.tls {
+                    Some(t) => RtspTls::Pem {
+                        cert: t.cert_pem.clone(),
+                        key: t.key_pem.clone(),
+                    },
+                    None => RtspTls::Plain,
+                },
                 ..RtspConfig::default()
             },
             crate::reeflow_restream::hosts(
-                settings.credentials.clone(),
+                crate::reeflow_restream::Viewers {
+                    credentials: settings.credentials.clone(),
+                    digest_rfc2069: settings.digest_rfc2069,
+                    proxies: settings.trusted_proxies.clone(),
+                    networks: settings.restream_networks.clone(),
+                    allow_outside: settings.tls.as_ref().is_some_and(|t| t.allow_outside),
+                },
                 served.clone(),
-                settings.trusted_proxies.clone(),
-                settings.tls.as_ref().is_some_and(|t| t.allow_outside),
             ),
         )
         .map_err(|e| {
@@ -240,9 +258,21 @@ impl ReeflowMedia {
             ))
         })?;
         bind.set_port(rtsp.port().map_err(|e| VmsError::Media(e.to_string()))?);
+        if let Some(t) = &settings.tls {
+            let served = rtsp
+                .fingerprint()
+                .map_err(|e| VmsError::Media(e.to_string()))?;
+            if !served.eq_ignore_ascii_case(&t.fingerprint_sha256) {
+                return Err(VmsError::Media(format!(
+                    "the RTSPS restream serves certificate {served}, not the API's {}",
+                    t.fingerprint_sha256
+                )));
+            }
+        }
         tracing::info!(
             bind = %bind,
             digest = settings.credentials.is_some(),
+            rtsps = settings.tls.is_some(),
             "reeflow RTSP restream server listening for LAN viewers"
         );
         Ok(Self {
@@ -268,6 +298,10 @@ impl ReeflowMedia {
             served,
             statuses: Arc::default(),
         })
+    }
+
+    pub(crate) fn rtsp_addr(&self) -> SocketAddr {
+        self.rtsp_addr
     }
 
     pub(crate) fn engine(&self) -> &'static Engine {
@@ -874,6 +908,14 @@ impl ReeflowMedia {
         ))
     }
 
+    /// Forgets the camera's URLs unless one of its streams is open.
+    pub(crate) fn forget_urls(&self, camera_id: Uuid) {
+        let open = self.open.lock().unwrap();
+        if !open.keys().any(|(id, _)| *id == camera_id) {
+            self.urls.lock().unwrap().remove(&camera_id);
+        }
+    }
+
     /// Remembers the camera's URLs. An open stream whose URL changed
     /// reconnects to the new one at once; a sub stream the camera no longer
     /// has closes.
@@ -910,6 +952,15 @@ impl ReeflowMedia {
         if let Some(o) = sub_closed {
             self.close(camera_id, StreamQuality::Sub, o).await;
         }
+    }
+
+    /// The main URL kept for the camera, open or not.
+    pub(crate) fn known_main_url(&self, camera_id: Uuid) -> Option<String> {
+        self.urls
+            .lock()
+            .unwrap()
+            .get(&camera_id)
+            .map(|(main, _)| main.clone())
     }
 
     pub(crate) fn main_url(&self, camera_id: Uuid) -> Option<String> {

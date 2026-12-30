@@ -51,6 +51,51 @@ fn canonical(ip: IpAddr) -> IpAddr {
     ip.to_canonical()
 }
 
+/// The networks the restream takes viewers from by default: private IPv4,
+/// loopback, link-local, shared address space (100.64.0.0/10, used by
+/// Tailscale and carrier-grade NAT) and IPv6 unique local.
+pub const DEFAULT_RESTREAM_NETWORKS: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// A list of addresses and CIDR networks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Networks(Vec<Net>);
+
+impl Networks {
+    /// Parses addresses and CIDR networks; the error names the first bad
+    /// entry.
+    pub fn parse<S: AsRef<str>>(entries: &[S]) -> Result<Self, String> {
+        entries
+            .iter()
+            .map(|e| {
+                Net::parse(e.as_ref()).ok_or_else(|| {
+                    format!("{:?}: expected an IP address or a CIDR network", e.as_ref())
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    /// [`DEFAULT_RESTREAM_NETWORKS`].
+    pub fn restream_default() -> Self {
+        Self::parse(DEFAULT_RESTREAM_NETWORKS).expect("the defaults parse")
+    }
+
+    /// Whether `ip` is in one of the networks; IPv4-mapped IPv6 counts as IPv4.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.0.iter().any(|n| n.contains(ip))
+    }
+}
+
 /// The reverse proxies whose forwarding headers are believed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedProxies(Vec<Net>);
@@ -151,6 +196,37 @@ fn parse_host(s: &str) -> Option<IpAddr> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_restream_default_networks_are_local_and_tailscale() {
+        let n = Networks::restream_default();
+        for inside in [
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.20",
+            "127.0.0.1",
+            "169.254.3.4",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "fd7a:115c:a1e0::5",
+            "fe80::2",
+            "::ffff:192.168.1.5",
+        ] {
+            assert!(n.contains(inside.parse().unwrap()), "{inside}");
+        }
+        for outside in [
+            "8.8.8.8",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2001:db8::1",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(!n.contains(outside.parse().unwrap()), "{outside}");
+        }
+        assert!(Networks::parse(&["10.0.0.0/33"]).is_err());
+        assert!(!Networks::default().contains("127.0.0.1".parse().unwrap()));
+    }
+
     use super::*;
 
     fn ip(s: &str) -> IpAddr {

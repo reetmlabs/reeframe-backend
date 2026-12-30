@@ -9,12 +9,12 @@
 #   fetch-sdk.sh [DIR] [--sources]
 set -euo pipefail
 
-VERSION=0.5.2
+VERSION=0.6.1
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="reeflow-sdk-$VERSION-$TARGET.tar.xz"
-SHA256=562a26425352b366c8667f5fed5ad993b6e3b001639d4bc23c5d4e02d9eedea5
+SHA256=7b3009b841e67556eab818327841b8e34fd215e09d789b1b6847804595fd313c
 SOURCES="ffmpeg-sources-$VERSION.tar.xz"
-SOURCES_SHA256=150bfab576de5580f2eb8583dba232d159d67460e5c94c0786158005f5bfffb8
+SOURCES_SHA256=f9c7ec20f63a4e403bb71bfd755ab27b1ef9fa03bc81fdefcb8863d593ba0a8b
 RELEASE="https://github.com/reetmlabs/reeframe-reeflow-sdk/releases/download/v$VERSION"
 
 dir="$(cd "$(dirname "$0")/../.." && pwd)/.reeflow-sdk"
@@ -38,6 +38,8 @@ fetch() { # FILE HASH
 }
 
 fetch "$ARCHIVE" "$SHA256"
+# Sums kept from another SDK version are fetched again.
+grep -qs "^$SHA256  $ARCHIVE\$" SHA256SUMS || rm -f SHA256SUMS SHA256SUMS.minisig
 for f in SHA256SUMS SHA256SUMS.minisig; do
     [ -f "$f" ] || { curl -fsSL --retry 3 -o "$f.part" "$RELEASE/$f" && mv "$f.part" "$f"; }
 done

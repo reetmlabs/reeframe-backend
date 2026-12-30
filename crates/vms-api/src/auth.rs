@@ -35,6 +35,10 @@ struct Claims {
     /// from one issued just before it.
     iat_ms: i64,
     exp: i64,
+    /// The sign-in the token belongs to, shared by its access and refresh
+    /// tokens. Tokens issued before 0.4.1 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sid: Option<Uuid>,
 }
 
 /// The audience of tokens this backend issues for itself.
@@ -58,12 +62,30 @@ impl LocalJwtAuthProvider {
         }
     }
 
-    pub fn issue_access_token(&self, user: &user::Model) -> Result<String, VmsError> {
-        self.encode_for(user, TokenType::Access, self.access_ttl_secs)
+    /// How long an access token lasts.
+    pub fn access_ttl_secs(&self) -> i64 {
+        self.access_ttl_secs
     }
 
-    pub fn issue_refresh_token(&self, user: &user::Model) -> Result<String, VmsError> {
-        self.encode_for(user, TokenType::Refresh, self.refresh_ttl_secs)
+    /// How long a refresh token lasts.
+    pub fn refresh_ttl_secs(&self) -> i64 {
+        self.refresh_ttl_secs
+    }
+
+    pub fn issue_access_token(
+        &self,
+        user: &user::Model,
+        sign_in: Option<Uuid>,
+    ) -> Result<String, VmsError> {
+        self.encode_for(user, TokenType::Access, self.access_ttl_secs, sign_in)
+    }
+
+    pub fn issue_refresh_token(
+        &self,
+        user: &user::Model,
+        sign_in: Option<Uuid>,
+    ) -> Result<String, VmsError> {
+        self.encode_for(user, TokenType::Refresh, self.refresh_ttl_secs, sign_in)
     }
 
     /// Verify a refresh token specifically, rejecting an access token
@@ -85,6 +107,7 @@ impl LocalJwtAuthProvider {
         user: &user::Model,
         token_type: TokenType,
         ttl_secs: i64,
+        sid: Option<Uuid>,
     ) -> Result<String, VmsError> {
         let now = Utc::now();
         let claims = Claims {
@@ -96,6 +119,7 @@ impl LocalJwtAuthProvider {
             iat: now.timestamp(),
             iat_ms: now.timestamp_millis(),
             exp: now.timestamp() + ttl_secs,
+            sid,
         };
         encode(
             &Header::new(Algorithm::HS256),
@@ -124,6 +148,8 @@ fn claims_to_auth_claims(claims: Claims) -> AuthClaims {
         username: claims.username,
         roles: vec![claims.role.as_str().to_string()],
         expires_at: claims.exp,
+        sign_in: claims.sid,
+        issued_at: Some(claims.iat),
     }
 }
 
@@ -168,7 +194,7 @@ mod tests {
         let provider = LocalJwtAuthProvider::new("test-secret", 900, 2_592_000);
         let user = test_user();
 
-        let token = provider.issue_access_token(&user).unwrap();
+        let token = provider.issue_access_token(&user, None).unwrap();
         let claims = provider.verify_token(&token).await.unwrap();
 
         assert_eq!(claims.user_id, user.id);
@@ -181,7 +207,7 @@ mod tests {
         let provider = LocalJwtAuthProvider::new("test-secret", 900, 2_592_000);
         let user = test_user();
 
-        let refresh = provider.issue_refresh_token(&user).unwrap();
+        let refresh = provider.issue_refresh_token(&user, None).unwrap();
         let result = provider.verify_token(&refresh).await;
 
         assert!(result.is_err());
@@ -192,7 +218,7 @@ mod tests {
         let provider = LocalJwtAuthProvider::new("test-secret", 900, 2_592_000);
         let user = test_user();
 
-        let access = provider.issue_access_token(&user).unwrap();
+        let access = provider.issue_access_token(&user, None).unwrap();
         let result = provider.verify_refresh_token(&access);
 
         assert!(result.is_err());
@@ -202,7 +228,7 @@ mod tests {
     async fn token_signed_with_a_different_secret_is_rejected() {
         let issuer = LocalJwtAuthProvider::new("secret-a", 900, 2_592_000);
         let verifier = LocalJwtAuthProvider::new("secret-b", 900, 2_592_000);
-        let token = issuer.issue_access_token(&test_user()).unwrap();
+        let token = issuer.issue_access_token(&test_user(), None).unwrap();
 
         assert!(verifier.verify_token(&token).await.is_err());
     }
@@ -241,12 +267,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_tokens_of_a_sign_in_carry_its_id() {
+        let provider = LocalJwtAuthProvider::new("test-secret", 900, 2_592_000);
+        let user = test_user();
+        let sign_in = Some(Uuid::new_v4());
+        let access = provider.issue_access_token(&user, sign_in).unwrap();
+        let refresh = provider.issue_refresh_token(&user, sign_in).unwrap();
+        assert_eq!(
+            provider.verify_token(&access).await.unwrap().sign_in,
+            sign_in
+        );
+        assert_eq!(
+            provider.verify_refresh_token(&refresh).unwrap().0.sign_in,
+            sign_in
+        );
+        let older = provider.issue_access_token(&user, None).unwrap();
+        assert_eq!(provider.verify_token(&older).await.unwrap().sign_in, None);
+    }
+
+    #[tokio::test]
     async fn expired_access_token_is_rejected() {
         // `jsonwebtoken`'s default `Validation` allows a 60s leeway on `exp`,
         // so the TTL must be well past that to test expiry rather than the
         // leeway window.
         let provider = LocalJwtAuthProvider::new("test-secret", -120, 2_592_000);
-        let token = provider.issue_access_token(&test_user()).unwrap();
+        let token = provider.issue_access_token(&test_user(), None).unwrap();
 
         assert!(provider.verify_token(&token).await.is_err());
     }

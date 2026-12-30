@@ -187,12 +187,39 @@ pub struct ProbeCameraDto {
     /// `true` when a camera already had this stream open and it answered,
     /// so the camera got no extra session.
     pub shared: bool,
+    /// For `rtsps://`: the SHA-256 of the camera's certificate the probe
+    /// accepted, the given `#fingerprint=` or the one it presented now.
+    /// Saving the camera pins the same one.
+    pub tls_fingerprint: Option<String>,
 }
 
 /// How long a probe waits for the first keyframe.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 // -- Internal helpers --
+
+/// How long saving a camera waits for its TLS handshake when pinning.
+const PIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// `url` with the camera's certificate pinned when it is `rtsps://` with no
+/// pin yet and the camera answers now. A camera that doesn't answer is
+/// pinned later, on its first successful connect.
+async fn pin_on_first_use(url: String) -> String {
+    use vms_media::camera_tls::{fetch_fingerprint, pin_of, with_pin, Pin};
+    if pin_of(&url) != Pin::Unpinned {
+        return url;
+    }
+    match fetch_fingerprint(&url, PIN_TIMEOUT).await {
+        Ok(fp) => {
+            tracing::info!(host = ?vms_core::rtsp_url::host(&url), fingerprint = %fp, "Pinned the camera's TLS certificate");
+            with_pin(&url, &fp)
+        }
+        Err(e) => {
+            tracing::info!(host = ?vms_core::rtsp_url::host(&url), error = %e, "Camera certificate not pinned yet");
+            url
+        }
+    }
+}
 
 use vms_core::rtsp_url::with_credentials as build_rtsp_url;
 
@@ -281,12 +308,17 @@ pub async fn create_camera(
 ) -> Result<Created<CameraDto>, ApiError> {
     let state = depot.obtain::<AppState>().expect("AppState not in depot");
     let body: CreateCameraBody = parse_body(req).await?;
+    let rtsp_url = pin_on_first_use(body.rtsp_url).await;
+    let sub_rtsp_url = match body.sub_rtsp_url {
+        Some(u) => Some(pin_on_first_use(u).await),
+        None => None,
+    };
 
     let input = CreateCamera {
         name: body.name,
         description: body.description,
-        rtsp_url: body.rtsp_url,
-        sub_rtsp_url: body.sub_rtsp_url,
+        rtsp_url,
+        sub_rtsp_url,
         manufacturer: body.manufacturer,
         model: body.model,
         username: body.username,
@@ -307,6 +339,7 @@ pub async fn create_camera(
     };
 
     let camera = state.camera_repo.create(input).await?;
+    vms_engine::live_offer::sync(&state.camera_repo, &state.media_manager, camera.id).await;
     state
         .media_manager
         .set_motion_detection_mode(camera.id, media_motion_mode(camera.motion_detection_mode))
@@ -352,6 +385,23 @@ pub async fn probe_camera(
             "rtsp_url must start with rtsp:// or rtsps://",
         ));
     }
+    // An unpinned rtsps:// camera is read with the certificate it presents
+    // now, which the reply names so the app can show it.
+    let pinned;
+    let url = match vms_media::camera_tls::pin_of(url) {
+        vms_media::camera_tls::Pin::Unpinned => {
+            let fp = vms_media::camera_tls::fetch_fingerprint(url, PIN_TIMEOUT)
+                .await
+                .map_err(|e| ApiError::with_code(StatusCode::BAD_GATEWAY, "connect_failed", e))?;
+            pinned = vms_media::camera_tls::with_pin(url, &fp);
+            pinned.as_str()
+        }
+        _ => url,
+    };
+    let tls_fingerprint = match vms_media::camera_tls::pin_of(url) {
+        vms_media::camera_tls::Pin::Pinned(fp) => Some(fp),
+        _ => None,
+    };
     let full = build_rtsp_url(url, body.username.as_deref(), body.password.as_deref());
     // Engine messages may quote the URL; keep the password out of the reply.
     let scrub = |msg: String| match body.password.as_deref().filter(|p| !p.is_empty()) {
@@ -364,6 +414,7 @@ pub async fn probe_camera(
             width: r.width,
             height: r.height,
             shared: r.shared,
+            tls_fingerprint,
         })),
         Err(ProbeError::Connect(m)) => Err(ApiError::with_code(
             StatusCode::BAD_GATEWAY,
@@ -432,16 +483,25 @@ pub async fn update_camera(
             check_password_follows_host(&existing, &body)?;
         }
     }
-    let urls_changed = body.rtsp_url.is_some()
-        || body.sub_rtsp_url.is_some()
+    let rtsp_url = match body.rtsp_url {
+        Some(u) => Some(pin_on_first_use(u).await),
+        None => None,
+    };
+    let sub_rtsp_url = match body.sub_rtsp_url {
+        Some(u) => Some(pin_on_first_use(u).await),
+        None => None,
+    };
+    let urls_changed = rtsp_url.is_some()
+        || sub_rtsp_url.is_some()
         || body.username.is_some()
         || body.password.is_some();
+    let offer_changed = urls_changed || body.enabled.is_some();
 
     let input = UpdateCamera {
         name: body.name,
         description: body.description.map(Some),
-        rtsp_url: body.rtsp_url,
-        sub_rtsp_url: body.sub_rtsp_url.map(Some),
+        rtsp_url,
+        sub_rtsp_url: sub_rtsp_url.map(Some),
         manufacturer: body.manufacturer.map(Some),
         model: body.model.map(Some),
         username: body.username.map(Some),
@@ -469,6 +529,9 @@ pub async fn update_camera(
                 .set_stream_urls(id, &rtsp_url, sub_rtsp_url.as_deref())
                 .await;
         }
+    }
+    if offer_changed {
+        vms_engine::live_offer::sync(&state.camera_repo, &state.media_manager, id).await;
     }
     if body.motion_detection_mode.is_some() {
         state
@@ -513,6 +576,7 @@ pub async fn delete_camera(req: &mut Request, depot: &mut Depot) -> Result<NoCon
     }
 
     state.camera_repo.delete(id).await?;
+    state.media_manager.withdraw_camera(id);
     // Its events went with the row, so their pictures go too.
     let dir = state.media_recording_dir.clone();
     let _ = tokio::task::spawn_blocking(move || vms_media::event_snapshot::remove_camera(&dir, id))

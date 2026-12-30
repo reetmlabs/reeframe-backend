@@ -46,8 +46,12 @@ pub struct MediaConfig {
     /// Reverse proxies of the HTTP API. RTSP carries no forwarded address,
     /// so the restream doesn't count them as local viewers.
     pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
-    /// Serve the restream as RTSPS. Refused while [`crate::RTSPS_SUPPORTED`]
-    /// is false.
+    /// Who may connect to the restream port (`rtsp.allowed_networks`).
+    pub restream_networks: std::sync::Arc<vms_core::net::Networks>,
+    /// Also take restream viewers whose Digest sends no `qop` (RFC 2069).
+    pub restream_digest_rfc2069: bool,
+    /// Serve the restream as RTSPS with this certificate; `None` serves
+    /// plain RTSP.
     pub restream_tls: Option<crate::RestreamTls>,
 }
 
@@ -65,6 +69,8 @@ impl Default for MediaConfig {
             restream_credentials: None,
             restream_tls: None,
             trusted_proxies: Default::default(),
+            restream_networks: std::sync::Arc::new(vms_core::net::Networks::restream_default()),
+            restream_digest_rfc2069: false,
         }
     }
 }
@@ -194,12 +200,6 @@ impl MediaManager {
     ) -> Result<Self, VmsError> {
         std::fs::create_dir_all(&config.recording_dir)?;
         cleanup_stale_tmp_files(&config.recording_dir);
-        if config.restream_tls.is_some() && !crate::RTSPS_SUPPORTED {
-            return Err(VmsError::Config(
-                "RTSPS needs a reeflow SDK whose RTSP server serves TLS; this build serves plain RTSP"
-                    .into(),
-            ));
-        }
         let engine = crate::engine::engine(config.reeflow_worker_threads)?;
         let settings = ReeflowSettings {
             rtsp_bind: config.rtsp_bind.clone(),
@@ -210,6 +210,8 @@ impl MediaManager {
             chunk_duration: Duration::from_secs(config.chunk_duration_secs),
             credentials: config.restream_credentials.clone(),
             trusted_proxies: config.trusted_proxies.clone(),
+            restream_networks: config.restream_networks.clone(),
+            digest_rfc2069: config.restream_digest_rfc2069,
             tls: config.restream_tls.clone(),
         };
         let (facts_tx, facts_rx) = mpsc::unbounded_channel();
@@ -336,6 +338,11 @@ impl MediaManager {
     }
 
     /// The restream's TLS settings, `None` while it is plain RTSP.
+    /// The address the RTSP restream server listens on, its port resolved.
+    pub fn rtsp_addr(&self) -> std::net::SocketAddr {
+        self.reeflow.rtsp_addr()
+    }
+
     pub fn restream_tls(&self) -> Option<&crate::RestreamTls> {
         self.config.restream_tls.as_ref()
     }
@@ -482,6 +489,24 @@ impl MediaManager {
 
     /// Point a camera at new stream URLs. A running stream switches to its
     /// new URL at once and keeps its recording and viewers.
+    /// Lets WebRTC sessions open the camera on demand, without opening
+    /// anything now. A stream already open moves to a changed URL.
+    pub async fn offer_camera(&self, camera_id: Uuid, rtsp_url: &str, sub_rtsp_url: Option<&str>) {
+        self.reeflow
+            .set_urls(camera_id, rtsp_url, sub_rtsp_url)
+            .await;
+    }
+
+    /// The main URL live sessions would open the camera with.
+    pub fn offered_main_url(&self, camera_id: Uuid) -> Option<String> {
+        self.reeflow.known_main_url(camera_id)
+    }
+
+    /// Undoes [`Self::offer_camera`] for a camera with no open stream.
+    pub fn withdraw_camera(&self, camera_id: Uuid) {
+        self.reeflow.forget_urls(camera_id);
+    }
+
     pub async fn set_stream_urls(
         &self,
         camera_id: Uuid,
@@ -1697,6 +1722,115 @@ mod tests {
         media.shutdown().await.unwrap();
     }
 
+    /// An offered camera opens only when a session asks for it; a withdrawn
+    /// one can't be asked for, but a withdraw leaves an open camera alone.
+    #[tokio::test]
+    async fn offered_cameras_open_on_demand_and_withdrawn_ones_do_not() {
+        let dir = ScratchDir::new("reeflow-offer");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media.offer_camera(cam, &url, None).await;
+        let r = &media.reeflow;
+        assert!(!r.is_open(cam, StreamQuality::Main));
+        assert!(r.live_stream(cam, StreamQuality::Main).is_some());
+        assert!(r.live_stream(cam, StreamQuality::Sub).is_none());
+        media.withdraw_camera(cam);
+        assert!(
+            r.live_stream(cam, StreamQuality::Main).is_some(),
+            "withdrawn while open"
+        );
+        r.sweep_live(std::time::Duration::ZERO, 0).await;
+        media.withdraw_camera(cam);
+        assert!(r.live_stream(cam, StreamQuality::Main).is_none());
+        media.shutdown().await.unwrap();
+    }
+
+    /// Sessions opened on the API are held to their owner's role: both play
+    /// live, but only a role with `recordings.read` gets the playback index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_sessions_are_held_to_their_owners_role() {
+        use reeflow::{LiveQuality, TestViewer, ViewerEvent};
+        use std::time::{Duration, SystemTime};
+
+        let dir = ScratchDir::new("reeflow-webrtc-roles");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media.hold_live(cam, &url, None).await.unwrap();
+        let roles = std::sync::Arc::new(crate::SessionRoles::default());
+        let live = media
+            .start_live_sessions(
+                crate::LiveConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    ..Default::default()
+                },
+                crate::LiveHosts {
+                    access: roles.clone(),
+                    audit: std::sync::Arc::new(vms_core::LogAuditSink),
+                },
+            )
+            .await
+            .unwrap();
+        let next = |rx: &std::sync::mpsc::Receiver<ViewerEvent>,
+                    want: &dyn Fn(&ViewerEvent) -> bool| loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("no event within 15 s");
+            if want(&event) {
+                return event;
+            }
+        };
+        for (session, role, may_play) in [("s-viewer", "viewer", true), ("s-none", "nobody", false)]
+        {
+            roles.insert(
+                session,
+                crate::SessionOwner {
+                    user_id: Uuid::nil(),
+                    roles: vec![role.into()],
+                    sign_in: None,
+                    issued_at: None,
+                },
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let viewer = TestViewer::new(crate::engine::running().unwrap(), 1, move |e| {
+                let _ = tx.send(e);
+            })
+            .unwrap();
+            let crate::Offered::Answer(sdp) = live
+                .offer(session, viewer.offer().to_owned(), Vec::new(), None)
+                .await
+            else {
+                panic!("{session}: not answered");
+            };
+            viewer.answer(&sdp).unwrap();
+            next(&rx, &|e| matches!(e, ViewerEvent::Ready));
+            let mid = viewer.mids()[0].clone();
+            viewer
+                .live_start(&cam.to_string(), LiveQuality::Auto, &mid)
+                .unwrap();
+            next(&rx, &|e| matches!(e, ViewerEvent::Video { .. }));
+
+            let now = SystemTime::now();
+            let req = viewer
+                .index(&cam.to_string(), now - Duration::from_secs(60), now)
+                .unwrap();
+            let outcome = next(&rx, &|e| match e {
+                ViewerEvent::Index { request, .. } | ViewerEvent::End { request, .. } => {
+                    *request == req
+                }
+                ViewerEvent::Reply(r) => r.request == req,
+                _ => false,
+            });
+            let denied = matches!(&outcome, ViewerEvent::Reply(r) if r.kind == "error");
+            assert_eq!(!denied, may_play, "{session}: {outcome:?}");
+            drop(viewer);
+            live.close(session).await;
+            assert_eq!(roles.owner(session), None, "{session} kept its owner");
+        }
+        media.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_reeflow_restream_of_an_unreachable_camera_fails_once_it_is_down_and_leaves_nothing_open(
     ) {
@@ -2163,5 +2297,84 @@ mod tests {
         assert_eq!(&a[..2], &[0xFF, 0xD8], "a JPEG");
         assert_eq!(a, b, "the second event reuses the first picture");
         media.shutdown().await.unwrap();
+    }
+
+    /// The restream serves RTSPS with the certificate it is given. As an
+    /// `rtsps://` source it is read only with that certificate's pin, which
+    /// is also what pinning on first use reads.
+    #[tokio::test]
+    async fn the_restream_serves_rtsps_and_sources_need_the_right_pin() {
+        use crate::camera_tls::{fetch_fingerprint, fingerprint, with_pin};
+        use std::time::Duration;
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin = fingerprint(cert.der());
+        let dir = ScratchDir::new("reeflow-restream-rtsps");
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            restream_tls: Some(crate::RestreamTls {
+                fingerprint_sha256: pin.clone(),
+                allow_outside: false,
+                cert_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+            }),
+            ..Default::default()
+        };
+        let media = MediaManager::new(config, event_tx, chunk_tx, live_tx).unwrap();
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media
+            .start_restream(cam, StreamQuality::Main, &url, None)
+            .await
+            .unwrap();
+        let restream = media.restream_url(cam, StreamQuality::Main).unwrap();
+        assert!(restream.starts_with("rtsps://"), "{restream}");
+
+        let seen = fetch_fingerprint(&restream, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(seen, pin);
+        assert!(rtsp_frames(with_pin(&restream, &pin), 3).await >= 10);
+        let wrong = format!("{}00", &pin[..pin.len() - 2]);
+        assert_eq!(rtsp_frames(with_pin(&restream, &wrong), 2).await, 0);
+        assert_eq!(
+            rtsp_frames(restream.clone(), 2).await,
+            0,
+            "unpinned self-signed"
+        );
+        media.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restream_certificate_that_does_not_match_its_fingerprint_is_refused() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let dir = ScratchDir::new("reeflow-restream-rtsps-bad");
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (live_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let config = MediaConfig {
+            recording_dir: dir.0.clone(),
+            rtsp_bind: "127.0.0.1:0".into(),
+            restream_tls: Some(crate::RestreamTls {
+                fingerprint_sha256: "00:11".into(),
+                allow_outside: false,
+                cert_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+            }),
+            ..Default::default()
+        };
+        assert!(MediaManager::new(config, event_tx, chunk_tx, live_tx).is_err());
     }
 }

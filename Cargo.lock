@@ -4221,16 +4221,16 @@ dependencies = [
 
 [[package]]
 name = "reeflow"
-version = "0.5.2"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=0c0315ce6514643eba76618967235069da2c475f#0c0315ce6514643eba76618967235069da2c475f"
+version = "0.6.1"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=9ae664230ce093b918342ad01ba974e58a3c73c3#9ae664230ce093b918342ad01ba974e58a3c73c3"
 dependencies = [
  "reeflow-sys",
 ]
 
 [[package]]
 name = "reeflow-sys"
-version = "0.5.2"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=0c0315ce6514643eba76618967235069da2c475f#0c0315ce6514643eba76618967235069da2c475f"
+version = "0.6.1"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?rev=9ae664230ce093b918342ad01ba974e58a3c73c3#9ae664230ce093b918342ad01ba974e58a3c73c3"
 dependencies = [
  "minisign-verify",
  "sha2 0.10.9",
@@ -4238,8 +4238,8 @@ dependencies = [
 
 [[package]]
 name = "reeframe-protocol"
-version = "0.3.0"
-source = "git+https://github.com/reetmlabs/reeframe-protocol?tag=v0.3.0#4a949c0ae48463e481040dfed4e1c0fb4f2acbfa"
+version = "0.4.0"
+source = "git+https://github.com/reetmlabs/reeframe-protocol?tag=v0.4.0#a622b989059cc5b1b988e6e902d5bb5b9477162f"
 dependencies = [
  "serde",
  "serde_json",
@@ -6600,7 +6600,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vms-actions"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ab_glyph",
  "aes-gcm 0.10.3",
@@ -6623,7 +6623,7 @@ dependencies = [
 
 [[package]]
 name = "vms-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6655,7 +6655,7 @@ dependencies = [
 
 [[package]]
 name = "vms-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6672,7 +6672,7 @@ dependencies = [
 
 [[package]]
 name = "vms-daemon"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6721,7 +6721,7 @@ dependencies = [
 
 [[package]]
 name = "vms-db"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -6745,7 +6745,7 @@ dependencies = [
 
 [[package]]
 name = "vms-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6754,6 +6754,7 @@ dependencies = [
  "evalexpr",
  "jiff",
  "prometheus",
+ "rcgen",
  "sea-orm",
  "sea-orm-migration",
  "serde",
@@ -6776,7 +6777,7 @@ dependencies = [
 
 [[package]]
 name = "vms-media"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6788,14 +6789,18 @@ dependencies = [
  "prometheus",
  "quick-xml 0.41.0",
  "rand 0.8.6",
+ "rcgen",
  "reeflow",
  "reeflow-sys",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha1 0.10.6",
+ "sha2 0.10.9",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
  "vms-core",
@@ -6803,7 +6808,7 @@ dependencies = [
 
 [[package]]
 name = "vms-sources"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -6828,7 +6833,7 @@ dependencies = [
 
 [[package]]
 name = "vms-transports"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -6849,7 +6854,7 @@ dependencies = [
 
 [[package]]
 name = "vms-webrtc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "reeframe-protocol",
@@ -7078,7 +7083,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

@@ -93,6 +93,11 @@ pub struct AppState {
     /// accepts it as a second credential path in addition to `auth_provider`.
     pub coordinator_auth_provider: Option<Arc<CoordinatorJwksAuthProvider>>,
     pub media_manager: Arc<MediaManager>,
+    /// The reeflow WebRTC server, for `/live/sessions`.
+    pub live_sessions: Arc<vms_media::LiveSessions>,
+    /// Who opened each `/live/sessions` session, which their requests are
+    /// held to.
+    pub session_roles: Arc<vms_media::SessionRoles>,
     pub ring_buffer_manager: Arc<RingBufferManager>,
     pub event_bus: Arc<EventBus>,
     pub pipeline_registry: Arc<PipelineRegistry>,

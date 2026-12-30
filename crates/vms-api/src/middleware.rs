@@ -132,6 +132,8 @@ async fn verify_api_key(state: &AppState, key: &str) -> Result<AuthClaims, VmsEr
         // API keys don't expire. They are revoked by deleting the row
         // (`DELETE /users/{id}/api-keys/{key_id}`).
         expires_at: i64::MAX,
+        sign_in: None,
+        issued_at: None,
     })
 }
 
@@ -269,7 +271,7 @@ mod tests {
     #[tokio::test]
     async fn a_valid_local_token_succeeds_with_no_coordinator_configured() {
         let local = LocalJwtAuthProvider::new("local-secret", 900, 2_592_000);
-        let token = local.issue_access_token(&test_user()).unwrap();
+        let token = local.issue_access_token(&test_user(), None).unwrap();
 
         let claims = verify_bearer_token_with(&local, None, &token)
             .await
@@ -282,7 +284,7 @@ mod tests {
     async fn a_valid_local_token_still_succeeds_when_coordinator_is_also_configured() {
         let local = LocalJwtAuthProvider::new("local-secret", 900, 2_592_000);
         let coordinator = LocalJwtAuthProvider::new("coordinator-secret", 900, 2_592_000);
-        let token = local.issue_access_token(&test_user()).unwrap();
+        let token = local.issue_access_token(&test_user(), None).unwrap();
 
         let claims = verify_bearer_token_with(&local, Some(&coordinator), &token)
             .await
@@ -296,7 +298,7 @@ mod tests {
         let local = LocalJwtAuthProvider::new("local-secret", 900, 2_592_000);
         let coordinator = LocalJwtAuthProvider::new("coordinator-secret", 900, 2_592_000);
         // Signed by "coordinator", so `local` (different secret) rejects it.
-        let token = coordinator.issue_access_token(&test_user()).unwrap();
+        let token = coordinator.issue_access_token(&test_user(), None).unwrap();
 
         let claims = verify_bearer_token_with(&local, Some(&coordinator), &token)
             .await
@@ -310,7 +312,7 @@ mod tests {
         let local = LocalJwtAuthProvider::new("local-secret", 900, 2_592_000);
         let coordinator = LocalJwtAuthProvider::new("coordinator-secret", 900, 2_592_000);
         let rogue = LocalJwtAuthProvider::new("rogue-secret", 900, 2_592_000);
-        let token = rogue.issue_access_token(&test_user()).unwrap();
+        let token = rogue.issue_access_token(&test_user(), None).unwrap();
 
         let result = verify_bearer_token_with(&local, Some(&coordinator), &token).await;
 

@@ -42,6 +42,9 @@ pub fn spec() -> Value {
     spec
 }
 
+/// The session flow and DataChannel protocol, added to `POST /live/sessions`.
+const LIVE_SESSIONS: &str = include_str!("routes/live_sessions.md");
+
 fn finish(spec: &mut Value) {
     spec["info"]["description"] = format!("{INTRO}\n{}", roles_table()).into();
     spec["info"]["license"] = json!({"name": "Apache-2.0", "identifier": "Apache-2.0"});
@@ -86,6 +89,11 @@ fn finish(spec: &mut Value) {
             }
             add_path_params(op, &params);
             name_operation(op, &handlers);
+            if path == "/live/sessions" && method == "post" {
+                let d = op.get("description").and_then(Value::as_str).unwrap_or("");
+                let d = format!("{d}\n\n{LIVE_SESSIONS}");
+                op.insert("description".into(), d.into());
+            }
         }
     }
 }
@@ -529,6 +537,28 @@ mod tests {
         for field in ["start", "end", "open"] {
             assert!(interval.get(field).is_some(), "{field}");
         }
+    }
+
+    #[test]
+    fn live_sessions_document_sdp_location_and_the_protocol() {
+        let spec = spec();
+        let post = &spec["paths"]["/live/sessions"]["post"];
+        assert!(post["requestBody"]["content"]["application/sdp"].is_object());
+        let created = &post["responses"]["201"];
+        assert!(created["content"]["application/sdp"].is_object());
+        assert!(created["headers"]["Location"].is_object());
+        let description = post["description"].as_str().unwrap();
+        for needle in [
+            "live.view",
+            "`ctl` messages",
+            "`frames` messages",
+            "talk.request",
+        ] {
+            assert!(description.contains(needle), "{needle}");
+        }
+        let delete = &spec["paths"]["/live/sessions/{id}"]["delete"];
+        assert!(delete["responses"]["204"].is_object());
+        assert_eq!(post["x-permission"], "live.view");
     }
 
     #[test]

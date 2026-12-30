@@ -13,7 +13,8 @@
 //! instead of `aud`/`role`) is a general identity assertion. It has no `aud`
 //! claim, so `set_audience` rejects it.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jsonwebtoken::jwk::{Jwk, JwkSet};
@@ -68,7 +69,63 @@ struct CoordinatorClaims {
     #[allow(dead_code)]
     aud: Uuid,
     role: String,
+    // Optional so tokens from Coordinators that don't set it still verify.
+    #[serde(default)]
+    iat: Option<i64>,
     exp: i64,
+}
+
+/// Users whose Coordinator access ended, from the Coordinator's
+/// `access_revoked` messages. Kept in memory only: each entry lives for the
+/// protocol's revocation TTL after its `revoked_at`, and the Coordinator
+/// replays entries younger than that when this server reconnects.
+pub struct AccessRevocations {
+    ttl_secs: i64,
+    entries: Mutex<HashMap<Uuid, i64>>,
+}
+
+impl AccessRevocations {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl_secs: i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Records that `user_id` lost access at `revoked_at` (Unix seconds).
+    pub fn revoke(&self, user_id: Uuid, revoked_at: i64) {
+        self.revoke_at(user_id, revoked_at, chrono::Utc::now().timestamp());
+    }
+
+    /// Whether a site token of `user_id` issued at `iat` is revoked. A token
+    /// issued in the same second as the revocation counts as revoked, and so
+    /// does one without `iat`.
+    pub fn is_revoked(&self, user_id: Uuid, iat: Option<i64>) -> bool {
+        self.is_revoked_at(user_id, iat, chrono::Utc::now().timestamp())
+    }
+
+    fn revoke_at(&self, user_id: Uuid, revoked_at: i64, now: i64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, at| self.is_live(*at, now));
+        if self.is_live(revoked_at, now) {
+            entries
+                .entry(user_id)
+                .and_modify(|at| *at = (*at).max(revoked_at))
+                .or_insert(revoked_at);
+        }
+    }
+
+    fn is_revoked_at(&self, user_id: Uuid, iat: Option<i64>, now: i64) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match entries.get(&user_id) {
+            Some(&at) if self.is_live(at, now) => iat.is_none_or(|iat| iat <= at),
+            _ => false,
+        }
+    }
+
+    fn is_live(&self, revoked_at: i64, now: i64) -> bool {
+        now < revoked_at.saturating_add(self.ttl_secs)
+    }
 }
 
 struct Cache {
@@ -87,6 +144,7 @@ pub struct CoordinatorJwksAuthProvider {
     refresh_interval: Duration,
     be_id: Uuid,
     cache: RwLock<Option<Cache>>,
+    revocations: Option<Arc<AccessRevocations>>,
 }
 
 impl CoordinatorJwksAuthProvider {
@@ -120,7 +178,15 @@ impl CoordinatorJwksAuthProvider {
             refresh_interval,
             be_id,
             cache: RwLock::new(None),
+            revocations: None,
         }
+    }
+
+    /// Rejects tokens of users in `revocations` that were issued at or
+    /// before their revocation.
+    pub fn with_revocations(mut self, revocations: Arc<AccessRevocations>) -> Self {
+        self.revocations = Some(revocations);
+        self
     }
 
     const RETRY_BASE: Duration = Duration::from_secs(2);
@@ -258,12 +324,21 @@ impl AuthProvider for CoordinatorJwksAuthProvider {
         let claims = decode::<CoordinatorClaims>(token, &decoding_key, &validation)
             .map(|data| data.claims)
             .map_err(|e| VmsError::Unauthorized(format!("invalid token: {e}")))?;
+        if self
+            .revocations
+            .as_ref()
+            .is_some_and(|r| r.is_revoked(claims.sub, claims.iat))
+        {
+            return Err(VmsError::Unauthorized("access was revoked".into()));
+        }
 
         Ok(AuthClaims {
             user_id: claims.sub,
             username: claims.username,
             roles: vec![map_coordinator_role(&claims.role).to_string()],
             expires_at: claims.exp,
+            sign_in: None,
+            issued_at: claims.iat,
         })
     }
 
@@ -391,6 +466,77 @@ mod tests {
         assert_eq!(claims.user_id, user_id);
         assert_eq!(claims.username, "alice");
         assert_eq!(claims.roles, vec!["admin".to_string()]);
+    }
+
+    const TTL: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn a_token_issued_at_or_before_the_revocation_is_revoked() {
+        let revocations = AccessRevocations::new(TTL);
+        let user = Uuid::new_v4();
+        revocations.revoke_at(user, 1_000, 1_000);
+
+        assert!(revocations.is_revoked_at(user, Some(1_000), 1_001), "tie");
+        assert!(revocations.is_revoked_at(user, Some(999), 1_001), "older");
+        assert!(revocations.is_revoked_at(user, None, 1_001), "no iat");
+        assert!(
+            !revocations.is_revoked_at(user, Some(1_001), 1_001),
+            "newer"
+        );
+        assert!(!revocations.is_revoked_at(Uuid::new_v4(), Some(999), 1_001));
+    }
+
+    #[test]
+    fn a_revocation_expires_after_its_ttl() {
+        let revocations = AccessRevocations::new(TTL);
+        let user = Uuid::new_v4();
+        revocations.revoke_at(user, 1_000, 1_000);
+
+        assert!(revocations.is_revoked_at(user, Some(1_000), 1_599));
+        assert!(!revocations.is_revoked_at(user, Some(1_000), 1_600));
+
+        // Expired entries are dropped on the next revocation, and a replayed
+        // one that is already past its TTL is not kept.
+        revocations.revoke_at(Uuid::new_v4(), 1_600, 1_600);
+        revocations.revoke_at(user, 1_000, 1_600);
+        assert_eq!(revocations.entries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_later_revocation_of_the_same_user_wins() {
+        let revocations = AccessRevocations::new(TTL);
+        let user = Uuid::new_v4();
+        revocations.revoke_at(user, 2_000, 2_000);
+        revocations.revoke_at(user, 1_000, 2_000);
+
+        assert!(revocations.is_revoked_at(user, Some(1_500), 2_001));
+    }
+
+    #[tokio::test]
+    async fn a_site_token_of_a_revoked_user_is_rejected_until_a_newer_one() {
+        let (signing_key, jwk) = generate_keypair("kid-1");
+        let be_id = Uuid::new_v4();
+        let revocations = Arc::new(AccessRevocations::new(TTL));
+        let provider =
+            provider_with_keys(JwkSet { keys: vec![jwk] }, Duration::from_secs(300), be_id)
+                .await
+                .with_revocations(revocations.clone());
+        let user_id = Uuid::new_v4();
+        let mut claims = access_claims(user_id, be_id);
+        let old = sign_token(&signing_key, "kid-1", &claims);
+
+        revocations.revoke(user_id, claims.iat);
+
+        let err = provider.verify_token(&old).await.unwrap_err();
+        assert!(matches!(err, VmsError::Unauthorized(_)));
+        claims.iat += 1;
+        let newer = sign_token(&signing_key, "kid-1", &claims);
+        assert_eq!(
+            provider.verify_token(&newer).await.unwrap().user_id,
+            user_id
+        );
+        let other = sign_token(&signing_key, "kid-1", &access_claims(Uuid::new_v4(), be_id));
+        assert!(provider.verify_token(&other).await.is_ok());
     }
 
     #[tokio::test]
