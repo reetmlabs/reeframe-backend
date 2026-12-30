@@ -149,6 +149,7 @@ fn claims_to_auth_claims(claims: Claims) -> AuthClaims {
         roles: vec![claims.role.as_str().to_string()],
         expires_at: claims.exp,
         sign_in: claims.sid,
+        issued_at: Some(claims.iat),
     }
 }
 

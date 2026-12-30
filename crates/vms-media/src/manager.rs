@@ -48,6 +48,8 @@ pub struct MediaConfig {
     pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
     /// Who may connect to the restream port (`rtsp.allowed_networks`).
     pub restream_networks: std::sync::Arc<vms_core::net::Networks>,
+    /// Also take restream viewers whose Digest sends no `qop` (RFC 2069).
+    pub restream_digest_rfc2069: bool,
     /// Serve the restream as RTSPS with this certificate; `None` serves
     /// plain RTSP.
     pub restream_tls: Option<crate::RestreamTls>,
@@ -68,6 +70,7 @@ impl Default for MediaConfig {
             restream_tls: None,
             trusted_proxies: Default::default(),
             restream_networks: std::sync::Arc::new(vms_core::net::Networks::restream_default()),
+            restream_digest_rfc2069: false,
         }
     }
 }
@@ -208,6 +211,7 @@ impl MediaManager {
             credentials: config.restream_credentials.clone(),
             trusted_proxies: config.trusted_proxies.clone(),
             restream_networks: config.restream_networks.clone(),
+            digest_rfc2069: config.restream_digest_rfc2069,
             tls: config.restream_tls.clone(),
         };
         let (facts_tx, facts_rx) = mpsc::unbounded_channel();
@@ -1785,6 +1789,7 @@ mod tests {
                     user_id: Uuid::nil(),
                     roles: vec![role.into()],
                     sign_in: None,
+                    issued_at: None,
                 },
             );
             let (tx, rx) = std::sync::mpsc::channel();

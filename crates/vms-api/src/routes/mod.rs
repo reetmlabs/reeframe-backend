@@ -477,6 +477,7 @@ mod tests {
                 roles: vec![role],
                 expires_at: i64::MAX,
                 sign_in: None,
+                issued_at: None,
             });
         }
     }

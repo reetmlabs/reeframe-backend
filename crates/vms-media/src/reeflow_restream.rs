@@ -44,22 +44,39 @@ impl std::fmt::Debug for RestreamTls {
     }
 }
 
+/// Who may watch the restream.
+pub(crate) struct Viewers {
+    /// Digest credentials; none asked when `None`.
+    pub credentials: Option<RestreamCredentials>,
+    /// Also take Digest viewers that send no `qop` (RFC 2069).
+    pub digest_rfc2069: bool,
+    pub proxies: Arc<vms_core::net::TrustedProxies>,
+    pub networks: Arc<vms_core::net::Networks>,
+    pub allow_outside: bool,
+}
+
 /// The server's rules: viewers from `networks` only, unless `allow_outside`,
 /// the paths in `served` only, with Digest and `credentials` when given.
-pub(crate) fn hosts(
-    credentials: Option<RestreamCredentials>,
-    served: Arc<Mutex<HashSet<String>>>,
-    proxies: Arc<vms_core::net::TrustedProxies>,
-    networks: Arc<vms_core::net::Networks>,
-    allow_outside: bool,
-) -> RtspHosts {
+pub(crate) fn hosts(viewers: Viewers, served: Arc<Mutex<HashSet<String>>>) -> RtspHosts {
+    let Viewers {
+        credentials,
+        digest_rfc2069,
+        proxies,
+        networks,
+        allow_outside,
+    } = viewers;
     let users = credentials.clone();
+    let digest = match (&credentials, digest_rfc2069) {
+        (None, _) => None,
+        (Some(_), false) => Some(PathAccess::Digest),
+        (Some(_), true) => Some(PathAccess::DigestRfc2069),
+    };
     RtspHosts {
         accept: Some(Box::new(move |peer: SocketAddr| {
             accept_peer(peer, &proxies, &networks, allow_outside)
         })),
         path: Some(Box::new(move |path: &str, _peer| {
-            path_access(&served, credentials.is_some(), path)
+            path_access(&served, digest, path)
         })),
         password: Some(Box::new(move |_path: &str, user: &str| {
             users
@@ -70,15 +87,17 @@ pub(crate) fn hosts(
     }
 }
 
-/// How `path` may be read: only while it is served, with Digest when the
+/// How `path` may be read: only while it is served, with `digest` when the
 /// site has restream credentials.
-fn path_access(served: &Mutex<HashSet<String>>, digest: bool, path: &str) -> PathAccess {
+fn path_access(
+    served: &Mutex<HashSet<String>>,
+    digest: Option<PathAccess>,
+    path: &str,
+) -> PathAccess {
     if !served.lock().unwrap().contains(path) {
         PathAccess::NotServed
-    } else if digest {
-        PathAccess::Digest
     } else {
-        PathAccess::Open
+        digest.unwrap_or(PathAccess::Open)
     }
 }
 
@@ -143,13 +162,14 @@ mod tests {
         let served = Arc::new(Mutex::new(HashSet::from(["cam1".to_string()])));
         let proxies = Arc::new(vms_core::net::TrustedProxies::parse(&["192.168.1.9"]).unwrap());
         let networks = Arc::new(vms_core::net::Networks::restream_default());
-        let h = hosts(
-            Some(c.clone()),
-            served.clone(),
-            proxies.clone(),
-            networks.clone(),
-            false,
-        );
+        let viewers = |credentials, digest_rfc2069| Viewers {
+            credentials,
+            digest_rfc2069,
+            proxies: proxies.clone(),
+            networks: networks.clone(),
+            allow_outside: false,
+        };
+        let h = hosts(viewers(Some(c.clone()), false), served.clone());
         let (path, password, accept) = (h.path.unwrap(), h.password.unwrap(), h.accept.unwrap());
         assert_eq!(path("cam2", PEER), PathAccess::NotServed);
         assert_eq!(path("cam1", PEER), PathAccess::Digest);
@@ -162,7 +182,14 @@ mod tests {
         assert!(!accept("192.168.1.9:40000".parse().unwrap()));
 
         served.lock().unwrap().insert("cam1".into());
-        let open = hosts(None, served, proxies, networks, false).path.unwrap();
+        let open = hosts(viewers(None, false), served.clone()).path.unwrap();
+        assert_eq!(open("cam1", PEER), PathAccess::Open);
+        let legacy = hosts(viewers(Some(c.clone()), true), served.clone())
+            .path
+            .unwrap();
+        assert_eq!(legacy("cam1", PEER), PathAccess::DigestRfc2069);
+        assert_eq!(legacy("cam2", PEER), PathAccess::NotServed);
+        let open = hosts(viewers(None, true), served).path.unwrap();
         assert_eq!(open("cam1", PEER), PathAccess::Open);
         assert!(!format!("{c:?}").contains("secret"));
     }

@@ -138,6 +138,7 @@ impl SessionManager {
                 user_id: claims.user_id,
                 roles: claims.roles.clone(),
                 sign_in: claims.sign_in,
+                issued_at: claims.issued_at,
             },
         );
         let viewer = vms_media::Viewer {
@@ -235,11 +236,36 @@ async fn recv_ended(
     }
 }
 
+/// Close reason of the sessions [`close_revoked_sessions`] ends.
+pub const ACCESS_REVOKED: &str = "access revoked";
+
+/// Closes the sessions of `user_id` opened with a token issued at or before
+/// `revoked_at`, after the Coordinator revoked the user's access. Coordinator
+/// sessions are reported to it with `session_close`. Returns how many closed.
+pub async fn close_revoked_sessions(
+    live: &vms_media::LiveSessions,
+    roles: &vms_media::SessionRoles,
+    user_id: uuid::Uuid,
+    revoked_at: i64,
+) -> usize {
+    let mut closed = 0;
+    for session_id in roles.sessions_revoked_by(user_id, revoked_at) {
+        if live.revoke(&session_id, ACCESS_REVOKED).await {
+            tracing::info!(session_id, user_id = %user_id, reason = ACCESS_REVOKED, "Closed a live session");
+            closed += 1;
+        }
+    }
+    closed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
     use vms_core::{AuthClaims, VmsError};
+
+    /// `iat` of the token "valid".
+    const TOKEN_IAT: i64 = 1_000;
 
     /// Accepts only the token "valid".
     struct FixedToken;
@@ -256,6 +282,7 @@ mod tests {
                 roles: vec!["viewer".into()],
                 expires_at: i64::MAX,
                 sign_in: None,
+                issued_at: Some(TOKEN_IAT),
             })
         }
 
@@ -442,6 +469,50 @@ mod tests {
         }
         assert_eq!(roles.owner("s1"), None);
         assert!(!live.revoke("s1", "again").await);
+        shutdown.cancel();
+        run.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn access_revoked_closes_sessions_from_tokens_issued_until_then() {
+        let (manager, mut outbound) = reeflow_manager(Duration::from_secs(30)).await;
+        let (live, roles) = (manager.inner.live.clone(), manager.inner.roles.clone());
+        let (_inbound_tx, inbound) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(manager.clone().run(inbound, shutdown.clone()));
+
+        manager.handle(offer("s1", &client_offer().await, "valid"));
+        assert!(matches!(
+            next(&mut outbound).await,
+            Message::SessionAnswer { .. }
+        ));
+        let user = uuid::Uuid::nil();
+
+        // A revocation older than the token leaves the session alone.
+        assert_eq!(
+            close_revoked_sessions(&live, &roles, user, TOKEN_IAT - 1).await,
+            0
+        );
+        assert_eq!(
+            close_revoked_sessions(&live, &roles, uuid::Uuid::new_v4(), TOKEN_IAT).await,
+            0
+        );
+        assert_eq!(live.answered(), ["s1"]);
+
+        assert_eq!(
+            close_revoked_sessions(&live, &roles, user, TOKEN_IAT).await,
+            1
+        );
+        match next(&mut outbound).await {
+            Message::SessionClose { session_id, reason } => {
+                assert_eq!(
+                    (session_id.as_str(), reason.as_str()),
+                    ("s1", ACCESS_REVOKED)
+                );
+            }
+            other => panic!("expected session_close, got {other:?}"),
+        }
+        assert_eq!(roles.owner("s1"), None);
         shutdown.cancel();
         run.await.unwrap();
     }

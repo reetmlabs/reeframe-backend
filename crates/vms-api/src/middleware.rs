@@ -133,6 +133,7 @@ async fn verify_api_key(state: &AppState, key: &str) -> Result<AuthClaims, VmsEr
         // (`DELETE /users/{id}/api-keys/{key_id}`).
         expires_at: i64::MAX,
         sign_in: None,
+        issued_at: None,
     })
 }
 

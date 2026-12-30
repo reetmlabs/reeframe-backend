@@ -15,7 +15,6 @@ use rustls::RootCertStore;
 use tokio::sync::mpsc;
 use tokio::time::{interval_at, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use vms_api::coordinator_auth::AccessRevocations;
 
 use crate::proxy::OutboundProxy;
 use crate::reconnect::{jittered, Backoff};
@@ -137,7 +136,7 @@ pub(crate) struct ControlClient {
     wss: wss::Transport,
     timings: Timings,
     sessions: Option<SessionLink>,
-    revocations: Option<Arc<AccessRevocations>>,
+    on_access_revoked: Option<OnAccessRevoked>,
 }
 
 impl ControlClient {
@@ -154,7 +153,7 @@ impl ControlClient {
             wss: wss::Transport::new(key, wss_target, proxy, roots)?,
             timings,
             sessions: None,
-            revocations: None,
+            on_access_revoked: None,
         })
     }
 
@@ -164,9 +163,10 @@ impl ControlClient {
         self
     }
 
-    /// Records the Coordinator's `access_revoked` messages in `revocations`.
-    pub(crate) fn with_revocations(mut self, revocations: Arc<AccessRevocations>) -> Self {
-        self.revocations = Some(revocations);
+    /// Calls `handler` with the user and `revoked_at` of each
+    /// `access_revoked` from the Coordinator.
+    pub(crate) fn on_access_revoked(mut self, handler: OnAccessRevoked) -> Self {
+        self.on_access_revoked = Some(handler);
         self
     }
 
@@ -193,7 +193,7 @@ impl ControlClient {
                     );
                     let inbound = Inbound {
                         sessions: &mut self.sessions,
-                        revocations: self.revocations.as_deref(),
+                        on_access_revoked: self.on_access_revoked.as_deref(),
                     };
                     session(&mut channel, &self.timings, &shutdown, inbound).await
                 }
@@ -384,10 +384,13 @@ fn retry_delay(end: &SessionEnd, backoff: &mut Backoff, retry_max: Duration) -> 
     }
 }
 
+/// Handles an `access_revoked`: the user's UUID and `revoked_at`.
+pub(crate) type OnAccessRevoked = Arc<dyn Fn(uuid::Uuid, i64) + Send + Sync>;
+
 /// Where messages from the Coordinator go.
 pub(crate) struct Inbound<'a> {
     pub sessions: &'a mut Option<SessionLink>,
-    pub revocations: Option<&'a AccessRevocations>,
+    pub on_access_revoked: Option<&'a (dyn Fn(uuid::Uuid, i64) + Send + Sync)>,
 }
 
 /// Runs one open channel: pings, and watches for silence until the channel
@@ -400,7 +403,7 @@ async fn session(
 ) -> SessionEnd {
     let Inbound {
         sessions,
-        revocations,
+        on_access_revoked,
     } = inbound;
     let mut ping = interval_at(
         Instant::now() + timings.ping_interval,
@@ -430,7 +433,7 @@ async fn session(
                     deadline = Instant::now() + timings.silence_timeout;
                     tracing::trace!(?message, "Control message received");
                     if let Message::AccessRevoked { user_id, revoked_at } = &message {
-                        record_revocation(revocations, user_id, *revoked_at);
+                        access_revoked(on_access_revoked, user_id, *revoked_at);
                     } else {
                         to_sessions(sessions, message);
                     }
@@ -454,7 +457,11 @@ async fn from_sessions(sessions: &mut Option<SessionLink>) -> Option<Message> {
     }
 }
 
-fn record_revocation(revocations: Option<&AccessRevocations>, user_id: &str, revoked_at: i64) {
+fn access_revoked(
+    handler: Option<&(dyn Fn(uuid::Uuid, i64) + Send + Sync)>,
+    user_id: &str,
+    revoked_at: i64,
+) {
     let Ok(user) = user_id.parse() else {
         tracing::warn!(
             user_id,
@@ -462,12 +469,9 @@ fn record_revocation(revocations: Option<&AccessRevocations>, user_id: &str, rev
         );
         return;
     };
-    match revocations {
-        Some(revocations) => {
-            revocations.revoke(user, revoked_at);
-            tracing::info!(%user, revoked_at, "Coordinator revoked a user's access");
-        }
-        None => tracing::debug!("access_revoked received, but no site tokens are accepted"),
+    tracing::info!(%user, revoked_at, "Coordinator revoked a user's access");
+    if let Some(handler) = handler {
+        handler(user, revoked_at);
     }
 }
 

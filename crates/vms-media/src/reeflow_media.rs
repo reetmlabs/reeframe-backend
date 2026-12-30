@@ -160,6 +160,8 @@ pub(crate) struct ReeflowSettings {
     pub credentials: Option<crate::RestreamCredentials>,
     pub trusted_proxies: std::sync::Arc<vms_core::net::TrustedProxies>,
     pub restream_networks: std::sync::Arc<vms_core::net::Networks>,
+    /// Also take Digest viewers that send no `qop` (RFC 2069).
+    pub digest_rfc2069: bool,
     pub tls: Option<crate::RestreamTls>,
 }
 
@@ -239,11 +241,14 @@ impl ReeflowMedia {
                 ..RtspConfig::default()
             },
             crate::reeflow_restream::hosts(
-                settings.credentials.clone(),
+                crate::reeflow_restream::Viewers {
+                    credentials: settings.credentials.clone(),
+                    digest_rfc2069: settings.digest_rfc2069,
+                    proxies: settings.trusted_proxies.clone(),
+                    networks: settings.restream_networks.clone(),
+                    allow_outside: settings.tls.as_ref().is_some_and(|t| t.allow_outside),
+                },
                 served.clone(),
-                settings.trusted_proxies.clone(),
-                settings.restream_networks.clone(),
-                settings.tls.as_ref().is_some_and(|t| t.allow_outside),
             ),
         )
         .map_err(|e| {

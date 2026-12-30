@@ -181,6 +181,10 @@ pub struct RtspConfig {
     /// VMS_RTSP__ALLOWED_NETWORKS='["192.168.1.0/24"]'.
     #[serde(default = "default_restream_networks")]
     pub allowed_networks: Vec<String>,
+    /// Also take Digest viewers that send no `qop` (RFC 2069), whose requests
+    /// can be replayed. Off by default. Set via VMS_RTSP__ALLOW_DIGEST_RFC2069.
+    #[serde(default)]
+    pub allow_digest_rfc2069: bool,
 }
 
 impl Default for RtspConfig {
@@ -192,6 +196,7 @@ impl Default for RtspConfig {
             tls: None,
             allow_outside: false,
             allowed_networks: default_restream_networks(),
+            allow_digest_rfc2069: false,
         }
     }
 }
@@ -497,6 +502,7 @@ pub const CONFIG_FILE_PATH: &str = "reeframe.toml";
 /// | `VMS_RTSP__TLS`            | `rtsp.tls`                  |
 /// | `VMS_RTSP__ALLOW_OUTSIDE`  | `rtsp.allow_outside`        |
 /// | `VMS_RTSP__ALLOWED_NETWORKS` | `rtsp.allowed_networks`   |
+/// | `VMS_RTSP__ALLOW_DIGEST_RFC2069` | `rtsp.allow_digest_rfc2069` |
 /// | `VMS_AUTH__MODE`           | `auth.mode`                 |
 /// | `VMS_AUTH__JWT_SECRET`     | `auth.jwt_secret`           |
 /// | `VMS_AUTH__JWKS_URL`       | `auth.jwks_url`             |
@@ -857,6 +863,16 @@ mod tests {
                 .extract::<AppConfig>();
             assert!(result.is_err(), "{line} was accepted");
         }
+    }
+
+    #[test]
+    fn digest_rfc2069_viewers_are_refused_unless_turned_on() {
+        assert!(!from_toml("").rtsp.allow_digest_rfc2069);
+        assert!(
+            from_toml("[rtsp]\nallow_digest_rfc2069 = true\n")
+                .rtsp
+                .allow_digest_rfc2069
+        );
     }
 
     #[test]

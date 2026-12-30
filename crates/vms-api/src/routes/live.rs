@@ -73,6 +73,7 @@ pub async fn create_session(req: &mut Request, depot: &mut Depot) -> Result<SdpC
             user_id: claims.user_id,
             roles: roles.clone(),
             sign_in: claims.sign_in,
+            issued_at: claims.issued_at,
         },
     );
     let viewer = vms_media::Viewer {

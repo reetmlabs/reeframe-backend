@@ -322,7 +322,7 @@ async fn a_close_code_from_the_coordinator_maps_to_its_reason() {
         &CancellationToken::new(),
         Inbound {
             sessions: &mut None,
-            revocations: None,
+            on_access_revoked: None,
         },
     )
     .await;

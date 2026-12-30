@@ -27,6 +27,8 @@ pub struct SessionOwner {
     pub roles: Vec<String>,
     /// The sign-in whose token opened it, for local tokens.
     pub sign_in: Option<Uuid>,
+    /// When the token that opened it was issued, in Unix seconds.
+    pub issued_at: Option<i64>,
 }
 
 /// The sessions by session id, held to their owner's role: playback needs
@@ -67,6 +69,18 @@ impl SessionRoles {
             .unwrap()
             .iter()
             .filter(|(_, o)| o.sign_in == Some(sign_in))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The sessions of `user_id` opened with a token issued at or before
+    /// `revoked_at`, or with a token of unknown age.
+    pub fn sessions_revoked_by(&self, user_id: Uuid, revoked_at: i64) -> Vec<String> {
+        self.by_session
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, o)| o.user_id == user_id && o.issued_at.is_none_or(|i| i <= revoked_at))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -400,6 +414,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_revocation_covers_the_users_sessions_from_tokens_issued_until_then() {
+        let roles = SessionRoles::default();
+        let user = Uuid::new_v4();
+        let owner = |user_id, issued_at| SessionOwner {
+            user_id,
+            roles: vec!["viewer".into()],
+            sign_in: None,
+            issued_at,
+        };
+        roles.insert("older", owner(user, Some(99)));
+        roles.insert("tie", owner(user, Some(100)));
+        roles.insert("newer", owner(user, Some(101)));
+        roles.insert("api-key", owner(user, None));
+        roles.insert("other-user", owner(Uuid::new_v4(), Some(50)));
+
+        let mut revoked = roles.sessions_revoked_by(user, 100);
+        revoked.sort();
+        assert_eq!(revoked, ["api-key", "older", "tie"]);
+    }
+
+    #[test]
     fn sessions_follow_their_owners_role_and_unlisted_ones_pass() {
         let roles = SessionRoles::default();
         let device = Uuid::new_v4();
@@ -407,6 +442,7 @@ mod tests {
             user_id: Uuid::nil(),
             roles: vec![role.into()],
             sign_in: (role == "viewer").then_some(device),
+            issued_at: None,
         };
         roles.insert("viewer", owner("viewer"));
         roles.insert("operator", owner("operator"));

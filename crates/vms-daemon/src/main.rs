@@ -358,6 +358,12 @@ async fn main() -> anyhow::Result<()> {
         })?,
     );
     tracing::info!(bind = %cfg.rtsp.bind, "Starting RTSP restream server");
+    if cfg.rtsp.allow_digest_rfc2069 {
+        tracing::warn!(
+            "rtsp.allow_digest_rfc2069 is on: restream viewers whose Digest login sends no qop \
+             (RFC 2069) are taken, and their requests can be replayed"
+        );
+    }
     let (media_event_tx, mut media_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chunk_event_tx, mut chunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (pipeline_live_tx, mut pipeline_live_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -375,6 +381,7 @@ async fn main() -> anyhow::Result<()> {
                 restream_credentials: Some(restream_credentials),
                 trusted_proxies: trusted_proxies.clone(),
                 restream_networks,
+                restream_digest_rfc2069: cfg.rtsp.allow_digest_rfc2069,
                 restream_tls,
                 ..Default::default()
             },
@@ -405,6 +412,18 @@ async fn main() -> anyhow::Result<()> {
         max_sessions = cfg.webrtc.max_sessions,
         "WebRTC sessions enabled"
     );
+    // On the Coordinator's `access_revoked`, the user's older site tokens are
+    // refused and the sessions opened with them close.
+    let on_access_revoked: control::OnAccessRevoked = {
+        let (revocations, live, roles) = (revocations.clone(), live.clone(), session_roles.clone());
+        Arc::new(move |user, revoked_at| {
+            revocations.revoke(user, revoked_at);
+            let (live, roles) = (live.clone(), roles.clone());
+            tokio::spawn(async move {
+                vms_webrtc::close_revoked_sessions(&live, &roles, user, revoked_at).await;
+            });
+        })
+    };
     let webrtc_shutdown = tokio_util::sync::CancellationToken::new();
     let (control_client, webrtc_task) = match (control_client, &identity) {
         (Some(client), Some(identity)) => {
@@ -431,7 +450,7 @@ async fn main() -> anyhow::Result<()> {
                     to_sessions,
                     from_sessions,
                 })
-                .with_revocations(revocations.clone());
+                .on_access_revoked(on_access_revoked);
             (Some(client), Some(task))
         }
         (client, _) => {
@@ -443,10 +462,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            (
-                client.map(|c| c.with_revocations(revocations.clone())),
-                None,
-            )
+            (client.map(|c| c.on_access_revoked(on_access_revoked)), None)
         }
     };
 

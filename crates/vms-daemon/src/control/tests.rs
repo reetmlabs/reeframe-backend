@@ -538,10 +538,11 @@ async fn session_messages_pass_both_ways_and_the_link_survives_a_reconnect() {
         to_sessions,
         from_sessions,
     });
-    let revocations = Arc::new(AccessRevocations::new(
-        reeframe_protocol::ACCESS_REVOCATION_TTL,
-    ));
-    let client = client.with_revocations(revocations.clone());
+    let revoked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = client.on_access_revoked({
+        let revoked = revoked.clone();
+        Arc::new(move |user, at| revoked.lock().unwrap().push((user, at)))
+    });
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(client.run(shutdown.clone()));
 
@@ -554,8 +555,11 @@ async fn session_messages_pass_both_ways_and_the_link_survives_a_reconnect() {
         }
     }
     assert_eq!(server.connections(), 2);
-    let user = REVOKED_USER.parse().unwrap();
-    wait_until("the revocation", || revocations.is_revoked(user, Some(0))).await;
+    let user: uuid::Uuid = REVOKED_USER.parse().unwrap();
+    wait_until("the revocation", || {
+        revoked.lock().unwrap().iter().any(|(u, _)| *u == user)
+    })
+    .await;
 
     let answer = Message::SessionAnswer {
         session_id: "s1".into(),
