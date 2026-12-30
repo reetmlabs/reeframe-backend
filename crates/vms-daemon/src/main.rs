@@ -334,6 +334,12 @@ async fn main() -> anyhow::Result<()> {
     // vms-engine. `chunk_event_tx` carries recording-chunk lifecycle events;
     // `vms-media` has no DB access, so a consumer task turns them into
     // `RecordingRepo` calls.
+    let restream_networks = Arc::new(
+        vms_core::net::Networks::parse(&cfg.rtsp.allowed_networks).map_err(|e| {
+            tracing::error!(error = %e, "Invalid rtsp.allowed_networks");
+            anyhow::anyhow!("rtsp.allowed_networks: {e}")
+        })?,
+    );
     let trusted_proxies = Arc::new(
         vms_core::net::TrustedProxies::parse(&cfg.api.trusted_proxies).map_err(|e| {
             tracing::error!(error = %e, "Invalid api.trusted_proxies");
@@ -357,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
                 reeflow_worker_threads: cfg.media.reeflow_worker_threads,
                 restream_credentials: Some(restream_credentials),
                 trusted_proxies: trusted_proxies.clone(),
+                restream_networks,
                 restream_tls,
                 ..Default::default()
             },
@@ -372,8 +379,21 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Media manager and RTSP restream server ready");
 
     // -- WebRTC sessions --
-    // Started with the control channel, which carries their signaling, on
-    // reeflow's WebRTC server.
+    // reeflow's WebRTC server always runs, for `/live/sessions` on the API.
+    // With a Coordinator, its sessions' signaling also comes over the
+    // control channel.
+    let session_roles = Arc::new(vms_media::SessionRoles::default());
+    let live = live_sessions(
+        &media_manager,
+        &cfg.webrtc,
+        audit_sink.clone(),
+        session_roles.clone(),
+    )
+    .await?;
+    tracing::info!(
+        max_sessions = cfg.webrtc.max_sessions,
+        "WebRTC sessions enabled"
+    );
     let webrtc_shutdown = tokio_util::sync::CancellationToken::new();
     let (control_client, webrtc_task) = match (control_client, &identity) {
         (Some(client), Some(identity)) => {
@@ -383,11 +403,11 @@ async fn main() -> anyhow::Result<()> {
             };
             let (to_sessions, inbound) = tokio::sync::mpsc::unbounded_channel();
             let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();
-            let live = live_sessions(&media_manager, &cfg.webrtc, audit_sink.clone()).await?;
-            let manager = vms_webrtc::SessionManager::new(verifier, outbound, live);
-            tracing::info!(
-                max_sessions = cfg.webrtc.max_sessions,
-                "WebRTC sessions enabled"
+            let manager = vms_webrtc::SessionManager::new(
+                verifier,
+                outbound,
+                live.clone(),
+                session_roles.clone(),
             );
             let task = tokio::spawn(manager.run(inbound, webrtc_shutdown.clone()));
             let client = client.with_sessions(control::SessionLink {
@@ -396,7 +416,17 @@ async fn main() -> anyhow::Result<()> {
             });
             (Some(client), Some(task))
         }
-        (client, _) => (client, None),
+        (client, _) => {
+            // Nobody reports ended sessions to a Coordinator; drain them.
+            if let Some(mut ended) = live.ended() {
+                tokio::spawn(async move {
+                    while let Some((session_id, reason)) = ended.recv().await {
+                        tracing::info!(session_id, reason, "WebRTC session ended");
+                    }
+                });
+            }
+            (client, None)
+        }
     };
 
     // -- Recording-chunk indexing bridge --
@@ -481,6 +511,15 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+
+    // -- Camera certificates --
+    // rtsps:// cameras that didn't answer when saved are pinned on their
+    // first successful handshake.
+    tokio::spawn(vms_engine::camera_tls::run(
+        camera_repo.clone(),
+        media_manager.clone(),
+        std::time::Duration::from_secs(60),
+    ));
 
     // -- Stream facts --
     // Stores each stream's codec and size as it opens, so the API has them
@@ -681,6 +720,7 @@ async fn main() -> anyhow::Result<()> {
     // referenced by an enabled automation pipeline. A camera recording
     // because an operator clicked "start" has no such reference, so it
     // needs its own pass over `desired_recording`.
+    vms_engine::live_offer::sync_all(&camera_repo, &media_manager).await;
     {
         let wanted: Vec<_> = camera_repo
             .list()
@@ -816,6 +856,8 @@ async fn main() -> anyhow::Result<()> {
         auth_provider,
         coordinator_auth_provider,
         media_manager: media_manager.clone(),
+        live_sessions: live.clone(),
+        session_roles,
         ring_buffer_manager,
         event_bus,
         pipeline_registry,
@@ -866,6 +908,9 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(task) = webrtc_task {
         task.await.ok();
+    }
+    for session_id in live.answered() {
+        live.close(&session_id).await;
     }
     if let Some(task) = control_task {
         task.await.ok();
@@ -987,6 +1032,7 @@ async fn live_sessions(
     media: &MediaManager,
     cfg: &config::WebRtcConfig,
     audit: Arc<dyn vms_core::AuditSink>,
+    access: Arc<vms_media::SessionRoles>,
 ) -> anyhow::Result<vms_webrtc::Reeflow> {
     let live = vms_media::LiveConfig {
         bind: cfg.udp_bind.parse()?,
@@ -995,13 +1041,7 @@ async fn live_sessions(
         ..vms_media::LiveConfig::default()
     };
     let sessions = media
-        .start_live_sessions(
-            live,
-            vms_media::LiveHosts {
-                access: Arc::new(vms_media::AnySession),
-                audit,
-            },
-        )
+        .start_live_sessions(live, vms_media::LiveHosts { access, audit })
         .await?;
     Ok(Arc::new(sessions))
 }

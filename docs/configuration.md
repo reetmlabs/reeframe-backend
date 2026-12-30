@@ -62,8 +62,9 @@ Generate it with `openssl rand -base64 32`.
 | `rtsp.bind` | `0.0.0.0:8554` | RTSP restream address |
 | `rtsp.public_host` | unset | Host put in `restream_url`. Unset, a `0.0.0.0` bind advertises the machine's outbound IP, which in Docker is the container's address. Set it to the host's LAN address or name. |
 | `rtsp.public_port` | unset | Port put in `restream_url`, when the published port differs from the bind port |
-| `rtsp.tls` | unset | Serve the restream as RTSPS with the API certificate; `POST /cameras/{id}/restream/start` then returns `scheme: "rtsps"` and the certificate's `tls_fingerprint_sha256`. Unset uses the install's default: plain RTSP for installs made before the SDK served RTSPS. The current SDK doesn't serve RTSPS yet, so `true` stops startup with an error. |
-| `rtsp.allow_outside` | `false` | Let RTSPS viewers connect from outside the local network. Plain RTSP stays LAN only whatever this says. |
+| `rtsp.tls` | unset | Serve the restream as RTSPS with the API certificate; `POST /cameras/{id}/restream/start` then returns `scheme: "rtsps"` and the certificate's `tls_fingerprint_sha256`, which viewers pin. Unset uses the install's default: RTSPS for an install first started on a version whose restream serves RTSPS, plain RTSP for an install from before (0.4.0 and older), which logs a warning at every start until this is set. `false` serves plain RTSP. |
+| `rtsp.allowed_networks` | local networks | Addresses and CIDR networks that may connect to the restream port, for example `["192.168.1.0/24", "100.64.0.0/10"]` (`VMS_RTSP__ALLOWED_NETWORKS='["192.168.1.0/24"]'`). The default is `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `100.64.0.0/10` (Tailscale and carrier-grade NAT), `::1/128`, `fc00::/7` and `fe80::/10`. Viewers from anywhere else are refused and logged. An invalid entry stops startup. |
+| `rtsp.allow_outside` | `false` | Let RTSPS viewers connect from any address, not only from `rtsp.allowed_networks`. Plain RTSP stays limited to those networks whatever this says. |
 | `auth.mode` | `local` | `local` issues and checks its own tokens. `oidc` also accepts tokens issued by a Reeframe Coordinator. |
 | `auth.access_token_ttl_secs` | `900` | 15 minutes |
 | `auth.refresh_token_ttl_secs` | `2592000` | 30 days |
@@ -76,9 +77,9 @@ Generate it with `openssl rand -base64 32`.
 | `network.outbound_proxy_url` | empty | HTTP proxy in the site own network that outgoing connections must go through (HTTP CONNECT). Leave empty for direct access. This is not the reverse proxy in front of the Coordinator. Format `http://[user:pass@]host:port`, only `http://` is accepted. Used for the control channel WebSocket fallback; QUIC (UDP) does not go through it. |
 | `network.outbound_allowlist` | empty | Internal addresses or CIDR networks that webhooks, polled APIs, SFTP, SMTP, S3, MQTT and Home Assistant may still reach, such as `["127.0.0.1"]` for a broker on the same machine. Without an entry, loopback, link-local (including the cloud metadata address `169.254.169.254`), unspecified and multicast addresses are refused, for literal addresses and for host names that resolve to them. LAN addresses are always allowed. |
 | `files.allowed_roots` | `["/var/lib/reeframe"]` | Folders local destinations may write to and file watchers may watch. Paths must be absolute, and symbolic links that lead outside are refused. Add a folder here before pointing a destination at it, for example a mounted NAS share. |
-| `webrtc.max_sessions` | `16` | Most WebRTC sessions the Coordinator may open at once. Sessions run on reeflow's WebRTC server, and only on an enrolled backend. Their site tokens are checked against `auth.jwks_url`, or the enrolled Coordinator URL plus `/.well-known/jwks.json` when it is unset. |
+| `webrtc.max_sessions` | `16` | Most WebRTC sessions at once on reeflow's WebRTC server, which always runs. Apps open sessions with `POST /live/sessions` on the API (see the API reference), and an enrolled backend's Coordinator opens them too, with site tokens checked against `auth.jwks_url`, or the enrolled Coordinator URL plus `/.well-known/jwks.json` when it is unset. Both kinds count toward this limit. |
 | `webrtc.udp_bind` | `0.0.0.0:8556` | UDP address for the media of every WebRTC session. Sessions pick cameras over their `ctl` DataChannel; open this port to clients. |
-| `webrtc.announce_ip` | unset | Address offered to clients for `webrtc.udp_bind`. When unset and the bind address is unspecified, the primary LAN address is used. |
+| `webrtc.announce_ip` | unset | Address offered to clients for `webrtc.udp_bind`. When unset and the bind address is unspecified, the primary LAN address is used. In Docker, set it to the Docker host's address, or clients get the container's. |
 | `data_dir` | `.` | Directory for files the backend makes itself: the generated API certificate and key (`tls/`) and the first-run `setup-token`. Relative to the working directory, which is `/var/lib/reeframe` for the Debian package and the Docker image. Set it (`VMS_DATA_DIR`) to run the backend as a normal user from elsewhere. |
 | `log_level` | `info` | Stderr log filter. Takes a level or any `RUST_LOG`-style directive, for example `info,vms_media=debug`. A non-empty `RUST_LOG` overrides it. SQL statements are logged only when the filter names `sqlx` (for example `info,sqlx=debug`); otherwise only slow-statement warnings show. |
 
@@ -110,6 +111,15 @@ These are fields on the camera itself, set with `POST /cameras` or `PATCH /camer
 | `sub_rtsp_url` | unset | Low-resolution stream used for live view and analytics. Recording always uses `rtsp_url`. |
 
 Changes apply right away to a running camera. Changing `rtsp_url`, `sub_rtsp_url` or the credentials reconnects it.
+
+### rtsps:// cameras
+
+An `rtsps://` camera's certificate is pinned on first use, like an SSH host key. When the camera is saved (or probed), the daemon connects, reads the SHA-256 fingerprint of the certificate the camera presents and adds it to the URL as `#fingerprint=<hex>`. A camera that doesn't answer then is pinned on its first successful connect; the daemon retries every minute. From then on, the camera is only read with that certificate: if it presents another one, the connection is refused and the daemon logs a warning with both fingerprints.
+
+- To trust a camera's new certificate, for example after a reset or firmware update, remove `#fingerprint=...` from its URL. The next save pins the new one.
+- To pin a known certificate yourself, put `#fingerprint=<hex>` in the URL; colons and case don't matter.
+- `#verify=0` takes any certificate without pinning: encrypted, but not authenticated.
+- Without `rtsps://`, the stream isn't encrypted.
 
 ### Motion detection mode
 

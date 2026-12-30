@@ -48,6 +48,7 @@ mod m20260101_000045_add_system_events;
 mod m20260101_000046_add_user_tokens_revoked_at;
 mod m20260101_000047_drop_startup_only_settings;
 mod m20260101_000048_add_camera_groups_and_stream_facts;
+mod m20260101_000049_create_revoked_sign_ins;
 
 pub struct Migrator;
 
@@ -103,6 +104,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260101_000046_add_user_tokens_revoked_at::Migration),
             Box::new(m20260101_000047_drop_startup_only_settings::Migration),
             Box::new(m20260101_000048_add_camera_groups_and_stream_facts::Migration),
+            Box::new(m20260101_000049_create_revoked_sign_ins::Migration),
         ]
     }
 }

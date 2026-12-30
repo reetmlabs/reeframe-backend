@@ -278,15 +278,52 @@ pub async fn login(req: &mut Request, depot: &mut Depot) -> Result<Json<AuthResp
 
 /// POST /auth/logout
 ///
-/// Ends every session of the caller: refresh tokens issued until now stop
-/// working. Access tokens run out on their own within minutes. The audit
-/// middleware records the sign-out.
+/// Signs out this device: the refresh token of the sign-in the access token
+/// belongs to stops working and that sign-in's live sessions close. Other
+/// devices stay signed in. A token from before 0.4.1, which names no
+/// sign-in, signs out everywhere instead. Access tokens run out on their own
+/// within minutes. The audit middleware records the sign-out.
 #[endpoint]
 pub async fn logout(depot: &mut Depot) -> Result<NoContent, ApiError> {
     if let (Ok(state), Ok(claims)) = (depot.obtain::<AppState>(), depot.obtain::<AuthClaims>()) {
-        state.user_repo.revoke_tokens(claims.user_id).await?;
+        match claims.sign_in {
+            Some(sign_in) => {
+                let expires = chrono::Utc::now()
+                    + chrono::Duration::seconds(state.auth_provider.refresh_ttl_secs());
+                state
+                    .user_repo
+                    .revoke_sign_in(sign_in, claims.user_id, expires.fixed_offset())
+                    .await?;
+                crate::routes::live::close_sign_in_sessions(state, sign_in, "signed out").await;
+            }
+            None => sign_out_everywhere(state, claims.user_id, "signed out").await?,
+        }
     }
     Ok(NoContent)
+}
+
+/// POST /auth/logout/all
+///
+/// Signs out everywhere: every refresh token of the caller issued until now
+/// stops working and all their live sessions close, on every device. Access
+/// tokens run out on their own within minutes. The audit middleware records
+/// the sign-out.
+#[endpoint]
+pub async fn logout_all(depot: &mut Depot) -> Result<NoContent, ApiError> {
+    if let (Ok(state), Ok(claims)) = (depot.obtain::<AppState>(), depot.obtain::<AuthClaims>()) {
+        sign_out_everywhere(state, claims.user_id, "signed out everywhere").await?;
+    }
+    Ok(NoContent)
+}
+
+async fn sign_out_everywhere(
+    state: &AppState,
+    user_id: Uuid,
+    reason: &str,
+) -> Result<(), ApiError> {
+    state.user_repo.revoke_tokens(user_id).await?;
+    crate::routes::live::close_user_sessions(state, user_id, reason).await;
+    Ok(())
 }
 
 /// Records a sign-in or setup attempt for `username`, which `user` is when it
@@ -353,8 +390,17 @@ pub async fn refresh(
             "this session has ended; sign in again",
         ));
     }
+    if let Some(sign_in) = claims.sign_in {
+        if state.user_repo.is_sign_in_revoked(sign_in).await? {
+            return Err(ApiError::unauthorized(
+                "this session has ended; sign in again",
+            ));
+        }
+    }
 
-    let access_token = state.auth_provider.issue_access_token(&user)?;
+    let access_token = state
+        .auth_provider
+        .issue_access_token(&user, claims.sign_in)?;
     Ok(Json(AccessTokenResponse { access_token }))
 }
 
@@ -390,8 +436,9 @@ pub async fn me(depot: &mut Depot) -> Result<Json<MeDto>, ApiError> {
 }
 
 fn issue_tokens(state: &AppState, user: user::Model) -> Result<Json<AuthResponse>, ApiError> {
-    let access_token = state.auth_provider.issue_access_token(&user)?;
-    let refresh_token = state.auth_provider.issue_refresh_token(&user)?;
+    let sign_in = Some(Uuid::new_v4());
+    let access_token = state.auth_provider.issue_access_token(&user, sign_in)?;
+    let refresh_token = state.auth_provider.issue_refresh_token(&user, sign_in)?;
     Ok(Json(AuthResponse {
         access_token,
         refresh_token,
@@ -436,8 +483,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let setup_access = auth_provider.issue_access_token(&admin).unwrap();
-        let setup_refresh = auth_provider.issue_refresh_token(&admin).unwrap();
+        let setup_access = auth_provider.issue_access_token(&admin, None).unwrap();
+        let setup_refresh = auth_provider.issue_refresh_token(&admin, None).unwrap();
         auth_provider.verify_token(&setup_access).await.unwrap();
 
         // -- POST /auth/login --
@@ -448,7 +495,7 @@ mod tests {
             .filter(|u| u.enabled)
             .filter(|u| verify_password("correct horse battery staple", &u.password_hash))
             .unwrap();
-        let login_access = auth_provider.issue_access_token(&logged_in).unwrap();
+        let login_access = auth_provider.issue_access_token(&logged_in, None).unwrap();
         auth_provider.verify_token(&login_access).await.unwrap();
 
         // -- POST /auth/refresh --
@@ -458,7 +505,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let new_access = auth_provider.issue_access_token(&refreshed_user).unwrap();
+        let new_access = auth_provider
+            .issue_access_token(&refreshed_user, None)
+            .unwrap();
         auth_provider.verify_token(&new_access).await.unwrap();
     }
 
@@ -476,11 +525,11 @@ mod tests {
             })
             .await
             .unwrap();
-        let old = auth_provider.issue_refresh_token(&user).unwrap();
+        let old = auth_provider.issue_refresh_token(&user, None).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         user_repo.revoke_tokens(user.id).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let new = auth_provider.issue_refresh_token(&user).unwrap();
+        let new = auth_provider.issue_refresh_token(&user, None).unwrap();
 
         let revoked = user_repo
             .get(user.id)

@@ -40,6 +40,7 @@ pub const ACTIONS: &[AuditAction] = &[
     action("auth.setup", "First admin created", "user"),
     action("auth.sign_in", "Signed in", "user"),
     action("auth.sign_out", "Signed out", "user"),
+    action("auth.sign_out_everywhere", "Signed out everywhere", "user"),
     action("user.create", "User created", "user"),
     action("user.update", "User changed", "user"),
     action("user.delete", "User deleted", "user"),

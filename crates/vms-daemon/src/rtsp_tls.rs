@@ -1,6 +1,6 @@
-//! Whether the RTSP restream is RTSPS. Installs made before the SDK served
-//! RTSPS keep plain RTSP unless `rtsp.tls` says otherwise, so their viewers
-//! don't break on upgrade; installs made after default to RTSPS.
+//! Whether the RTSP restream is RTSPS. Installs made before the restream
+//! served RTSPS keep plain RTSP unless `rtsp.tls` says otherwise, so their
+//! viewers don't break on upgrade; new installs default to RTSPS.
 
 use std::path::Path;
 
@@ -13,7 +13,7 @@ use crate::{api_tls, config};
 const DEFAULT_SCHEME_KEY: &str = "rtsp.default_scheme";
 
 /// The install's default scheme, `rtsps` or `rtsp`, decided on its first
-/// start: `rtsps` only for a new install on an SDK that serves it.
+/// start with this version: `rtsps` for a new install (no users yet).
 pub async fn install_default_is_rtsps(
     settings: &SettingsRepo,
     user_count: u64,
@@ -21,7 +21,7 @@ pub async fn install_default_is_rtsps(
     if let Some(row) = settings.get(DEFAULT_SCHEME_KEY).await? {
         return Ok(serde_json::from_str::<String>(&row.value)? == "rtsps");
     }
-    let rtsps = vms_media::RTSPS_SUPPORTED && user_count == 0;
+    let rtsps = user_count == 0;
     let scheme = if rtsps { "rtsps" } else { "rtsp" };
     settings
         .upsert(DEFAULT_SCHEME_KEY, scheme.into(), false)
@@ -34,19 +34,14 @@ pub async fn install_default_is_rtsps(
 pub fn choose(
     configured: Option<bool>,
     install_default_rtsps: bool,
-    supported: bool,
-) -> Result<(bool, Option<&'static str>), String> {
+) -> (bool, Option<&'static str>) {
     match configured {
-        Some(true) if !supported => Err(
-            "rtsp.tls = true needs a reeflow SDK that serves RTSPS; this build serves plain RTSP"
-                .into(),
-        ),
-        Some(tls) => Ok((tls, None)),
-        None if supported && !install_default_rtsps => Ok((
+        Some(tls) => (tls, None),
+        None if !install_default_rtsps => (
             false,
-            Some("The RTSP restream stays plain RTSP for this upgraded install; set rtsp.tls = true (VMS_RTSP__TLS=true) to serve RTSPS"),
-        )),
-        None => Ok((supported && install_default_rtsps, None)),
+            Some("The RTSP restream stays plain RTSP for this upgraded install; set rtsp.tls = true (VMS_RTSP__TLS=true) to serve RTSPS with the API certificate"),
+        ),
+        None => (true, None),
     }
 }
 
@@ -57,15 +52,7 @@ pub fn restream_tls(
     data_dir: &Path,
     install_default_rtsps: bool,
 ) -> anyhow::Result<Option<RestreamTls>> {
-    let (tls, warning) = choose(
-        cfg.rtsp.tls,
-        install_default_rtsps,
-        vms_media::RTSPS_SUPPORTED,
-    )
-    .map_err(|e| {
-        tracing::error!("{e}");
-        anyhow::anyhow!(e)
-    })?;
+    let (tls, warning) = choose(cfg.rtsp.tls, install_default_rtsps);
     if let Some(w) = warning {
         tracing::warn!("{w}");
     }
@@ -76,6 +63,8 @@ pub fn restream_tls(
     Ok(Some(RestreamTls {
         fingerprint_sha256: cert.fingerprint,
         allow_outside: cfg.rtsp.allow_outside,
+        cert_pem: cert.cert_pem,
+        key_pem: cert.key_pem,
     }))
 }
 
@@ -85,14 +74,11 @@ mod tests {
 
     #[test]
     fn rtsps_follows_the_setting_then_the_install_default() {
-        assert!(choose(Some(true), false, false).is_err());
-        assert_eq!(choose(Some(true), false, true), Ok((true, None)));
-        assert_eq!(choose(Some(false), true, true), Ok((false, None)));
-        assert_eq!(choose(None, true, true), Ok((true, None)));
-        assert_eq!(choose(None, true, false), Ok((false, None)));
-        let (tls, warning) = choose(None, false, true).unwrap();
+        assert_eq!(choose(Some(true), false), (true, None));
+        assert_eq!(choose(Some(false), true), (false, None));
+        assert_eq!(choose(None, true), (true, None));
+        let (tls, warning) = choose(None, false);
         assert!(!tls && warning.unwrap().contains("rtsp.tls = true"));
-        assert_eq!(choose(None, false, false), Ok((false, None)));
     }
 
     #[tokio::test]
@@ -101,10 +87,17 @@ mod tests {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         vms_db::Migrator::up(&db, None).await.unwrap();
         let settings = SettingsRepo::new(db);
-        let first = install_default_is_rtsps(&settings, 0).await.unwrap();
-        assert_eq!(first, vms_media::RTSPS_SUPPORTED);
-        assert_eq!(install_default_is_rtsps(&settings, 5).await.unwrap(), first);
+        assert!(install_default_is_rtsps(&settings, 0).await.unwrap());
+        assert!(install_default_is_rtsps(&settings, 5).await.unwrap());
         let row = settings.get(DEFAULT_SCHEME_KEY).await.unwrap().unwrap();
-        assert!(row.value.contains("rtsp"));
+        assert!(row.value.contains("rtsps"));
+
+        let upgraded = SettingsRepo::new({
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            vms_db::Migrator::up(&db, None).await.unwrap();
+            db
+        });
+        assert!(!install_default_is_rtsps(&upgraded, 3).await.unwrap());
+        assert!(!install_default_is_rtsps(&upgraded, 0).await.unwrap());
     }
 }

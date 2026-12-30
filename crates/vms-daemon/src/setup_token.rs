@@ -41,19 +41,34 @@ pub fn prepare(file: &Path, user_count: u64) -> anyhow::Result<SetupToken> {
     };
     // Only the path: the journal is readable by the adm group, the file only
     // by root and the daemon's user.
+    let shown = absolute(file);
     eprintln!(
         "First-run setup: POST /auth/setup needs the one-time setup token to create the first admin.\n\
          Read it with: sudo cat {}\n\
          It stops working once the admin exists.",
-        file.display()
+        shown.display()
     );
-    tracing::info!(file = %file.display(), "Waiting for first-run setup; the setup token is in the file");
+    tracing::info!(file = %shown.display(), "Waiting for first-run setup; the setup token is in the file");
     Ok(SetupToken::pending(token, file.to_path_buf()))
+}
+
+/// `file` as an absolute path, so the hint works from any directory.
+fn absolute(file: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(file)
+        .or_else(|_| std::path::absolute(file))
+        .unwrap_or_else(|_| file.to_path_buf())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shown_path_is_absolute() {
+        let shown = absolute(Path::new("./setup-token"));
+        assert!(shown.is_absolute(), "{}", shown.display());
+        assert!(shown.ends_with("setup-token"));
+    }
 
     #[tokio::test]
     async fn a_fresh_install_gets_one_token_that_survives_a_restart() {

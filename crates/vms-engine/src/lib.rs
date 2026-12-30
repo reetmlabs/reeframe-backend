@@ -1,9 +1,11 @@
 // vms-engine: event bus, pipeline registry, trigger evaluator, scheduler,
 // pipeline executor, resource manager, and stat monitor.
 
+pub mod camera_tls;
 pub mod chunk_reconciliation;
 pub mod coverage;
 pub mod event_bus;
+pub mod live_offer;
 pub mod metrics;
 mod payload_path;
 pub mod pipeline_executor;

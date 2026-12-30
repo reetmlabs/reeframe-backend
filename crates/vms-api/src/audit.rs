@@ -31,6 +31,7 @@ pub fn action_for(
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let (name, param) = match parts.as_slice() {
         ["auth", "logout"] if post => ("auth.sign_out", None),
+        ["auth", "logout", "all"] if post => ("auth.sign_out_everywhere", None),
 
         ["users"] if post => ("user.create", None),
         ["users", "{id}"] if patch => ("user.update", Some("id")),
@@ -405,6 +406,11 @@ mod tests {
     fn listed_requests_record_their_action_and_target() {
         let cases = [
             (Method::POST, "auth/logout", Some(("auth.sign_out", None))),
+            (
+                Method::POST,
+                "auth/logout/all",
+                Some(("auth.sign_out_everywhere", None)),
+            ),
             (
                 Method::PATCH,
                 "users/{id}",

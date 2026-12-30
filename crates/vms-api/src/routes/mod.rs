@@ -8,6 +8,7 @@ mod discovery;
 mod events;
 mod export_jobs;
 mod health;
+pub(crate) mod live;
 mod metrics;
 mod pipeline_edges;
 mod pipeline_graph;
@@ -114,7 +115,8 @@ fn guarded_routes() -> Router {
         .push(
             Router::with_path("auth")
                 .push(Router::with_path("me").get(auth::me))
-                .push(Router::with_path("logout").post(auth::logout)),
+                .push(Router::with_path("logout").post(auth::logout))
+                .push(Router::with_path("logout/all").post(auth::logout_all)),
         )
         .push(
             Router::with_path("audit")
@@ -170,6 +172,11 @@ fn guarded_routes() -> Router {
         .push(
             Router::with_path("restream")
                 .push(Router::with_path("credentials").get(restream::get_credentials)),
+        )
+        .push(
+            Router::with_path("live/sessions")
+                .post(live::create_session)
+                .push(Router::with_path("{id}").delete(live::delete_session)),
         )
         .push(
             Router::with_path("cameras")
@@ -469,6 +476,7 @@ mod tests {
                 username: "tester".into(),
                 roles: vec![role],
                 expires_at: i64::MAX,
+                sign_in: None,
             });
         }
     }
@@ -489,6 +497,7 @@ mod tests {
         vec![
             ("GET", "auth/me".into(), Anyone),
             ("POST", "auth/logout".into(), Anyone),
+            ("POST", "auth/logout/all".into(), Anyone),
             ("GET", "audit/events".into(), P(AuditRead)),
             ("GET", "audit/actions".into(), P(AuditRead)),
             ("GET", "audit/settings".into(), P(AuditRead)),
@@ -510,6 +519,8 @@ mod tests {
             ("POST", format!("users/{ID}/api-keys"), Anyone),
             ("DELETE", format!("users/{ID}/api-keys/{ID}"), Anyone),
             ("GET", "restream/credentials".into(), P(LiveView)),
+            ("POST", "live/sessions".into(), P(LiveView)),
+            ("DELETE", "live/sessions/{id}".into(), P(LiveView)),
             ("GET", "cameras".into(), P(CamerasRead)),
             ("POST", "cameras".into(), P(CamerasWrite)),
             ("GET", c.clone(), P(CamerasRead)),

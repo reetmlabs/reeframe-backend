@@ -30,14 +30,16 @@ pub fn rule(method: &Method, path: &str) -> Rule {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let read_write = |read, write| Rule::Need(if get { read } else { write });
     match parts.as_slice() {
-        ["auth", "me" | "logout"] | ["system", "license"] => Rule::SignedIn,
+        ["auth", "me" | "logout"] | ["auth", "logout", "all"] | ["system", "license"] => {
+            Rule::SignedIn
+        }
 
         ["users"] | ["roles", ..] => read_write(UsersRead, UsersManage),
         ["users", "{id}"] if *method == Method::DELETE => Rule::Need(UsersManage),
         ["users", "{id}"] => Rule::SignedIn,
         ["users", "{id}", "api-keys", ..] => Rule::SignedIn,
 
-        ["restream", "credentials"] => Rule::Need(LiveView),
+        ["restream", "credentials"] | ["live", "sessions", ..] => Rule::Need(LiveView),
 
         ["cameras", "{id}", "restream", _] => Rule::Need(LiveView),
         ["cameras", "{id}", "recordings", ..]

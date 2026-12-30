@@ -264,6 +264,7 @@ impl AuthProvider for CoordinatorJwksAuthProvider {
             username: claims.username,
             roles: vec![map_coordinator_role(&claims.role).to_string()],
             expires_at: claims.exp,
+            sign_in: None,
         })
     }
 

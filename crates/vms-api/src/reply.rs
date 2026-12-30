@@ -73,3 +73,38 @@ impl EndpointOutRegister for NoContent {
             .insert("204", salvo::oapi::Response::new("No content"));
     }
 }
+
+/// `201 Created` with an SDP answer (`application/sdp`) and the new
+/// session's path in `Location`.
+pub struct SdpCreated {
+    pub sdp: String,
+    pub location: String,
+}
+
+impl Scribe for SdpCreated {
+    fn render(self, res: &mut Response) {
+        res.status_code(StatusCode::CREATED);
+        let _ = res.add_header(salvo::http::header::LOCATION, self.location, true);
+        let _ = res.add_header(salvo::http::header::CONTENT_TYPE, "application/sdp", true);
+        let _ = res.write_body(self.sdp);
+    }
+}
+
+impl EndpointOutRegister for SdpCreated {
+    fn register(_components: &mut Components, operation: &mut Operation) {
+        use salvo::oapi::{BasicType, Content, Header, Object};
+        let response =
+            salvo::oapi::Response::new("The SDP answer, with the server's ICE candidates")
+                .add_content(
+                    "application/sdp",
+                    Content::new(Object::with_type(BasicType::String)),
+                )
+                .add_header(
+                    "Location",
+                    Header::new(Object::with_type(BasicType::String)).description(
+                        "The session's path, `/live/sessions/{id}`; DELETE it to end the session.",
+                    ),
+                );
+        operation.responses.insert("201", response);
+    }
+}

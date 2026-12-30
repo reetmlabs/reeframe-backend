@@ -6,6 +6,7 @@ use uuid::Uuid;
 use vms_core::VmsError;
 
 use super::{db_err, now};
+use crate::entities::revoked_sign_in;
 use crate::entities::user::{self, ActiveModel, UserRole};
 
 /// bcrypt work factor.
@@ -160,6 +161,46 @@ impl UserRepo {
         Ok(())
     }
 
+    /// Ends one sign-in of `user_id`: tokens carrying `sign_in` are refused
+    /// until `expires_at`. Rows past their expiry are dropped meanwhile.
+    pub async fn revoke_sign_in(
+        &self,
+        sign_in: Uuid,
+        user_id: Uuid,
+        expires_at: chrono::DateTime<chrono::FixedOffset>,
+    ) -> Result<(), VmsError> {
+        revoked_sign_in::Entity::delete_many()
+            .filter(revoked_sign_in::Column::ExpiresAt.lt(now()))
+            .exec(&self.db)
+            .await
+            .map_err(db_err)?;
+        if revoked_sign_in::Entity::find_by_id(sign_in)
+            .one(&self.db)
+            .await
+            .map_err(db_err)?
+            .is_none()
+        {
+            revoked_sign_in::ActiveModel {
+                id: Set(sign_in),
+                user_id: Set(user_id),
+                expires_at: Set(expires_at),
+            }
+            .insert(&self.db)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `sign_in` was ended by signing out.
+    pub async fn is_sign_in_revoked(&self, sign_in: Uuid) -> Result<bool, VmsError> {
+        Ok(revoked_sign_in::Entity::find_by_id(sign_in)
+            .one(&self.db)
+            .await
+            .map_err(db_err)?
+            .is_some())
+    }
+
     pub async fn delete(&self, id: Uuid) -> Result<(), VmsError> {
         let u = user::Entity::find_by_id(id)
             .one(&self.db)
@@ -310,6 +351,25 @@ mod tests {
             .tokens_revoked_at
             .is_some());
         repo.revoke_tokens(Uuid::new_v4()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_revoked_sign_in_is_kept_until_it_expires() {
+        let repo = test_repo().await;
+        let user = Uuid::new_v4();
+        let (ended, other, old) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let later = now() + chrono::Duration::days(30);
+        repo.revoke_sign_in(old, user, now() - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        repo.revoke_sign_in(ended, user, later).await.unwrap();
+        repo.revoke_sign_in(ended, user, later).await.unwrap();
+        assert!(repo.is_sign_in_revoked(ended).await.unwrap());
+        assert!(!repo.is_sign_in_revoked(other).await.unwrap());
+        assert!(
+            !repo.is_sign_in_revoked(old).await.unwrap(),
+            "expired rows go"
+        );
     }
 
     #[tokio::test]
