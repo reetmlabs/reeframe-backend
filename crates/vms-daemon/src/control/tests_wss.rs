@@ -320,7 +320,10 @@ async fn a_close_code_from_the_coordinator_maps_to_its_reason() {
         &mut channel,
         &fast_timings(),
         &CancellationToken::new(),
-        &mut None,
+        Inbound {
+            sessions: &mut None,
+            revocations: None,
+        },
     )
     .await;
 

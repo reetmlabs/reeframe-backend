@@ -35,8 +35,10 @@ use tracing_subscriber::{
     Layer, Registry,
 };
 use vms_api::{
-    auth::LocalJwtAuthProvider, coordinator_auth::CoordinatorJwksAuthProvider,
-    routes::build_router, state::AppState,
+    auth::LocalJwtAuthProvider,
+    coordinator_auth::{self, CoordinatorJwksAuthProvider},
+    routes::build_router,
+    state::AppState,
 };
 use vms_db::{
     ApiKeyRepo, AuditRepo, CameraRepo, ContactListRepo, ContactRepo, Crypto,
@@ -261,6 +263,12 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Users whose access the Coordinator revoked. Every verifier of
+    // Coordinator-issued tokens checks it; the control channel fills it.
+    let revocations = Arc::new(coordinator_auth::AccessRevocations::new(
+        reeframe_protocol::ACCESS_REVOCATION_TTL,
+    ));
+
     // Local auth stays active in every `mode`. Trusting Coordinator tokens
     // is added on top, and the BE works without any `jwks_url`.
     let coordinator_auth_provider = if cfg.auth.mode == "oidc" {
@@ -278,12 +286,15 @@ async fn main() -> anyhow::Result<()> {
         })?;
         let client =
             coordinator::http_client(coordinator_roots.clone(), coordinator::JWKS_TIMEOUT)?;
-        let provider = Arc::new(CoordinatorJwksAuthProvider::new(
-            jwks_url.clone(),
-            client,
-            std::time::Duration::from_secs(cfg.auth.jwks_refresh_interval_secs),
-            be_id,
-        ));
+        let provider = Arc::new(
+            CoordinatorJwksAuthProvider::new(
+                jwks_url.clone(),
+                client,
+                std::time::Duration::from_secs(cfg.auth.jwks_refresh_interval_secs),
+                be_id,
+            )
+            .with_revocations(revocations.clone()),
+        );
         // The Coordinator may start after this server, so its keys load in
         // the background instead of holding up startup.
         tokio::spawn({
@@ -399,7 +410,12 @@ async fn main() -> anyhow::Result<()> {
         (Some(client), Some(identity)) => {
             let verifier: Arc<dyn vms_core::AuthProvider> = match &coordinator_auth_provider {
                 Some(provider) => provider.clone(),
-                None => site_token_verifier(identity, &cfg.auth, coordinator_roots)?,
+                None => site_token_verifier(
+                    identity,
+                    &cfg.auth,
+                    coordinator_roots,
+                    revocations.clone(),
+                )?,
             };
             let (to_sessions, inbound) = tokio::sync::mpsc::unbounded_channel();
             let (outbound, from_sessions) = tokio::sync::mpsc::unbounded_channel();
@@ -410,10 +426,12 @@ async fn main() -> anyhow::Result<()> {
                 session_roles.clone(),
             );
             let task = tokio::spawn(manager.run(inbound, webrtc_shutdown.clone()));
-            let client = client.with_sessions(control::SessionLink {
-                to_sessions,
-                from_sessions,
-            });
+            let client = client
+                .with_sessions(control::SessionLink {
+                    to_sessions,
+                    from_sessions,
+                })
+                .with_revocations(revocations.clone());
             (Some(client), Some(task))
         }
         (client, _) => {
@@ -425,7 +443,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            (client, None)
+            (
+                client.map(|c| c.with_revocations(revocations.clone())),
+                None,
+            )
         }
     };
 
@@ -1054,6 +1075,7 @@ fn site_token_verifier(
     identity: &identity::SiteIdentity,
     auth: &config::AuthConfig,
     roots: rustls::RootCertStore,
+    revocations: Arc<coordinator_auth::AccessRevocations>,
 ) -> anyhow::Result<Arc<CoordinatorJwksAuthProvider>> {
     let jwks_url = auth.jwks_url.clone().unwrap_or_else(|| {
         format!(
@@ -1061,12 +1083,15 @@ fn site_token_verifier(
             identity.coordinator_url.trim_end_matches('/')
         )
     });
-    let provider = Arc::new(CoordinatorJwksAuthProvider::new(
-        jwks_url.clone(),
-        coordinator::http_client(roots, coordinator::JWKS_TIMEOUT)?,
-        std::time::Duration::from_secs(auth.jwks_refresh_interval_secs),
-        identity.be_id,
-    ));
+    let provider = Arc::new(
+        CoordinatorJwksAuthProvider::new(
+            jwks_url.clone(),
+            coordinator::http_client(roots, coordinator::JWKS_TIMEOUT)?,
+            std::time::Duration::from_secs(auth.jwks_refresh_interval_secs),
+            identity.be_id,
+        )
+        .with_revocations(revocations),
+    );
     tokio::spawn({
         let provider = provider.clone();
         async move { provider.load_with_retry().await }

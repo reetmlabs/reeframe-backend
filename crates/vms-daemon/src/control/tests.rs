@@ -273,6 +273,9 @@ async fn serve_connection(
                     if write_message(&mut send, &close).await.is_err() {
                         break;
                     }
+                    if n == 2 && write_message(&mut send, &revoked()).await.is_err() {
+                        break;
+                    }
                     if n == 1 {
                         // A close discards unsent stream data, so the message
                         // gets a moment to arrive first.
@@ -507,6 +510,15 @@ async fn quic_trusts_a_coordinator_signed_by_a_ca_from_the_ca_file() {
     );
 }
 
+const REVOKED_USER: &str = "6d2b8f4e-1c3a-4e7b-9f0d-5a8c2e1b7d34";
+
+fn revoked() -> Message {
+    Message::AccessRevoked {
+        user_id: REVOKED_USER.into(),
+        revoked_at: chrono::Utc::now().timestamp(),
+    }
+}
+
 #[tokio::test]
 async fn session_messages_pass_both_ways_and_the_link_survives_a_reconnect() {
     let key = crate::identity::generate_key();
@@ -526,6 +538,10 @@ async fn session_messages_pass_both_ways_and_the_link_survives_a_reconnect() {
         to_sessions,
         from_sessions,
     });
+    let revocations = Arc::new(AccessRevocations::new(
+        reeframe_protocol::ACCESS_REVOCATION_TTL,
+    ));
+    let client = client.with_revocations(revocations.clone());
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(client.run(shutdown.clone()));
 
@@ -538,6 +554,8 @@ async fn session_messages_pass_both_ways_and_the_link_survives_a_reconnect() {
         }
     }
     assert_eq!(server.connections(), 2);
+    let user = REVOKED_USER.parse().unwrap();
+    wait_until("the revocation", || revocations.is_revoked(user, Some(0))).await;
 
     let answer = Message::SessionAnswer {
         session_id: "s1".into(),
