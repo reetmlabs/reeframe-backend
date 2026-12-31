@@ -4,6 +4,7 @@ pub mod access;
 pub mod audit;
 pub mod auth;
 pub mod coordinator_auth;
+pub mod ctl_cameras;
 pub mod error;
 pub mod login_throttle;
 pub mod logs;

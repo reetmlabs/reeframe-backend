@@ -1831,6 +1831,116 @@ mod tests {
         media.shutdown().await.unwrap();
     }
 
+    /// A viewer's `quality.set` may cap a mid's bitrate with `max_kbps`: a
+    /// cap is taken and, under the camera's measured bitrate, leaves the mid
+    /// on keyframes with reason `capped`; a cap of 0 is refused. Host ctl
+    /// requests reach the handler and its replies reach the viewer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_ctl_takes_bitrate_caps_and_host_requests() {
+        use reeflow::{LiveQuality, TestViewer, ViewerEvent};
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("reeflow-webrtc-ctl");
+        let (media, _live_rx) = reeflow_manager(&dir);
+        let cam = Uuid::new_v4();
+        let url = format!("rtsp://127.0.0.1:{}/cam", tcp_camera());
+        media.hold_live(cam, &url, None).await.unwrap();
+        let live = media
+            .start_live_sessions(
+                crate::LiveConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    ..Default::default()
+                },
+                crate::LiveHosts {
+                    access: std::sync::Arc::new(crate::AnySession),
+                    audit: std::sync::Arc::new(vms_core::LogAuditSink),
+                },
+            )
+            .await
+            .unwrap();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        assert!(live.on_ctl_request(Box::new(move |session, request| {
+            let ours = request.contains(r#""type":"cameras.list""#);
+            if ours {
+                let _ = asked_tx.send((session.to_owned(), request.to_owned()));
+            }
+            ours
+        })));
+        let next = |rx: &std::sync::mpsc::Receiver<ViewerEvent>,
+                    want: &dyn Fn(&ViewerEvent) -> bool| loop {
+            let event = rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("no event within 20 s");
+            if want(&event) {
+                return event;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let viewer = TestViewer::new(crate::engine::running().unwrap(), 1, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        let crate::Offered::Answer(sdp) = live
+            .offer("s1", viewer.offer().to_owned(), Vec::new(), None)
+            .await
+        else {
+            panic!("not answered");
+        };
+        viewer.answer(&sdp).unwrap();
+        next(&rx, &|e| matches!(e, ViewerEvent::Ready));
+
+        let list = r#"{"id":7,"type":"cameras.list","v":1,"after":null}"#;
+        viewer.ctl(list).unwrap();
+        let heard = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(heard, ("s1".to_owned(), list.to_owned()));
+        assert!(live.ctl_send(
+            "s1",
+            r#"{"id":7,"type":"cameras","v":1,"cameras":[],"next":null}"#
+        ));
+        next(
+            &rx,
+            &|e| matches!(e, ViewerEvent::Reply(r) if r.kind == "cameras" && r.request == 7),
+        );
+        assert!(!live.ctl_send("nosuch", "{}"));
+        assert!(!live.ctl_send("s1", &format!(r#"{{"pad":"{}"}}"#, "a".repeat(16 * 1024))));
+
+        let mid = viewer.mids()[0].clone();
+        viewer
+            .live_start(&cam.to_string(), LiveQuality::Auto, &mid)
+            .unwrap();
+        next(&rx, &|e| matches!(e, ViewerEvent::Video { .. }));
+        let zero = format!(
+            r#"{{"id":8,"type":"quality.set","v":1,"mid":"{mid}","quality":"main","max_kbps":0}}"#
+        );
+        viewer.ctl(&zero).unwrap();
+        let refused = next(
+            &rx,
+            &|e| matches!(e, ViewerEvent::Reply(r) if r.request == 8),
+        );
+        assert!(
+            matches!(&refused, ViewerEvent::Reply(r) if r.code.as_deref() == Some("bad_message")),
+            "{refused:?}"
+        );
+        let capped = viewer
+            .quality_set(&mid, LiveQuality::Main, Some(1))
+            .unwrap();
+        let state = next(
+            &rx,
+            &|e| matches!(e, ViewerEvent::Reply(r) if r.request == capped),
+        );
+        assert!(
+            matches!(&state, ViewerEvent::Reply(r) if r.kind != "error"),
+            "{state:?}"
+        );
+        next(
+            &rx,
+            &|e| matches!(e, ViewerEvent::Reply(r) if r.request == 0 && r.text.as_deref() == Some("capped")),
+        );
+        drop(viewer);
+        live.close("s1").await;
+        media.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_reeflow_restream_of_an_unreachable_camera_fails_once_it_is_down_and_leaves_nothing_open(
     ) {

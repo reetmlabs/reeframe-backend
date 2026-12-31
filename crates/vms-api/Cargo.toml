@@ -1,6 +1,6 @@
 [package]
 name    = "vms-api"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -30,6 +30,7 @@ jsonwebtoken      = { workspace = true }
 reqwest           = { workspace = true }
 
 [dev-dependencies]
+reeflow       = { workspace = true }
 ed25519-dalek = { version = "3", features = ["pkcs8"] }
 rand          = { workspace = true }
 base64        = { workspace = true }

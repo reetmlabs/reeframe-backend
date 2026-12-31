@@ -183,6 +183,7 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot) -> Result<Json<Us
     // The update revokes tokens on a new password, role or disable.
     if user.tokens_revoked_at != revoked_before {
         crate::routes::live::close_user_sessions(state, id, "account changed").await;
+        state.cameras_changed();
     }
     Ok(Json(UserDto::from(user)))
 }

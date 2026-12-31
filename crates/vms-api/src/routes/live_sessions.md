@@ -34,7 +34,7 @@ Requests:
 |---|---|---|
 | `live.start` | `camera`, `mid`, optional `quality`: `main` or `sub` | `quality.state` once the stream plays |
 | `live.stop` | `mid` | none |
-| `quality.set` | `mid`, `quality`: `main`, `sub` or `auto_floor` | `quality.state` at once |
+| `quality.set` | `mid`, `quality`: `main`, `sub` or `auto_floor`, optional `max_kbps` (a bitrate cap, below) | `quality.state` at once |
 | `audio.start` | `camera` | none; the camera's audio plays on the audio m-line |
 | `audio.stop` | | none |
 | `talk.request` | `camera` | `talk.state` |
@@ -44,6 +44,7 @@ Requests:
 | `playback.frames` | `camera`, `from`, `to` | none; the frames come on `frames` |
 | `still` | `camera`, optional `at` (a recorded frame; left out: the picture now), optional `width` and `height` (even, 16 to 3840; default 640x360) | none; a JPEG comes on `frames` |
 | `playback.stop` | `request`: the `id` of a running playback or still | none |
+| `cameras.list` | optional `after` | `cameras`; see `ctl_cameras.md` |
 
 Examples:
 
@@ -58,10 +59,11 @@ Examples:
 
 Replies and notices:
 
-- `quality.state`: `mid`, `requested` (`main`, `sub` or `auto_floor`), `actual` (`main`, `sub` or `keyframes`), `reason` (`requested`, `congested`, `recovered` or `codec`).
+- `quality.state`: `mid`, `requested` (`main`, `sub` or `auto_floor`), `actual` (`main`, `sub` or `keyframes`), `reason` (`requested`, `congested`, `recovered`, `codec` or `capped`), and `max_kbps` when the mid is capped.
   - Live starts on the sub stream. A camera without a sub stream starts on main.
   - Asking for main switches at main's next keyframe, announced by a `quality.state` with `"id": null`. A switch with no keyframe within 10 s is cancelled.
   - `main` and `auto_floor` follow the link: down to sub when it is congested, back up when it recovers. `auto_floor` also goes down to the sub stream's keyframes only when the link is very weak.
+  - `max_kbps` (integer kbit/s, 1 to 10000000; left out or `null`: no cap) caps the mid's bitrate. The cap stays with the mid, across later `live.start` requests, until a `quality.set` without it. Video isn't transcoded: the mid plays main when main's bitrate, averaged over 5 s, fits under the cap, else sub when sub's does (or isn't measured yet), else keyframes only. A stream that goes over the cap is left at its next keyframe with reason `capped`. A capped mid starts on sub and steps up to main only once main is measured under the cap and the link allows it. The link is never probed above the sum of the session's caps. A keyframe or a burst can exceed the cap briefly. A cap of 0 or out of range gets `bad_message`.
 - `talk.state`: `camera`, `state`, and `holder` (the holding session's id) when `granted` or `busy`. The states:
   - `granted`
   - `busy`: someone else holds the camera; one talker per camera, RTSP talkers included.

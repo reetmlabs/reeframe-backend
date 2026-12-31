@@ -44,14 +44,28 @@ pub fn running() -> Result<&'static Engine, VmsError> {
     engine(DEFAULT_WORKER_THREADS)
 }
 
+/// A tracing event at the engine line's level, under a fixed target.
+macro_rules! emit {
+    ($target:literal, $level:expr, $from:expr, $message:expr) => {
+        match $level {
+            LogLevel::Error => tracing::error!(target: $target, from = $from, "{}", $message),
+            LogLevel::Warn => tracing::warn!(target: $target, from = $from, "{}", $message),
+            LogLevel::Info => tracing::info!(target: $target, from = $from, "{}", $message),
+            LogLevel::Debug => tracing::debug!(target: $target, from = $from, "{}", $message),
+            LogLevel::Trace => tracing::trace!(target: $target, from = $from, "{}", $message),
+            LogLevel::Off => {}
+        }
+    };
+}
+
+/// Engine lines go out under `reeflow`, or under `reeflow::deps` when they
+/// come from one of the engine's dependencies (such as its TURN client), so
+/// the daemon's filter can hold those back; `from` keeps where they came from.
 fn log(level: LogLevel, target: &str, message: &str) {
-    match level {
-        LogLevel::Error => tracing::error!(target: "reeflow", from = target, "{message}"),
-        LogLevel::Warn => tracing::warn!(target: "reeflow", from = target, "{message}"),
-        LogLevel::Info => tracing::info!(target: "reeflow", from = target, "{message}"),
-        LogLevel::Debug => tracing::debug!(target: "reeflow", from = target, "{message}"),
-        LogLevel::Trace => tracing::trace!(target: "reeflow", from = target, "{message}"),
-        LogLevel::Off => {}
+    if target.starts_with("reeflow") {
+        emit!("reeflow", level, target, message);
+    } else {
+        emit!("reeflow::deps", level, target, message);
     }
 }
 
@@ -65,5 +79,38 @@ mod tests {
         let b = engine(4).unwrap() as *const Engine;
         assert_eq!(a, b);
         assert_eq!(running().unwrap() as *const Engine, a);
+    }
+
+    #[test]
+    fn engine_dependency_lines_go_under_their_own_target() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        #[derive(Clone, Default)]
+        struct Seen(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Seen {
+            fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(e.metadata().target().to_owned());
+            }
+        }
+        let seen = Seen::default();
+        let subscriber = tracing_subscriber::registry().with(seen.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            log(
+                LogLevel::Info,
+                "turn_client_proto::protocol",
+                " return=None",
+            );
+            log(LogLevel::Info, "str0m::ice", "x");
+            log(LogLevel::Info, "reeflow_webrtc::site", "x");
+            log(LogLevel::Off, "reeflow_webrtc::site", "x");
+        });
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            ["reeflow::deps", "reeflow::deps", "reeflow"]
+        );
     }
 }
