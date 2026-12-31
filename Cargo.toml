@@ -52,11 +52,11 @@ serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
 
-# Media: the reeflow SDK's Rust crates, pinned to the commit that pins its
-# v0.7.1 release. The build links the signed SDK release (see
+# Media: the reeflow SDK's Rust crates, pinned to the tag of its
+# v0.7.2 release. The build links the signed SDK release (see
 # dist/sdk/fetch-sdk.sh).
-reeflow     = { git = "https://github.com/reetmlabs/reeframe-reeflow-sdk", rev = "e75721652d606329fb936227e9351e1a74101e3a" }
-reeflow-sys = { git = "https://github.com/reetmlabs/reeframe-reeflow-sdk", rev = "e75721652d606329fb936227e9351e1a74101e3a" }
+reeflow     = { git = "https://github.com/reetmlabs/reeframe-reeflow-sdk", tag = "v0.7.2" }
+reeflow-sys = { git = "https://github.com/reetmlabs/reeframe-reeflow-sdk", tag = "v0.7.2" }
 
 
 # External sources
