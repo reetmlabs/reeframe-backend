@@ -339,6 +339,7 @@ pub async fn create_camera(
     };
 
     let camera = state.camera_repo.create(input).await?;
+    state.cameras_changed();
     vms_engine::live_offer::sync(&state.camera_repo, &state.media_manager, camera.id).await;
     state
         .media_manager
@@ -521,6 +522,7 @@ pub async fn update_camera(
     };
 
     let camera = state.camera_repo.update(id, input).await?;
+    state.cameras_changed();
     if urls_changed && state.media_manager.is_running(id) {
         if let Some((camera, password)) = state.camera_repo.get_decrypted(id).await? {
             let (rtsp_url, sub_rtsp_url) = resolve_camera_urls(&camera, password.as_deref());
@@ -576,6 +578,7 @@ pub async fn delete_camera(req: &mut Request, depot: &mut Depot) -> Result<NoCon
     }
 
     state.camera_repo.delete(id).await?;
+    state.cameras_changed();
     state.media_manager.withdraw_camera(id);
     // Its events went with the row, so their pictures go too.
     let dir = state.media_recording_dir.clone();

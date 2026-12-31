@@ -98,6 +98,8 @@ pub struct AppState {
     /// Who opened each `/live/sessions` session, which their requests are
     /// held to.
     pub session_roles: Arc<vms_media::SessionRoles>,
+    /// The camera list on live sessions' `ctl` channel.
+    pub ctl_cameras: Arc<crate::ctl_cameras::CtlCameras>,
     pub ring_buffer_manager: Arc<RingBufferManager>,
     pub event_bus: Arc<EventBus>,
     pub pipeline_registry: Arc<PipelineRegistry>,
@@ -118,6 +120,14 @@ impl AppState {
         let new = self.pipeline_registry.snapshot();
         self.resource_manager.sync(&old, &new).await;
         Ok(())
+    }
+
+    /// Tells live sessions whose camera list changed, in the background.
+    /// Call after cameras are added, removed or edited, or a user's access
+    /// changes.
+    pub fn cameras_changed(&self) {
+        let ctl = self.ctl_cameras.clone();
+        tokio::spawn(async move { ctl.changed().await });
     }
 
     /// Evict a destination's cached transport client. Call after a destination

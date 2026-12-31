@@ -51,6 +51,11 @@ impl SessionRoles {
         self.by_session.lock().unwrap().get(session_id).cloned()
     }
 
+    /// Every listed session and its owner.
+    pub fn sessions(&self) -> HashMap<String, SessionOwner> {
+        self.by_session.lock().unwrap().clone()
+    }
+
     /// The sessions `user_id` opened.
     pub fn sessions_of(&self, user_id: Uuid) -> Vec<String> {
         self.by_session

@@ -118,6 +118,8 @@ curl -k -X POST https://localhost:8080/cameras/$CAM/restream/start -H "authoriza
 
 The restream takes viewers from the local network only and asks for the site's restream credentials. The URL never carries them; fetch them with `curl -k https://localhost:8080/restream/credentials -H "authorization: Bearer $TOKEN"` (`{"username":"restream","password":"..."}`) and play `rtsp://restream:<password>@<host>:8554/<camera>/sub`.
 
+The restream takes Digest logins with `qop=auth`, which FFmpeg, VLC and the Reeframe desktop app send. GStreamer's `rtspsrc`, and apps that play RTSP through it, send Digest without `qop` (RFC 2069) and get 401. To let them in, set `rtsp.allow_digest_rfc2069 = true` ([docs/configuration.md](docs/configuration.md)). It's off by default because such a login can be replayed while its nonce is valid. With `rtsp.tls` on, an eavesdropper can't see the login to replay it.
+
 For a quick live start, set the camera's sub stream to a keyframe every 1 s ([docs/configuration.md](docs/configuration.md#camera-settings-for-live-view)).
 
 In Docker, set `VMS_RTSP__PUBLIC_HOST` to the Docker host's address so `restream_url` is playable from another machine. Otherwise it contains the container's address.
@@ -135,7 +137,7 @@ Supported systems: Ubuntu 24.04 natively, and Debian 12 through the Docker image
 ```bash
 sudo install -d -m 0755 /etc/reeframe
 sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32); } > /etc/reeframe/env'
-sudo apt install ./reeframe-backend_0.4.1_ubuntu24.04_amd64.deb
+sudo apt install ./reeframe-backend_0.4.2_ubuntu24.04_amd64.deb
 ```
 
 The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe.service`, creates the `reeframe` user and `/var/lib/reeframe`, starts the service, and keeps an existing `/etc/reeframe/env` as it is. If the secrets are missing it installs anyway, skips the start and says what to set. Then create the first admin with `POST /auth/setup` as shown above.
@@ -146,7 +148,7 @@ Both packages run cameras on the reeflow SDK, which decodes and encodes video wi
 
 H.264 encoding (`transcode`, and `watermark` and `merge_clips` when available) runs on the GPU when one has an H.264 encoder: VA-API through the host's libva driver (such as `intel-media-va-driver` or `mesa-va-drivers`), then NVENC with NVIDIA's driver 530.41 or newer. Otherwise it uses Cisco's OpenH264, which Reeframe never ships: the `.deb` downloads it from Cisco while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256. Run that script again any time; without a GPU encoder or OpenH264, `watermark` and `merge_clips` write AV1. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
-From 0.4.1 on, each release publishes a Docker image on GHCR for amd64: `docker pull ghcr.io/reetmlabs/reeframe-backend:0.4.1` (or `:latest`). It is the image `docker compose up -d --build` builds in [Quick start](#quick-start), with the same environment, volumes and ports.
+From 0.4.1 on, each release publishes a Docker image on GHCR for amd64: `docker pull ghcr.io/reetmlabs/reeframe-backend:0.4.2` (or `:latest`). It is the image `docker compose up -d --build` builds in [Quick start](#quick-start), with the same environment, volumes and ports.
 
 ## Building from source
 

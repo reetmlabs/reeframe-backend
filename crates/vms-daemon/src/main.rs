@@ -855,6 +855,18 @@ async fn main() -> anyhow::Result<()> {
 
     // -- HTTP API --
     let trigger_evaluator_shutdown = trigger_evaluator.clone();
+    let ctl_cameras = Arc::new(vms_api::ctl_cameras::CtlCameras::new(
+        Arc::new(vms_api::ctl_cameras::RepoCameras {
+            repo: camera_repo.clone(),
+            status: {
+                let media = media_manager.clone();
+                Arc::new(move |id| media.camera_status(id))
+            },
+        }),
+        session_roles.clone(),
+        live.clone(),
+    ));
+    vms_api::ctl_cameras::serve(&ctl_cameras, &live, tokio::runtime::Handle::current());
     let state = AppState {
         db: db.clone(),
         camera_repo,
@@ -895,6 +907,7 @@ async fn main() -> anyhow::Result<()> {
         media_manager: media_manager.clone(),
         live_sessions: live.clone(),
         session_roles,
+        ctl_cameras,
         ring_buffer_manager,
         event_bus,
         pipeline_registry,
@@ -1083,8 +1096,6 @@ async fn live_sessions(
     Ok(Arc::new(sessions))
 }
 
-/// Builds the control channel client for an enrolled site. A `control_addr`
-/// that cannot be parsed stops startup like any other config error.
 /// Verifies the site tokens of WebRTC offers when Coordinator login is off.
 /// Without `[auth] jwks_url`, the keys come from the enrolled Coordinator.
 fn site_token_verifier(
@@ -1249,18 +1260,65 @@ fn rust_log_env() -> Option<String> {
     std::env::var("RUST_LOG").ok().filter(|v| !v.is_empty())
 }
 
-/// A non-empty `RUST_LOG` overrides the configured `log_level`. SQLx logs
-/// every statement at info, so unless the directive names `sqlx` only its
-/// warnings (slow statements) are shown.
+/// Dependency targets held at `warn` whatever the level, unless the filter
+/// names them: they log at info per packet, request or SQL statement. The
+/// engine's own dependencies (TURN, STUN, str0m) log under `reeflow::deps`.
+const QUIET_TARGETS: &[&str] = &[
+    "reeflow::deps",
+    "turn_client_proto",
+    "turn_types",
+    "stun_proto",
+    "stun_types",
+    "str0m",
+    "webrtc",
+    "rustls",
+    "tokio_rustls",
+    "hyper",
+    "hyper_util",
+    "h2",
+    "reqwest",
+    "tower",
+    "tower_http",
+    "sqlx",
+    "rumqttc",
+    "tungstenite",
+    "tokio_tungstenite",
+];
+
+/// A non-empty `RUST_LOG` overrides the configured `log_level`. Each of
+/// [`QUIET_TARGETS`] the directive doesn't name is added at `warn`, or at the
+/// directive's default level when that is quieter (`error`, `off`).
 fn log_directive(rust_log: Option<String>, log_level: &str) -> String {
     let directive = rust_log
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| log_level.to_string());
-    if directive.contains("sqlx") {
-        directive
-    } else {
-        format!("{directive},sqlx=warn")
+    let parts: Vec<&str> = directive.split(',').map(str::trim).collect();
+    let quiet = match parts
+        .iter()
+        .rev()
+        .find(|p| !p.contains('=') && !p.is_empty())
+    {
+        Some(level) if level.eq_ignore_ascii_case("error") || level.eq_ignore_ascii_case("off") => {
+            level.to_ascii_lowercase()
+        }
+        _ => "warn".to_owned(),
+    };
+    // A directive's target is what precedes `=` or a span filter `[`.
+    let named: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| p.split_once('=').map(|(t, _)| t))
+        .map(|t| t.split('[').next().unwrap_or(t).trim())
+        .collect();
+    let mut out = directive.clone();
+    for target in QUIET_TARGETS {
+        let is_named = named
+            .iter()
+            .any(|n| n == target || n.strip_prefix(target).is_some_and(|r| r.starts_with("::")));
+        if !is_named {
+            out.push_str(&format!(",{target}={quiet}"));
+        }
     }
+    out
 }
 
 /// Parses an `EnvFilter` directive, falling back to `info` if it is invalid.
@@ -1402,30 +1460,109 @@ mod tests {
             .any(|m| m.key == RESTREAM_CREDENTIALS_KEY));
     }
 
+    /// The directive without the quiet targets [`log_directive`] adds.
+    fn own_part(directive: &str) -> String {
+        directive
+            .split(',')
+            .filter(|p| {
+                !QUIET_TARGETS
+                    .iter()
+                    .any(|t| *p == format!("{t}=warn") || *p == format!("{t}=error"))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     #[test]
     fn log_level_applies_when_rust_log_is_unset() {
-        assert_eq!(log_directive(None, "debug"), "debug,sqlx=warn");
+        assert_eq!(own_part(&log_directive(None, "debug")), "debug");
     }
 
     #[test]
     fn rust_log_overrides_log_level() {
         assert_eq!(
-            log_directive(Some("warn".into()), "debug"),
-            "warn,sqlx=warn"
+            own_part(&log_directive(Some("warn".into()), "debug")),
+            "warn"
         );
     }
 
     #[test]
     fn empty_rust_log_counts_as_unset() {
         assert_eq!(
-            log_directive(Some(String::new()), "debug"),
-            "debug,sqlx=warn"
+            own_part(&log_directive(Some(String::new()), "debug")),
+            "debug"
         );
     }
 
     #[test]
-    fn a_directive_naming_sqlx_keeps_its_statement_logs() {
-        assert_eq!(log_directive(None, "info,sqlx=debug"), "info,sqlx=debug");
+    fn a_directive_naming_a_quiet_target_keeps_it() {
+        let d = log_directive(None, "info,sqlx=debug,turn_client_proto::protocol=info");
+        assert!(d.contains(",sqlx=debug") && !d.contains("sqlx=warn"), "{d}");
+        assert!(!d.contains("turn_client_proto=warn"), "{d}");
+        assert!(d.contains("hyper=warn"), "{d}");
+        // `vms_webrtc` is not `webrtc`.
+        assert!(log_directive(None, "vms_webrtc=debug").contains(",webrtc=warn"));
+    }
+
+    #[test]
+    fn a_quieter_level_quiets_the_dependencies_too() {
+        let d = log_directive(None, "error");
+        assert!(d.contains("hyper=error") && !d.contains("=warn"), "{d}");
+        assert!(log_directive(None, "off").contains("h2=off"));
+    }
+
+    /// The default filter, and `debug`, keep dependencies' info and debug
+    /// lines out, the engine's TURN lines included, but not their warnings
+    /// or the backend's own lines.
+    #[test]
+    fn the_default_filter_silences_noisy_dependencies() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::Context;
+
+        #[derive(Clone, Default)]
+        struct Seen(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Seen {
+            fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
+                let m = e.metadata();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", m.level(), m.target()));
+            }
+        }
+
+        for level in [DEFAULT_LOG_FILTER, "debug"] {
+            let seen = Seen::default();
+            let (filter, error) = parse_log_filter(&log_directive(None, level));
+            assert!(error.is_none());
+            let subscriber = tracing_subscriber::registry()
+                .with(filter)
+                .with(seen.clone());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "reeflow::deps", from = "turn_client_proto::protocol", " return=None");
+                tracing::info!(target: "turn_client_proto::protocol", " return=None");
+                tracing::info!(target: "str0m::ice", "x");
+                tracing::info!(target: "webrtc_ice::agent", "x");
+                tracing::info!(target: "rustls::client", "x");
+                tracing::debug!(target: "hyper::proto", "x");
+                tracing::info!(target: "h2::codec", "x");
+                tracing::info!(target: "sqlx::query", "x");
+                tracing::warn!(target: "reeflow::deps", "kept");
+                tracing::warn!(target: "turn_client_proto::protocol", "kept");
+                tracing::info!(target: "reeflow", "kept");
+                tracing::info!(target: "vms_daemon", "kept");
+            });
+            assert_eq!(
+                *seen.0.lock().unwrap(),
+                [
+                    "WARN reeflow::deps",
+                    "WARN turn_client_proto::protocol",
+                    "INFO reeflow",
+                    "INFO vms_daemon"
+                ],
+                "{level}"
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use reeflow::{Lowest, Quality, WebRtc, WebRtcConfig, WebRtcHosts};
@@ -67,10 +67,16 @@ pub enum Offered {
     Gone(String),
 }
 
+/// Takes a `ctl` request the engine doesn't handle: the session id and the
+/// request's JSON text. It runs on an engine thread and must not block;
+/// `true` means the host replies later with [`LiveSessions::ctl_send`].
+pub type CtlRequest = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// The running WebRTC server and the sessions answered on it, by the
 /// Coordinator's session id.
 pub struct LiveSessions {
     server: Arc<WebRtc>,
+    ctl: Arc<OnceLock<CtlRequest>>,
     ids: Arc<Mutex<HashSet<String>>>,
     viewers: Arc<Viewers>,
     access: Arc<dyn SessionAccess>,
@@ -110,6 +116,11 @@ impl LiveSessions {
         let (tx, rx) = mpsc::unbounded_channel();
         let revoked = tx.clone();
         let (known, gone, access_gone) = (ids.clone(), viewers.clone(), access.clone());
+        let ctl: Arc<OnceLock<CtlRequest>> = Arc::default();
+        let handler = ctl.clone();
+        hosts.ctl_request = Some(Box::new(move |session: &str, request: &str| {
+            handler.get().is_some_and(|f| f(session, request))
+        }));
         hosts.ended = Some(Box::new(move |session: &str, reason: &str| {
             gone.left(session);
             access_gone.left(session);
@@ -120,6 +131,7 @@ impl LiveSessions {
         let server = WebRtc::start(engine, config, hosts)?;
         Ok(Self {
             server: Arc::new(server),
+            ctl,
             ids,
             viewers,
             access,
@@ -201,6 +213,25 @@ impl LiveSessions {
         true
     }
 
+    /// Sets who takes the `ctl` requests the engine doesn't handle; until
+    /// then they get `unsupported`. False if one was set already.
+    pub fn on_ctl_request(&self, handler: CtlRequest) -> bool {
+        self.ctl.set(handler).is_ok()
+    }
+
+    /// Sends `message` on the session's `ctl` channel: a reply to a request
+    /// the handler took, or a notice with `"id":null`. False when it wasn't
+    /// sent: over 16 KiB, or the session has no open channel.
+    pub fn ctl_send(&self, session_id: &str, message: &str) -> bool {
+        match self.server.ctl_send(session_id, message) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(session_id, error = %e, "ctl message not sent");
+                false
+            }
+        }
+    }
+
     /// Sessions on the server, including those being set up.
     pub fn sessions(&self) -> usize {
         self.server.sessions().unwrap_or(0) as usize
@@ -259,6 +290,7 @@ pub(crate) async fn start(
         talk_event: Some(Box::new(move |event| talk_events.event(event))),
         ended: None,
         live_event: None,
+        ctl_request: None,
     };
     let live =
         LiveSessions::start(media.engine(), webrtc, callbacks, viewers, access).map_err(|e| {
