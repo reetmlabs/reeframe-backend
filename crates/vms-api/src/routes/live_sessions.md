@@ -2,7 +2,7 @@
 
 1. Create a peer connection with the transceivers and DataChannels below, make an offer, set it as the local description and wait for ICE gathering to finish, so the offer carries the client's candidates. There is no endpoint for trickling candidates later.
 2. `POST /live/sessions` with the offer as the body, `Content-Type: application/sdp`, and the usual `Authorization: Bearer <JWT>` or `X-API-Key`.
-3. The reply is `201 Created`, `Content-Type: application/sdp`, with the answer as the body and `Location: /live/sessions/{id}`. Set it as the remote description. The answer carries every server candidate: a host candidate on the UDP port of `webrtc.udp_bind` (default 8556) at `webrtc.announce_ip`, or the server's LAN address. No STUN or TURN servers are used.
+3. The reply is `201 Created`, `Content-Type: application/sdp`, with the answer as the body and `Location: /live/sessions/{id}`. Set it as the remote description. The answer carries every server candidate: a host candidate on the UDP port of `webrtc.udp_bind` (default 8556) at each address of `webrtc.announce_ip`, or at the server's LAN address. No STUN or TURN servers are used.
 4. When the `ctl` DataChannel opens, send `ping` every second and ask for cameras with `live.start`.
 5. `DELETE` the `Location` path to end the session. A session also ends when ICE doesn't connect within 30 s, or stays disconnected for 30 s. No message on `ctl` announces the end; the peer connection just closes.
 

@@ -6,4 +6,4 @@ git-fetch-with-cli = true
 # checks its signature and checksum before it links it. Set the variable
 # yourself to use another copy.
 [env]
-REEFLOW_SDK_ARCHIVE = { value = ".reeflow-sdk/reeflow-sdk-0.7.3-x86_64-unknown-linux-gnu.tar.xz", relative = true }
+REEFLOW_SDK_ARCHIVE = { value = ".reeflow-sdk/reeflow-sdk-0.7.4-x86_64-unknown-linux-gnu.tar.xz", relative = true }

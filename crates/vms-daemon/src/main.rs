@@ -1086,7 +1086,7 @@ async fn live_sessions(
 ) -> anyhow::Result<vms_webrtc::Reeflow> {
     let live = vms_media::LiveConfig {
         bind: cfg.udp_bind.parse()?,
-        announce: cfg.announce_ip.as_deref().map(str::parse).transpose()?,
+        announce: cfg.announce_ips()?,
         max_sessions: cfg.max_sessions,
         ..vms_media::LiveConfig::default()
     };

@@ -29,9 +29,10 @@ const LIVE_GRACE: Duration = Duration::from_secs(10);
 pub struct LiveConfig {
     /// UDP address for the media of every session.
     pub bind: SocketAddr,
-    /// Address offered to clients as the host candidate. When `None`, the
-    /// bound address, or the primary LAN address if that is unspecified.
-    pub announce: Option<IpAddr>,
+    /// Addresses offered to clients as host candidates, each with the bound
+    /// port. When empty, the bound address, or the primary LAN address if
+    /// that is unspecified.
+    pub announce: Vec<IpAddr>,
     pub max_sessions: usize,
     /// How long an answer waits for ICE gathering.
     pub gathering_limit: Duration,
@@ -41,7 +42,7 @@ impl Default for LiveConfig {
     fn default() -> Self {
         Self {
             bind: SocketAddr::from(([0, 0, 0, 0], 8556)),
-            announce: None,
+            announce: Vec::new(),
             max_sessions: 16,
             gathering_limit: Duration::from_secs(2),
         }
@@ -258,10 +259,10 @@ pub(crate) async fn start(
     hosts: LiveHosts,
     catalog: Arc<ChunkCatalog>,
 ) -> Result<LiveSessions, VmsError> {
-    let announce = announce_addr(config.bind, config.announce);
+    let announce = announce_addrs(config.bind, &config.announce);
     let webrtc = WebRtcConfig {
         bind: config.bind.to_string(),
-        announce: announce.map(|a| a.to_string()),
+        announce: announce.clone(),
         max_sessions: u32::try_from(config.max_sessions).unwrap_or(u32::MAX),
         gathering_limit: config.gathering_limit,
         stills: true,
@@ -332,16 +333,22 @@ async fn sweep(media: Weak<ReeflowMedia>, server: Weak<WebRtc>) {
     }
 }
 
-/// The host candidate's address: `ip` if given, else the primary LAN
-/// address when `bind` is unspecified. `None` announces the bound address.
-fn announce_addr(bind: SocketAddr, ip: Option<IpAddr>) -> Option<SocketAddr> {
-    let ip = ip.or_else(|| {
-        bind.ip()
-            .is_unspecified()
-            .then(|| primary_ip()?.parse().ok())
-            .flatten()
-    })?;
-    Some(SocketAddr::new(ip, bind.port()))
+/// The engine's announce list, comma-separated: each of `ips` with the bound
+/// port, else the primary LAN address when `bind` is unspecified. `None`
+/// announces the bound address.
+fn announce_addrs(bind: SocketAddr, ips: &[IpAddr]) -> Option<String> {
+    let detected;
+    let ips = if ips.is_empty() && bind.ip().is_unspecified() {
+        detected = primary_ip().and_then(|ip| ip.parse::<IpAddr>().ok());
+        detected.as_slice()
+    } else {
+        ips
+    };
+    let list: Vec<String> = ips
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, bind.port()).to_string())
+        .collect();
+    (!list.is_empty()).then(|| list.join(","))
 }
 
 #[cfg(test)]
@@ -397,13 +404,37 @@ mod tests {
     }
 
     #[test]
-    fn the_host_candidate_is_the_given_address_or_the_bound_one() {
+    fn the_host_candidates_are_the_given_addresses_or_the_bound_one() {
         let bound: SocketAddr = "192.168.1.5:8556".parse().unwrap();
-        assert_eq!(announce_addr(bound, None), None);
-        let given: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(announce_addrs(bound, &[]), None);
+        let given: Vec<IpAddr> = vec!["10.0.0.2".parse().unwrap(), "fd00::5".parse().unwrap()];
         assert_eq!(
-            announce_addr(bound, Some(given)),
-            Some("10.0.0.2:8556".parse().unwrap())
+            announce_addrs(bound, &given).as_deref(),
+            Some("10.0.0.2:8556,[fd00::5]:8556")
         );
+    }
+
+    #[tokio::test]
+    async fn every_announced_address_is_a_host_candidate() {
+        let engine = crate::engine::running().unwrap();
+        let config = WebRtcConfig {
+            bind: "127.0.0.1:0".into(),
+            announce: Some("10.9.8.7:40000,10.9.8.8:40000".into()),
+            ..WebRtcConfig::default()
+        };
+        let live = LiveSessions::start(
+            engine,
+            config,
+            WebRtcHosts::default(),
+            Viewers::unlogged(),
+            Arc::new(AnySession),
+        )
+        .unwrap();
+        let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new(), None).await else {
+            panic!("the offer was not answered");
+        };
+        assert!(sdp.contains("10.9.8.7 40000"), "{sdp}");
+        assert!(sdp.contains("10.9.8.8 40000"), "{sdp}");
+        assert!(live.close("s1").await);
     }
 }

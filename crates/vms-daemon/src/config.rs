@@ -338,9 +338,27 @@ pub struct WebRtcConfig {
     /// UDP address for the media of every session on the reeflow engine.
     /// VMS_WEBRTC__UDP_BIND.
     pub udp_bind: String,
-    /// Address offered to clients for that socket; the primary LAN address
-    /// when unset and `udp_bind` is unspecified. VMS_WEBRTC__ANNOUNCE_IP.
+    /// Addresses offered to clients for that socket, comma-separated; the
+    /// primary LAN address when unset and `udp_bind` is unspecified.
+    /// VMS_WEBRTC__ANNOUNCE_IP.
     pub announce_ip: Option<String>,
+}
+
+impl WebRtcConfig {
+    /// The addresses in `announce_ip`; empty when it is unset or blank.
+    pub fn announce_ips(&self) -> anyhow::Result<Vec<std::net::IpAddr>> {
+        let Some(list) = self.announce_ip.as_deref() else {
+            return Ok(Vec::new());
+        };
+        list.split(',')
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(|ip| {
+                ip.parse()
+                    .map_err(|_| anyhow::anyhow!("webrtc.announce_ip: {ip:?} is not an IP address"))
+            })
+            .collect()
+    }
 }
 
 impl Default for WebRtcConfig {
@@ -901,6 +919,22 @@ mod tests {
             from_toml("[webrtc]\nudp_bind = \"10.0.0.2:9000\"\nannounce_ip = \"203.0.113.7\"\n");
         assert_eq!(cfg.webrtc.udp_bind, "10.0.0.2:9000");
         assert_eq!(cfg.webrtc.announce_ip.as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn announce_ip_takes_a_comma_separated_list() {
+        let cfg = from_toml("[webrtc]\nannounce_ip = \"192.168.1.5, 10.0.0.2,fd00::5\"\n");
+        let ips: Vec<String> = cfg
+            .webrtc
+            .announce_ips()
+            .unwrap()
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect();
+        assert_eq!(ips, ["192.168.1.5", "10.0.0.2", "fd00::5"]);
+        assert!(WebRtcConfig::default().announce_ips().unwrap().is_empty());
+        let bad = from_toml("[webrtc]\nannounce_ip = \"192.168.1.5,lan\"\n");
+        assert!(bad.webrtc.announce_ips().is_err());
     }
 
     #[test]
