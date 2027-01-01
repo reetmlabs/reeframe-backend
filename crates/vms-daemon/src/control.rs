@@ -5,6 +5,7 @@
 mod quic;
 mod wss;
 
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -102,6 +103,13 @@ pub(crate) struct Timings {
     /// Uptime after which a lost connection counts as recovered, so the
     /// backoff starts again at `retry_base`.
     pub stable_uptime: Duration,
+    /// How often the local address toward the Coordinator is looked up.
+    pub route_check: Duration,
+    /// After the local address changed, the connection gets a ping and this
+    /// long to answer. QUIC may have moved it to the new address; if nothing
+    /// arrives, the client reconnects at once instead of waiting for
+    /// `silence_timeout`.
+    pub probe_timeout: Duration,
 }
 
 impl Default for Timings {
@@ -116,6 +124,8 @@ impl Default for Timings {
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(60),
             stable_uptime: Duration::from_secs(30),
+            route_check: Duration::from_secs(1),
+            probe_timeout: Duration::from_secs(2),
         }
     }
 }
@@ -130,6 +140,21 @@ pub(crate) struct SessionLink {
     pub from_sessions: mpsc::UnboundedReceiver<Message>,
 }
 
+/// The local address the host sends from to a peer, or `None` without a route.
+pub(crate) type LocalIp = Arc<dyn Fn(SocketAddr) -> Option<IpAddr> + Send + Sync>;
+
+/// Asks the kernel for its route to `peer`; a UDP connect sends nothing.
+fn local_ip_toward(peer: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if peer.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(bind).ok()?;
+    socket.connect(peer).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
 /// A control channel client, ready to [`run`](Self::run).
 pub(crate) struct ControlClient {
     quic: quic::Transport,
@@ -137,6 +162,7 @@ pub(crate) struct ControlClient {
     timings: Timings,
     sessions: Option<SessionLink>,
     on_access_revoked: Option<OnAccessRevoked>,
+    local_ip: LocalIp,
 }
 
 impl ControlClient {
@@ -154,7 +180,15 @@ impl ControlClient {
             timings,
             sessions: None,
             on_access_revoked: None,
+            local_ip: Arc::new(local_ip_toward),
         })
+    }
+
+    /// Replaces the route lookup, for tests that fake an address change.
+    #[cfg(test)]
+    pub(crate) fn with_local_ip(mut self, local_ip: LocalIp) -> Self {
+        self.local_ip = local_ip;
+        self
     }
 
     /// Forwards session messages to and from a session manager.
@@ -195,7 +229,8 @@ impl ControlClient {
                         sessions: &mut self.sessions,
                         on_access_revoked: self.on_access_revoked.as_deref(),
                     };
-                    session(&mut channel, &self.timings, &shutdown, inbound).await
+                    let route = Route::new(channel.route_peer(), self.local_ip.clone());
+                    session(&mut channel, &self.timings, &shutdown, inbound, route).await
                 }
                 Err(end) => end,
             };
@@ -267,6 +302,14 @@ impl Channel {
         }
     }
 
+    /// The address packets of this channel go to.
+    fn route_peer(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Quic(channel) => Some(channel.route_peer()),
+            Self::Wss(channel) => channel.route_peer(),
+        }
+    }
+
     async fn send(&mut self, message: &Message) -> Result<(), String> {
         match self {
             Self::Quic(channel) => channel.send(message).await,
@@ -313,6 +356,12 @@ enum SessionEnd {
     Lost(String),
     /// Nothing arrived within the silence timeout.
     Silent,
+    /// The host reaches the Coordinator from another local address now, and
+    /// the connection stopped answering.
+    AddressChanged {
+        from: IpAddr,
+        to: IpAddr,
+    },
 }
 
 impl SessionEnd {
@@ -361,6 +410,11 @@ impl SessionEnd {
                 retry_in_secs,
                 "Control channel silent for too long, reconnecting"
             ),
+            Self::AddressChanged { from, to } => tracing::info!(
+                %from,
+                %to,
+                "The local address changed and the control channel stopped answering, reconnecting"
+            ),
             Self::Shutdown => {}
         }
     }
@@ -368,8 +422,11 @@ impl SessionEnd {
 
 /// How long to wait before the next attempt. A Coordinator that refused the
 /// key, or another backend holding the same key, is not fixed by retrying
-/// quickly, so those wait `retry_max`.
+/// quickly, so those wait `retry_max`. A new local address is retried at once.
 fn retry_delay(end: &SessionEnd, backoff: &mut Backoff, retry_max: Duration) -> Duration {
+    if matches!(end, SessionEnd::AddressChanged { .. }) {
+        return Duration::ZERO;
+    }
     let refused = matches!(
         end,
         SessionEnd::ClosedByServer {
@@ -393,13 +450,44 @@ pub(crate) struct Inbound<'a> {
     pub on_access_revoked: Option<&'a (dyn Fn(uuid::Uuid, i64) + Send + Sync)>,
 }
 
+/// The local address a channel's packets leave from, to notice when the host
+/// moved to another network.
+struct Route {
+    peer: Option<SocketAddr>,
+    local_ip: LocalIp,
+    current: Option<IpAddr>,
+}
+
+impl Route {
+    fn new(peer: Option<SocketAddr>, local_ip: LocalIp) -> Self {
+        let current = peer.and_then(|peer| local_ip(peer));
+        Self {
+            peer,
+            local_ip,
+            current,
+        }
+    }
+
+    /// The old and new address when the route now leaves from another one.
+    /// A missing route is no change: the network may only be coming back.
+    fn changed(&mut self) -> Option<(IpAddr, IpAddr)> {
+        let now = (self.local_ip)(self.peer?)?;
+        match self.current.replace(now) {
+            Some(before) if before != now => Some((before, now)),
+            _ => None,
+        }
+    }
+}
+
 /// Runs one open channel: pings, and watches for silence until the channel
-/// ends or `shutdown` is cancelled.
+/// ends or `shutdown` is cancelled. A new local address shortens the wait for
+/// an answer to `probe_timeout`.
 async fn session(
     channel: &mut Channel,
     timings: &Timings,
     shutdown: &CancellationToken,
     inbound: Inbound<'_>,
+    mut route: Route,
 ) -> SessionEnd {
     let Inbound {
         sessions,
@@ -411,6 +499,10 @@ async fn session(
     );
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut deadline = Instant::now() + timings.silence_timeout;
+    let mut route_check = interval_at(Instant::now() + timings.route_check, timings.route_check);
+    route_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The old and new local address while a probe waits for an answer.
+    let mut probing: Option<(IpAddr, IpAddr)> = None;
 
     loop {
         tokio::select! {
@@ -431,6 +523,9 @@ async fn session(
             received = channel.recv() => match received {
                 Received::Message(message) => {
                     deadline = Instant::now() + timings.silence_timeout;
+                    if let Some((from, to)) = probing.take() {
+                        tracing::info!(%from, %to, "The local address changed, the control channel still answers");
+                    }
                     tracing::trace!(?message, "Control message received");
                     if let Message::AccessRevoked { user_id, revoked_at } = &message {
                         access_revoked(on_access_revoked, user_id, *revoked_at);
@@ -438,12 +533,28 @@ async fn session(
                         to_sessions(sessions, message);
                     }
                 }
-                Received::Other => deadline = Instant::now() + timings.silence_timeout,
+                Received::Other => {
+                    deadline = Instant::now() + timings.silence_timeout;
+                    probing = None;
+                }
                 Received::Ended(e) => return channel.end(e).await,
             },
             _ = sleep_until(deadline) => {
+                if let Some((from, to)) = probing {
+                    channel.close(CloseReason::Closed).await;
+                    return SessionEnd::AddressChanged { from, to };
+                }
                 channel.close(CloseReason::Timeout).await;
                 return SessionEnd::Silent;
+            }
+            _ = route_check.tick() => {
+                if let Some(change) = route.changed() {
+                    if let Err(e) = channel.send(&Message::Ping).await {
+                        return channel.end(e).await;
+                    }
+                    probing = Some(change);
+                    deadline = deadline.min(Instant::now() + timings.probe_timeout);
+                }
             }
         }
     }
