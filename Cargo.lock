@@ -4221,16 +4221,16 @@ dependencies = [
 
 [[package]]
 name = "reeflow"
-version = "0.7.4"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.7.4#a6816590e10cb5c592b7826c96ee1ceb529c7247"
+version = "0.8.0"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.8.0#d5c26c1534db6ee8c6f7e214c68dafea1c0807f1"
 dependencies = [
  "reeflow-sys",
 ]
 
 [[package]]
 name = "reeflow-sys"
-version = "0.7.4"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.7.4#a6816590e10cb5c592b7826c96ee1ceb529c7247"
+version = "0.8.0"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.8.0#d5c26c1534db6ee8c6f7e214c68dafea1c0807f1"
 dependencies = [
  "minisign-verify",
  "sha2 0.10.9",
@@ -6600,7 +6600,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vms-actions"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "ab_glyph",
  "aes-gcm 0.10.3",
@@ -6623,7 +6623,7 @@ dependencies = [
 
 [[package]]
 name = "vms-api"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6656,7 +6656,7 @@ dependencies = [
 
 [[package]]
 name = "vms-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6673,7 +6673,7 @@ dependencies = [
 
 [[package]]
 name = "vms-daemon"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6722,7 +6722,7 @@ dependencies = [
 
 [[package]]
 name = "vms-db"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -6746,7 +6746,7 @@ dependencies = [
 
 [[package]]
 name = "vms-engine"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6778,7 +6778,7 @@ dependencies = [
 
 [[package]]
 name = "vms-media"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6810,7 +6810,7 @@ dependencies = [
 
 [[package]]
 name = "vms-sources"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -6835,7 +6835,7 @@ dependencies = [
 
 [[package]]
 name = "vms-transports"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -6856,7 +6856,7 @@ dependencies = [
 
 [[package]]
 name = "vms-webrtc"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "async-trait",
  "reeframe-protocol",
