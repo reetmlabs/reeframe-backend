@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 vms-core          = { path = "../vms-core" }
-reeframe-protocol = { git = "https://github.com/reetmlabs/reeframe-protocol", tag = "v0.4.0" }
+reeframe-protocol = { git = "https://github.com/reetmlabs/reeframe-protocol", tag = "v0.5.0" }
 tokio             = { workspace = true }
 tokio-util        = { workspace = true }
 tracing           = { workspace = true }

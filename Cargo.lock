@@ -4221,16 +4221,16 @@ dependencies = [
 
 [[package]]
 name = "reeflow"
-version = "0.8.0"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.8.0#d5c26c1534db6ee8c6f7e214c68dafea1c0807f1"
+version = "0.8.1"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.8.1#758275cd6961f0dbeb9cd2d4eb560324d1945028"
 dependencies = [
  "reeflow-sys",
 ]
 
 [[package]]
 name = "reeflow-sys"
-version = "0.8.0"
-source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.8.0#d5c26c1534db6ee8c6f7e214c68dafea1c0807f1"
+version = "0.8.1"
+source = "git+https://github.com/reetmlabs/reeframe-reeflow-sdk?tag=v0.8.1#758275cd6961f0dbeb9cd2d4eb560324d1945028"
 dependencies = [
  "minisign-verify",
  "sha2 0.10.9",
@@ -4238,8 +4238,8 @@ dependencies = [
 
 [[package]]
 name = "reeframe-protocol"
-version = "0.4.0"
-source = "git+https://github.com/reetmlabs/reeframe-protocol?tag=v0.4.0#a622b989059cc5b1b988e6e902d5bb5b9477162f"
+version = "0.5.0"
+source = "git+https://github.com/reetmlabs/reeframe-protocol?tag=v0.5.0#1a1227732ef877e67c727bc5afd2c8f33572e6cb"
 dependencies = [
  "serde",
  "serde_json",

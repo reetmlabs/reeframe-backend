@@ -22,16 +22,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use vms_core::AuthProvider;
 
-/// `session_error` codes for ICE restarts, beside the protocol's own.
-pub mod restart_error {
-    /// The site token names another user than the one who opened the session.
-    pub const FORBIDDEN: &str = "forbidden";
-    /// The session is still being answered, or restarted already.
-    pub const RESTART_IN_PROGRESS: &str = "restart_in_progress";
-    /// The session ended.
-    pub const NOT_FOUND: &str = "not_found";
-}
-
 /// The reeflow WebRTC sessions, run by vms-media.
 pub type Reeflow = Arc<vms_media::LiveSessions>;
 
@@ -226,7 +216,7 @@ impl SessionManager {
             tracing::warn!(session_id, "Refusing an ICE restart by another user");
             return self.send_error(
                 session_id,
-                restart_error::FORBIDDEN,
+                session_error::FORBIDDEN,
                 "only the user who opened the session may restart it",
             );
         }
@@ -244,11 +234,11 @@ impl SessionManager {
                     .send(Message::SessionAnswer { session_id, sdp });
             }
             vms_media::Restarted::NotFound => {
-                self.send_error(session_id, restart_error::NOT_FOUND, "the session ended");
+                self.send_error(session_id, session_error::NOT_FOUND, "the session ended");
             }
             vms_media::Restarted::InProgress => self.send_error(
                 session_id,
-                restart_error::RESTART_IN_PROGRESS,
+                session_error::RESTART_IN_PROGRESS,
                 "the session is being answered or restarted already",
             ),
             vms_media::Restarted::Refused(message) => {
@@ -643,7 +633,7 @@ mod tests {
         ));
 
         manager.handle(offer("s1", &client_offer_with_ufrag("next"), "other"));
-        assert_eq!(error_code(&mut outbound).await, restart_error::FORBIDDEN);
+        assert_eq!(error_code(&mut outbound).await, session_error::FORBIDDEN);
         manager.handle(offer("s1", &client_offer().await, "valid"));
         assert_eq!(
             error_code(&mut outbound).await,
