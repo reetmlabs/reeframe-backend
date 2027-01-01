@@ -137,7 +137,7 @@ Supported systems: Ubuntu 24.04 natively, and Debian 12 through the Docker image
 ```bash
 sudo install -d -m 0755 /etc/reeframe
 sudo sh -c 'umask 077; { echo VMS_ENCRYPTION_KEY=$(openssl rand -base64 32); echo VMS_AUTH__JWT_SECRET=$(openssl rand -base64 32); } > /etc/reeframe/env'
-sudo apt install ./reeframe-backend_0.4.5_ubuntu24.04_amd64.deb
+sudo apt install ./reeframe-backend_0.4.6_ubuntu24.04_amd64.deb
 ```
 
 The package installs `/usr/bin/vms-daemon` and `/usr/lib/systemd/system/reeframe.service`, creates the `reeframe` user and `/var/lib/reeframe`, starts the service, and keeps an existing `/etc/reeframe/env` as it is. If the secrets are missing it installs anyway, skips the start and says what to set. Then create the first admin with `POST /auth/setup` as shown above.
@@ -148,7 +148,7 @@ Both packages run cameras on the reeflow SDK, which decodes and encodes video wi
 
 H.264 encoding (`transcode`, and `watermark` and `merge_clips` when available) runs on the GPU when one has an H.264 encoder: VA-API through the host's libva driver (such as `intel-media-va-driver` or `mesa-va-drivers`), then NVENC with NVIDIA's driver 530.41 or newer. Otherwise it uses Cisco's OpenH264, which Reeframe never ships: the `.deb` downloads it from Cisco while installing, with `/usr/lib/reeframe/fetch-openh264`, which checks Cisco's published SHA-256. Run that script again any time; without a GPU encoder or OpenH264, `watermark` and `merge_clips` write AV1. OpenH264 Video Codec provided by Cisco Systems, Inc.
 
-From 0.4.1 on, each release publishes a Docker image on GHCR for amd64: `docker pull ghcr.io/reetmlabs/reeframe-backend:0.4.5` (or `:latest`). It is the image `docker compose up -d --build` builds in [Quick start](#quick-start), with the same environment, volumes and ports.
+From 0.4.1 on, each release publishes a Docker image on GHCR for amd64: `docker pull ghcr.io/reetmlabs/reeframe-backend:0.4.6` (or `:latest`). It is the image `docker compose up -d --build` builds in [Quick start](#quick-start), with the same environment, volumes and ports.
 
 ## Building from source
 
