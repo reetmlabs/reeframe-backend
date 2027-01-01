@@ -855,17 +855,37 @@ async fn main() -> anyhow::Result<()> {
 
     // -- HTTP API --
     let trigger_evaluator_shutdown = trigger_evaluator.clone();
-    let ctl_cameras = Arc::new(vms_api::ctl_cameras::CtlCameras::new(
-        Arc::new(vms_api::ctl_cameras::RepoCameras {
-            repo: camera_repo.clone(),
-            status: {
-                let media = media_manager.clone();
-                Arc::new(move |id| media.camera_status(id))
-            },
-        }),
-        session_roles.clone(),
-        live.clone(),
-    ));
+    let ctl_cameras = Arc::new(
+        vms_api::ctl_cameras::CtlCameras::new(
+            Arc::new(vms_api::ctl_cameras::RepoCameras {
+                repo: camera_repo.clone(),
+                status: {
+                    let media = media_manager.clone();
+                    Arc::new(move |id| media.camera_status(id))
+                },
+                default_timezone: cfg.recordings.timezone.clone(),
+                recording: {
+                    let media = media_manager.clone();
+                    Arc::new(move |id| media.is_recording(id))
+                },
+            }),
+            session_roles.clone(),
+            live.clone(),
+        )
+        .with_recordings(Arc::new(vms_api::ctl_recordings::CtlRecordings::new(
+            Arc::new(vms_api::ctl_recordings::RepoDays {
+                cameras: camera_repo.clone(),
+                coverage: daily_coverage_repo.clone(),
+                recordings: recording_repo.clone(),
+                default_timezone: cfg.recordings.timezone.clone(),
+                recording: {
+                    let media = media_manager.clone();
+                    Arc::new(move |id| media.is_recording(id))
+                },
+            }),
+            session_roles.clone(),
+        ))),
+    );
     vms_api::ctl_cameras::serve(&ctl_cameras, &live, tokio::runtime::Handle::current());
     let state = AppState {
         db: db.clone(),

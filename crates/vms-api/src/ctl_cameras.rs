@@ -53,7 +53,7 @@ impl CameraState {
     }
 }
 
-/// One enabled camera, with only what the ctl list shows.
+/// One camera, with only what the ctl list shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CtlCamera {
     pub id: Uuid,
@@ -61,34 +61,51 @@ pub struct CtlCamera {
     pub groups: Vec<String>,
     pub state: CameraState,
     pub has_sub: bool,
+    /// IANA name of the zone the camera's recording days are counted in.
+    pub time_zone: String,
+    pub enabled: bool,
+    /// Whether the camera records now.
+    pub recording: bool,
 }
 
-/// Where the enabled cameras come from.
+/// Where the cameras come from.
 #[async_trait::async_trait]
 pub trait CameraSource: Send + Sync {
-    async fn enabled_cameras(&self) -> Result<Vec<CtlCamera>, VmsError>;
+    /// Every camera, enabled or not.
+    async fn cameras(&self) -> Result<Vec<CtlCamera>, VmsError>;
 }
 
-/// The enabled cameras in the database, with the state `status` reports.
+/// The cameras in the database, with the state `status` reports and
+/// whether `recording` says they record.
 pub struct RepoCameras {
     pub repo: vms_db::CameraRepo,
     pub status: Arc<dyn Fn(Uuid) -> vms_media::CameraStatus + Send + Sync>,
+    /// The `[recordings] timezone` default for cameras without their own.
+    pub default_timezone: String,
+    pub recording: Arc<dyn Fn(Uuid) -> bool + Send + Sync>,
 }
 
 #[async_trait::async_trait]
 impl CameraSource for RepoCameras {
-    async fn enabled_cameras(&self) -> Result<Vec<CtlCamera>, VmsError> {
+    async fn cameras(&self) -> Result<Vec<CtlCamera>, VmsError> {
         Ok(self
             .repo
             .list()
             .await?
             .into_iter()
-            .filter(|m| m.enabled)
             .map(|m| CtlCamera {
+                enabled: m.enabled,
+                recording: m.enabled && (self.recording)(m.id),
                 id: m.id,
                 groups: m.group_names(),
                 state: state_of(&(self.status)(m.id)),
                 has_sub: m.sub_rtsp_url.is_some(),
+                time_zone: vms_engine::time_helpers::camera_zone(
+                    m.timezone.as_deref(),
+                    &self.default_timezone,
+                )
+                .name()
+                .to_owned(),
                 name: m.name,
             })
             .collect())
@@ -117,6 +134,8 @@ pub struct CtlCameras {
     told: Mutex<HashMap<String, u64>>,
     /// Serializes change checks, so two at once don't both push.
     checking: tokio::sync::Mutex<()>,
+    /// Answers `recordings.days` on the same channel, when set.
+    recordings: Option<Arc<crate::ctl_recordings::CtlRecordings>>,
 }
 
 impl CtlCameras {
@@ -131,7 +150,17 @@ impl CtlCameras {
             sender,
             told: Mutex::new(HashMap::new()),
             checking: tokio::sync::Mutex::new(()),
+            recordings: None,
         }
+    }
+
+    /// Also answers `recordings.days` with `recordings`.
+    pub fn with_recordings(
+        mut self,
+        recordings: Arc<crate::ctl_recordings::CtlRecordings>,
+    ) -> Self {
+        self.recordings = Some(recordings);
+        self
     }
 
     /// The reply to a ctl request of `session_id`, or `None` when the request
@@ -180,7 +209,7 @@ impl CtlCameras {
         if !self.may_see(session_id) {
             return Some(error(&id, "denied", "listing cameras needs live.view"));
         }
-        let cameras = match self.source.enabled_cameras().await {
+        let cameras = match self.source.cameras().await {
             Ok(cameras) => cameras,
             Err(e) => {
                 tracing::warn!(error = %e, "Could not list cameras for a ctl request");
@@ -199,7 +228,7 @@ impl CtlCameras {
     /// change.
     pub async fn changed(&self) {
         let _one_at_a_time = self.checking.lock().await;
-        let cameras = match self.source.enabled_cameras().await {
+        let cameras = match self.source.cameras().await {
             Ok(cameras) => cameras,
             Err(e) => {
                 tracing::warn!(error = %e, "Could not list cameras to check for changes");
@@ -226,8 +255,26 @@ impl CtlCameras {
     /// Answers a ctl request of `session_id` through the sender, when it is
     /// one of this module's.
     pub async fn answer(&self, session_id: &str, request: &str) {
-        if let Some(reply) = self.handle(session_id, request.as_bytes()).await {
+        let mut reply = self.handle(session_id, request.as_bytes()).await;
+        if let (None, Some(recordings)) = (&reply, &self.recordings) {
+            reply = recordings.handle(session_id, request.as_bytes()).await;
+        }
+        if let Some(reply) = reply {
             self.sender.send(session_id, &reply);
+        }
+    }
+
+    /// Whether `request` is one [`Self::answer`] replies to, by its type.
+    fn claims(&self, request: &str) -> bool {
+        let Ok(m) = serde_json::from_str::<Value>(request) else {
+            return false;
+        };
+        match m.get("type").and_then(Value::as_str) {
+            Some("cameras.list") => true,
+            Some(kind) if crate::ctl_recordings::CtlRecordings::answers(kind) => {
+                self.recordings.is_some()
+            }
+            _ => false,
         }
     }
 
@@ -238,21 +285,15 @@ impl CtlCameras {
     }
 }
 
-/// Whether a ctl request is one this module answers, by its type.
-pub fn is_ours(request: &str) -> bool {
-    serde_json::from_str::<Value>(request)
-        .is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("cameras.list"))
-}
-
 impl CtlSender for vms_media::LiveSessions {
     fn send(&self, session_id: &str, message: &str) {
         self.ctl_send(session_id, message);
     }
 }
 
-/// Has `live` hand its `cameras.list` requests to `ctl`, answered on
-/// `runtime` because the engine thread that hands them over must not wait.
-/// False if `live` has a handler already.
+/// Has `live` hand its `cameras.list` and `recordings.days` requests to
+/// `ctl`, answered on `runtime` because the engine thread that hands them over
+/// must not wait. False if `live` has a handler already.
 pub fn serve(
     ctl: &Arc<CtlCameras>,
     live: &vms_media::LiveSessions,
@@ -261,12 +302,12 @@ pub fn serve(
     // Weak: `ctl` sends through the server that holds this handler.
     let ctl = Arc::downgrade(ctl);
     live.on_ctl_request(Box::new(move |session_id, request| {
-        if !is_ours(request) {
-            return false;
-        }
         let Some(ctl) = ctl.upgrade() else {
             return false;
         };
+        if !ctl.claims(request) {
+            return false;
+        }
         let (session_id, request) = (session_id.to_owned(), request.to_owned());
         runtime.spawn(async move { ctl.answer(&session_id, &request).await });
         true
@@ -310,6 +351,9 @@ fn entry(c: &CtlCamera) -> Value {
         "groups": c.groups.iter().take(MAX_GROUPS).map(|g| cut(g, MAX_GROUP_CHARS)).collect::<Vec<_>>(),
         "state": c.state.as_str(),
         "has_sub": c.has_sub,
+        "time_zone": c.time_zone,
+        "enabled": c.enabled,
+        "recording": c.recording,
     })
 }
 
@@ -318,13 +362,13 @@ fn cut(s: &str, chars: usize) -> String {
 }
 
 /// What a `cameras.changed` push is about: everything in the list but the
-/// state, which changes too often to push.
+/// state and recording, which change too often to push.
 fn fingerprint(cameras: &[CtlCamera]) -> u64 {
     let mut sorted = cameras.iter().collect::<Vec<_>>();
     sorted.sort_by_key(|c| c.id);
     let mut h = DefaultHasher::new();
     for c in sorted {
-        (c.id, &c.name, &c.groups, c.has_sub).hash(&mut h);
+        (c.id, &c.name, &c.groups, c.has_sub, &c.time_zone, c.enabled).hash(&mut h);
     }
     h.finish()
 }
@@ -338,7 +382,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CameraSource for Fixed {
-        async fn enabled_cameras(&self) -> Result<Vec<CtlCamera>, VmsError> {
+        async fn cameras(&self) -> Result<Vec<CtlCamera>, VmsError> {
             Ok(self.0.lock().unwrap().clone())
         }
     }
@@ -370,6 +414,9 @@ mod tests {
             groups: vec!["Outside".into()],
             state: CameraState::Online,
             has_sub: n.is_multiple_of(2),
+            time_zone: "Europe/Berlin".into(),
+            enabled: true,
+            recording: n.is_multiple_of(3),
         }
     }
 
@@ -449,6 +496,9 @@ mod tests {
                 "groups": ["Outside"],
                 "state": "online",
                 "has_sub": true,
+                "time_zone": "Europe/Berlin",
+                "enabled": true,
+                "recording": false,
             })
         );
         assert_eq!(reply["next"], Value::Null);
@@ -555,15 +605,19 @@ mod tests {
         ctl.changed().await;
         assert!(sent.take().is_empty());
 
-        // State changes are not pushed.
+        // State and recording changes are not pushed.
         source.0.lock().unwrap()[0].state = CameraState::Offline;
+        source.0.lock().unwrap()[0].recording = true;
         ctl.changed().await;
         assert!(sent.take().is_empty());
 
         // Renamed, regrouped, added, removed: each is pushed to those who may see cameras.
-        let edits: [fn(&mut Vec<CtlCamera>); 4] = [
+        let edits: [fn(&mut Vec<CtlCamera>); 7] = [
             |c| c[0].name = "A2".into(),
             |c| c[1].groups = vec!["Inside".into()],
+            |c| c[1].time_zone = "America/New_York".into(),
+            |c| c[0].enabled = false,
+            |c| c[0].enabled = true,
             |c| c.push(camera(3, "C")),
             |c| {
                 c.remove(0);
@@ -599,7 +653,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_from_the_database_skip_disabled_cameras_and_never_carry_urls_credentials_or_hosts(
+    async fn replies_from_the_database_mark_disabled_cameras_and_never_carry_urls_credentials_or_hosts(
     ) {
         use sea_orm_migration::MigratorTrait;
         use vms_db::entities::camera::{LiveViewStream, MotionDetectionMode, RingBufferStorage};
@@ -626,10 +680,12 @@ mod tests {
             groups: vec!["Yard".into()],
         };
         let gate = repo.create(create("Gate", true)).await.unwrap();
-        repo.create(create("Old gate", false)).await.unwrap();
+        let old = repo.create(create("Old gate", false)).await.unwrap();
         let source = Arc::new(RepoCameras {
             repo,
             status: Arc::new(|_| vms_media::CameraStatus::default()),
+            default_timezone: "Europe/Berlin".into(),
+            recording: Arc::new(|_| true),
         });
         let roles = Arc::new(SessionRoles::default());
         roles.insert("s1", owner("admin"));
@@ -651,15 +707,23 @@ mod tests {
             assert!(!reply.contains(secret), "{secret} in {reply}");
         }
         let reply: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(
-            reply["cameras"],
-            json!([{
-                "id": gate.id.to_string(),
-                "name": "Gate",
+        let entry = |c: &vms_db::entities::camera::Model, enabled: bool| {
+            json!({
+                "id": c.id.to_string(),
+                "name": c.name,
                 "groups": ["Yard"],
                 "state": "unknown",
                 "has_sub": true,
-            }])
+                "time_zone": "Europe/Berlin",
+                "enabled": enabled,
+                "recording": enabled,
+            })
+        };
+        let mut want = vec![(gate.id, entry(&gate, true)), (old.id, entry(&old, false))];
+        want.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            reply["cameras"],
+            Value::Array(want.into_iter().map(|(_, e)| e).collect())
         );
     }
 
@@ -674,9 +738,38 @@ mod tests {
         assert_eq!(state_of(&status), CameraState::Online);
     }
 
+    /// Every camera is in UTC, with no recordings.
+    struct NoDays;
+
+    #[async_trait::async_trait]
+    impl crate::ctl_recordings::DaySource for NoDays {
+        async fn time_zone(&self, _: Uuid) -> Result<Option<String>, VmsError> {
+            Ok(Some("UTC".into()))
+        }
+        async fn days(
+            &self,
+            _: Uuid,
+            _: chrono::NaiveDate,
+            _: chrono::NaiveDate,
+        ) -> Result<Vec<crate::ctl_recordings::RecordedDay>, VmsError> {
+            Ok(Vec::new())
+        }
+        async fn earliest(&self, _: Uuid) -> Result<Option<i64>, VmsError> {
+            Ok(None)
+        }
+        async fn ranges(
+            &self,
+            _: Uuid,
+            _: i64,
+            _: i64,
+        ) -> Result<crate::ctl_recordings::Recorded, VmsError> {
+            Ok(Default::default())
+        }
+    }
+
     /// Through a real WebRTC session: the list is asked for and answered on
-    /// `ctl`, a change is pushed, a session without live.view is denied, and
-    /// other host types still get `unsupported`.
+    /// `ctl`, a change is pushed, recording days are answered, a session
+    /// without live.view is denied, and other types still get `unsupported`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_list_and_the_push_go_over_a_sessions_ctl_channel() {
         use reeflow::{TestViewer, ViewerEvent};
@@ -694,7 +787,13 @@ mod tests {
         roles.insert("s-viewer", owner("viewer"));
         roles.insert("s-none", owner("nobody"));
         let source = Arc::new(Fixed(Mutex::new(vec![camera(1, "Gate")])));
-        let ctl = Arc::new(CtlCameras::new(source.clone(), roles, live.clone()));
+        let recordings = Arc::new(crate::ctl_recordings::CtlRecordings::new(
+            Arc::new(NoDays),
+            roles.clone(),
+        ));
+        let ctl = Arc::new(
+            CtlCameras::new(source.clone(), roles, live.clone()).with_recordings(recordings),
+        );
         assert!(serve(&ctl, &live, tokio::runtime::Handle::current()));
         assert!(!serve(&ctl, &live, tokio::runtime::Handle::current()));
 
@@ -737,6 +836,19 @@ mod tests {
 
         viewer.ctl(r#"{"id":2,"type":"other","v":1}"#).unwrap();
         next(rx, &reply("unsupported", 2));
+
+        let days = format!(
+            r#"{{"id":4,"type":"recordings.days","v":1,"camera":"{}"}}"#,
+            Uuid::from_u128(1)
+        );
+        viewer.ctl(&days).unwrap();
+        next(rx, &reply("recordings.days", 4));
+        let ranges = format!(
+            r#"{{"id":5,"type":"recordings.ranges","v":1,"camera":"{}","from":0,"to":3600000000}}"#,
+            Uuid::from_u128(1)
+        );
+        viewer.ctl(&ranges).unwrap();
+        next(rx, &reply("recordings.ranges", 5));
 
         let (denied, rx) = &viewers[1];
         denied
