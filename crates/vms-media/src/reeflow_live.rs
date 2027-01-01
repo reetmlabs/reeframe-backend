@@ -2,7 +2,7 @@
 //! a video transceiver per camera chosen over the `ctl` DataChannel, each
 //! following its quality ladder from the sub stream up.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -23,6 +23,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(5);
 /// A stream opened for a session stays open at least this long, while the
 /// session joins it.
 const LIVE_GRACE: Duration = Duration::from_secs(10);
+/// How often the primary LAN address is looked up again, when it is the one
+/// announced.
+const ADDRESS_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// Settings of the reeflow WebRTC server.
 #[derive(Debug, Clone)]
@@ -68,6 +71,94 @@ pub enum Offered {
     Gone(String),
 }
 
+/// How an ICE restart ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restarted {
+    /// The new answer SDP.
+    Answer(String),
+    /// No such session here, or it ended meanwhile.
+    NotFound,
+    /// The session is still being answered, or restarted already.
+    InProgress,
+    /// Not an ICE restart of this session's offer, or refused by the engine;
+    /// the session stays on its old path.
+    Refused(String),
+    /// Failed for this reason; the session stays on its old path.
+    Failed(String),
+}
+
+/// The m-lines and ICE username fragment of an answered session's offer, to
+/// check an ICE restart against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shape {
+    /// Each m-line's media kind and mid, in order.
+    media: Vec<(String, String)>,
+    ufrag: String,
+}
+
+impl Shape {
+    /// `None` when an m-line has no mid or the offer has no ICE ufrag.
+    fn of(sdp: &str) -> Option<Self> {
+        let mut media: Vec<(String, String)> = Vec::new();
+        let mut ufrag = None;
+        for line in sdp.lines().map(|l| l.trim_end_matches('\r')) {
+            if let Some(m) = line.strip_prefix("m=") {
+                media.push((m.split(' ').next()?.to_owned(), String::new()));
+            } else if let Some(mid) = line.strip_prefix("a=mid:") {
+                media.last_mut()?.1 = mid.trim().to_owned();
+            } else if let Some(u) = line.strip_prefix("a=ice-ufrag:") {
+                ufrag.get_or_insert_with(|| u.trim().to_owned());
+            }
+        }
+        if media.is_empty() || media.iter().any(|(_, mid)| mid.is_empty()) {
+            return None;
+        }
+        Some(Self {
+            media,
+            ufrag: ufrag.filter(|u| !u.is_empty())?,
+        })
+    }
+}
+
+/// An answered session's signaling state.
+#[derive(Debug, Default)]
+struct Signal {
+    /// Its current offer; `None` until the first answer.
+    shape: Option<Shape>,
+    restarting: bool,
+}
+
+/// Marks `session_id` as restarting, if `offer` is an ICE restart of its
+/// current offer: the same m-lines and mids, a new ufrag.
+fn begin_restart(
+    sessions: &mut HashMap<String, Signal>,
+    session_id: &str,
+    offer: Option<&Shape>,
+) -> Result<(), Restarted> {
+    let signal = sessions.get_mut(session_id).ok_or(Restarted::NotFound)?;
+    let current = match &signal.shape {
+        Some(shape) if !signal.restarting => shape,
+        _ => return Err(Restarted::InProgress),
+    };
+    let Some(offer) = offer else {
+        return Err(Restarted::Refused(
+            "the offer needs a mid on every m-line and ICE credentials".into(),
+        ));
+    };
+    if offer.media != current.media {
+        return Err(Restarted::Refused(
+            "an ICE restart keeps the session's m-lines and mids".into(),
+        ));
+    }
+    if offer.ufrag == current.ufrag {
+        return Err(Restarted::Refused(
+            "not an ICE restart: the ICE credentials are unchanged".into(),
+        ));
+    }
+    signal.restarting = true;
+    Ok(())
+}
+
 /// Takes a `ctl` request the engine doesn't handle: the session id and the
 /// request's JSON text. It runs on an engine thread and must not block;
 /// `true` means the host replies later with [`LiveSessions::ctl_send`].
@@ -78,7 +169,7 @@ pub type CtlRequest = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub struct LiveSessions {
     server: Arc<WebRtc>,
     ctl: Arc<OnceLock<CtlRequest>>,
-    ids: Arc<Mutex<HashSet<String>>>,
+    ids: Arc<Mutex<HashMap<String, Signal>>>,
     viewers: Arc<Viewers>,
     access: Arc<dyn SessionAccess>,
     ended: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
@@ -113,7 +204,7 @@ impl LiveSessions {
         viewers: Arc<Viewers>,
         access: Arc<dyn SessionAccess>,
     ) -> Result<Self, reeflow::Error> {
-        let ids: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let ids: Arc<Mutex<HashMap<String, Signal>>> = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
         let revoked = tx.clone();
         let (known, gone, access_gone) = (ids.clone(), viewers.clone(), access.clone());
@@ -125,7 +216,7 @@ impl LiveSessions {
         hosts.ended = Some(Box::new(move |session: &str, reason: &str| {
             gone.left(session);
             access_gone.left(session);
-            if known.lock().unwrap().remove(session) {
+            if known.lock().unwrap().remove(session).is_some() {
                 let _ = tx.send((session.to_owned(), reason.to_owned()));
             }
         }));
@@ -141,8 +232,9 @@ impl LiveSessions {
         })
     }
 
-    /// Answers an offer, or restarts ICE when the session is live already.
-    /// `viewer` is who the session's token names, for the activity log.
+    /// Answers the offer of a new session; an id that is running already is
+    /// refused (see [`Self::restart`]). `viewer` is who the session's token
+    /// names, for the activity log.
     pub async fn offer(
         &self,
         session_id: &str,
@@ -150,16 +242,19 @@ impl LiveSessions {
         ice_servers: Vec<IceServer>,
         viewer: Option<Viewer>,
     ) -> Offered {
-        let ice: Vec<reeflow::IceServer> = ice_servers
-            .into_iter()
-            .map(|s| reeflow::IceServer {
-                urls: s.urls,
-                username: s.username,
-                credential: s.credential,
-            })
-            .collect();
-        // Known before the answer, so a session ending meanwhile is reported.
-        self.ids.lock().unwrap().insert(session_id.to_owned());
+        let ice = engine_ice_servers(ice_servers);
+        let shape = Shape::of(&sdp);
+        {
+            // Known before the answer, so a session ending meanwhile is reported.
+            let mut ids = self.ids.lock().unwrap();
+            if ids.contains_key(session_id) {
+                return Offered::Refused(
+                    "invalid_offer".into(),
+                    "the session is running already".into(),
+                );
+            }
+            ids.insert(session_id.to_owned(), Signal::default());
+        }
         let answered = match self.server.offer(session_id, &sdp, &ice, Lowest::Any) {
             Ok(pending) => pending.await,
             Err(e) => Some(Err(reeflow::OfferError {
@@ -169,6 +264,9 @@ impl LiveSessions {
         };
         let offered = match answered {
             Some(Ok(sdp)) => {
+                if let Some(signal) = self.ids.lock().unwrap().get_mut(session_id) {
+                    signal.shape = shape;
+                }
                 self.viewers.joined(session_id, viewer);
                 return Offered::Answer(sdp);
             }
@@ -183,6 +281,57 @@ impl LiveSessions {
         offered
     }
 
+    /// Restarts ICE on an answered session with the client's new offer and
+    /// the session's new STUN and TURN servers. The session id, its `ctl`
+    /// channel and what its mids play stay; media moves to the new path once
+    /// ICE connects. A refused restart leaves the session as it was.
+    pub async fn restart(
+        &self,
+        session_id: &str,
+        sdp: String,
+        ice_servers: Vec<IceServer>,
+    ) -> Restarted {
+        let shape = Shape::of(&sdp);
+        if let Err(r) = begin_restart(&mut self.ids.lock().unwrap(), session_id, shape.as_ref()) {
+            return r;
+        }
+        let ice = engine_ice_servers(ice_servers);
+        let answered = match self.server.offer(session_id, &sdp, &ice, Lowest::Any) {
+            Ok(pending) => pending.await,
+            Err(e) => Some(Err(reeflow::OfferError {
+                error: e,
+                code: None,
+            })),
+        };
+        let mut ids = self.ids.lock().unwrap();
+        let Some(signal) = ids.get_mut(session_id) else {
+            return Restarted::NotFound;
+        };
+        signal.restarting = false;
+        match answered {
+            Some(Ok(answer)) => {
+                signal.shape = shape;
+                Restarted::Answer(answer)
+            }
+            Some(Err(e)) if e.code.is_some() => Restarted::Refused(e.error.message),
+            Some(Err(e))
+                if matches!(
+                    e.error.kind,
+                    reeflow::ErrorKind::NotFound | reeflow::ErrorKind::Closed
+                ) =>
+            {
+                Restarted::NotFound
+            }
+            Some(Err(e)) => Restarted::Failed(e.error.to_string()),
+            None => Restarted::NotFound,
+        }
+    }
+
+    /// Whether `session_id` was answered here and hasn't ended.
+    pub fn is_live(&self, session_id: &str) -> bool {
+        self.ids.lock().unwrap().contains_key(session_id)
+    }
+
     /// Adds a trickled candidate to the session.
     pub fn candidate(&self, session_id: &str, candidate: String) {
         if let Err(e) = self.server.candidate(session_id, &candidate) {
@@ -192,7 +341,7 @@ impl LiveSessions {
 
     /// Closes the session; false if it wasn't answered here.
     pub async fn close(&self, session_id: &str) -> bool {
-        let known = self.ids.lock().unwrap().remove(session_id);
+        let known = self.ids.lock().unwrap().remove(session_id).is_some();
         self.viewers.left(session_id);
         self.access.left(session_id);
         if let Err(e) = self.server.close(session_id) {
@@ -240,7 +389,7 @@ impl LiveSessions {
 
     /// The ids of the answered sessions.
     pub fn answered(&self) -> Vec<String> {
-        self.ids.lock().unwrap().iter().cloned().collect()
+        self.ids.lock().unwrap().keys().cloned().collect()
     }
 
     /// Sessions the server ended, as `(session id, reason)`, for
@@ -248,6 +397,17 @@ impl LiveSessions {
     pub fn ended(&self) -> Option<mpsc::UnboundedReceiver<(String, String)>> {
         self.ended.lock().unwrap().take()
     }
+}
+
+fn engine_ice_servers(servers: Vec<IceServer>) -> Vec<reeflow::IceServer> {
+    servers
+        .into_iter()
+        .map(|s| reeflow::IceServer {
+            urls: s.urls,
+            username: s.username,
+            credential: s.credential,
+        })
+        .collect()
 }
 
 /// Starts the WebRTC server, and the task that closes streams no session
@@ -303,6 +463,15 @@ pub(crate) async fn start(
     let port = live.server.port().unwrap_or(0);
     tracing::info!(bind = %config.bind, port, announce = ?announce, "reeflow WebRTC server listening");
     tokio::spawn(sweep(Arc::downgrade(media), Arc::downgrade(&live.server)));
+    if config.announce.is_empty() && config.bind.ip().is_unspecified() {
+        let announced = announce
+            .as_deref()
+            .and_then(|a| a.parse::<SocketAddr>().ok());
+        tokio::spawn(watch_address(
+            Arc::downgrade(&live.server),
+            announced.map(|a| a.ip()),
+        ));
+    }
     Ok(live)
 }
 
@@ -333,6 +502,38 @@ async fn sweep(media: Weak<ReeflowMedia>, server: Weak<WebRtc>) {
     }
 }
 
+/// Looks the primary LAN address up again while the server runs, and says
+/// when it is no longer the one announced at start: new sessions then get a
+/// host candidate the host doesn't have.
+async fn watch_address(server: Weak<WebRtc>, announced: Option<IpAddr>) {
+    let mut last = announced;
+    let mut every = tokio::time::interval(ADDRESS_CHECK_EVERY);
+    every.tick().await;
+    loop {
+        every.tick().await;
+        if server.strong_count() == 0 {
+            return;
+        }
+        let now = primary_ip().and_then(|ip| ip.parse::<IpAddr>().ok());
+        if now.is_none() || now == last {
+            continue;
+        }
+        last = now;
+        if now == announced {
+            tracing::info!(address = ?now, "The LAN address is the announced one again");
+            continue;
+        }
+        // TODO: pass it to WebRtc::set_announce once reeflow SDK 0.8 is pinned.
+        tracing::warn!(
+            announced = ?announced,
+            now = ?now,
+            "The LAN address changed: new WebRTC sessions still get the old one as their \
+             host candidate until the backend restarts. Set webrtc.announce_ip or give the \
+             host a fixed address"
+        );
+    }
+}
+
 /// The engine's announce list, comma-separated: each of `ips` with the bound
 /// port, else the primary LAN address when `bind` is unspecified. `None`
 /// announces the bound address.
@@ -358,13 +559,17 @@ mod tests {
     /// A browser's offer: one H.264 video transceiver to receive and the
     /// `ctl` DataChannel. No DTLS runs here, so any fingerprint does.
     fn browser_offer() -> String {
+        offer_with_ufrag("vmst")
+    }
+
+    fn offer_with_ufrag(ufrag: &str) -> String {
         let fingerprint = (0..32)
             .map(|i| format!("{i:02X}"))
             .collect::<Vec<_>>()
             .join(":");
         let media = |mid: u8, lines: &str| {
             format!(
-                "c=IN IP4 0.0.0.0\r\na=ice-ufrag:vmst\r\na=ice-pwd:0123456789abcdefghijklmn\r\n\
+                "c=IN IP4 0.0.0.0\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:0123456789abcdefghijklmn\r\n\
                  a=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=mid:{mid}\r\n{lines}"
             )
         };
@@ -436,5 +641,136 @@ mod tests {
         assert!(sdp.contains("10.9.8.7 40000"), "{sdp}");
         assert!(sdp.contains("10.9.8.8 40000"), "{sdp}");
         assert!(live.close("s1").await);
+    }
+
+    fn live_on_loopback() -> LiveSessions {
+        let engine = crate::engine::running().unwrap();
+        let config = WebRtcConfig {
+            bind: "127.0.0.1:0".into(),
+            ..WebRtcConfig::default()
+        };
+        LiveSessions::start(
+            engine,
+            config,
+            WebRtcHosts::default(),
+            Viewers::unlogged(),
+            Arc::new(AnySession),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_offers_shape_is_its_mids_and_ufrag() {
+        let shape = Shape::of(&browser_offer()).unwrap();
+        assert_eq!(
+            shape.media,
+            [
+                ("video".to_owned(), "0".to_owned()),
+                ("application".to_owned(), "1".to_owned())
+            ]
+        );
+        assert_eq!(shape.ufrag, "vmst");
+        assert_eq!(Shape::of(&browser_offer().replace("a=mid:1\r\n", "")), None);
+        assert_eq!(
+            Shape::of(&browser_offer().replace("a=ice-ufrag:vmst\r\n", "")),
+            None
+        );
+        assert_eq!(Shape::of("v=0\r\n"), None);
+    }
+
+    #[test]
+    fn a_restart_needs_the_same_mids_a_new_ufrag_and_nothing_pending() {
+        let first = Shape::of(&browser_offer()).unwrap();
+        let next = Shape::of(&offer_with_ufrag("next")).unwrap();
+        let mut sessions = HashMap::new();
+        assert_eq!(
+            begin_restart(&mut sessions, "s1", Some(&next)),
+            Err(Restarted::NotFound)
+        );
+        sessions.insert("s1".to_owned(), Signal::default());
+        assert_eq!(
+            begin_restart(&mut sessions, "s1", Some(&next)),
+            Err(Restarted::InProgress),
+            "still being answered"
+        );
+        sessions.get_mut("s1").unwrap().shape = Some(first.clone());
+        assert!(matches!(
+            begin_restart(&mut sessions, "s1", Some(&first)),
+            Err(Restarted::Refused(m)) if m.contains("unchanged")
+        ));
+        let mut fewer = next.clone();
+        fewer.media.pop();
+        assert!(matches!(
+            begin_restart(&mut sessions, "s1", Some(&fewer)),
+            Err(Restarted::Refused(m)) if m.contains("mids")
+        ));
+        let mut renamed = next.clone();
+        renamed.media[0].1 = "7".into();
+        assert!(matches!(
+            begin_restart(&mut sessions, "s1", Some(&renamed)),
+            Err(Restarted::Refused(_))
+        ));
+        assert!(matches!(
+            begin_restart(&mut sessions, "s1", None),
+            Err(Restarted::Refused(_))
+        ));
+        assert_eq!(begin_restart(&mut sessions, "s1", Some(&next)), Ok(()));
+        assert_eq!(
+            begin_restart(&mut sessions, "s1", Some(&next)),
+            Err(Restarted::InProgress)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_session_restarts_ice_and_keeps_its_id() {
+        let live = live_on_loopback();
+        let Offered::Answer(first) = live.offer("s1", browser_offer(), Vec::new(), None).await
+        else {
+            panic!("the offer was not answered");
+        };
+        assert!(matches!(
+            live.offer("s1", offer_with_ufrag("next"), Vec::new(), None).await,
+            Offered::Refused(code, _) if code == "invalid_offer"
+        ));
+        assert!(matches!(
+            live.restart("s1", browser_offer(), Vec::new()).await,
+            Restarted::Refused(_)
+        ));
+        let Restarted::Answer(second) = live
+            .restart("s1", offer_with_ufrag("next"), Vec::new())
+            .await
+        else {
+            panic!("the restart was not answered");
+        };
+        let ufrag = |sdp: &str| {
+            sdp.lines()
+                .find_map(|l| l.strip_prefix("a=ice-ufrag:").map(str::to_owned))
+                .unwrap()
+        };
+        assert_ne!(ufrag(&first), ufrag(&second), "{second}");
+        assert!(
+            second.contains("a=mid:0") && second.contains("a=mid:1"),
+            "{second}"
+        );
+        assert!(second.contains("typ host"), "{second}");
+        assert!(live.is_live("s1"));
+        assert_eq!(live.answered(), ["s1"]);
+        // A second restart from the new offer works too.
+        assert!(matches!(
+            live.restart("s1", offer_with_ufrag("third"), Vec::new())
+                .await,
+            Restarted::Answer(_)
+        ));
+        assert_eq!(
+            live.restart("s2", offer_with_ufrag("next"), Vec::new())
+                .await,
+            Restarted::NotFound
+        );
+        assert!(live.close("s1").await);
+        assert_eq!(
+            live.restart("s1", offer_with_ufrag("fourth"), Vec::new())
+                .await,
+            Restarted::NotFound
+        );
     }
 }

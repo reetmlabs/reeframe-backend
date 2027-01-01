@@ -37,7 +37,7 @@ pub use recording_path::resolve_recording_file;
 pub use reeflow_access::{
     AnySession, ChunkCatalog, LiveHosts, SessionAccess, SessionOwner, SessionRoles, Viewer,
 };
-pub use reeflow_live::{CtlRequest, IceServer, LiveConfig, LiveSessions, Offered};
+pub use reeflow_live::{CtlRequest, IceServer, LiveConfig, LiveSessions, Offered, Restarted};
 pub use reeflow_media::{ProbeError, ProbeResult, StreamFactsEvent};
 pub use reeflow_restream::{RestreamCredentials, RestreamTls};
 pub use restream::StreamQuality;

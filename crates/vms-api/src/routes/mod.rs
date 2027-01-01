@@ -176,7 +176,11 @@ fn guarded_routes() -> Router {
         .push(
             Router::with_path("live/sessions")
                 .post(live::create_session)
-                .push(Router::with_path("{id}").delete(live::delete_session)),
+                .push(
+                    Router::with_path("{id}")
+                        .patch(live::restart_session)
+                        .delete(live::delete_session),
+                ),
         )
         .push(
             Router::with_path("cameras")
@@ -521,6 +525,7 @@ mod tests {
             ("DELETE", format!("users/{ID}/api-keys/{ID}"), Anyone),
             ("GET", "restream/credentials".into(), P(LiveView)),
             ("POST", "live/sessions".into(), P(LiveView)),
+            ("PATCH", "live/sessions/{id}".into(), P(LiveView)),
             ("DELETE", "live/sessions/{id}".into(), P(LiveView)),
             ("GET", "cameras".into(), P(CamerasRead)),
             ("POST", "cameras".into(), P(CamerasWrite)),

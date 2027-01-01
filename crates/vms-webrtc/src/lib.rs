@@ -5,6 +5,9 @@
 //! token and relays the signaling. The Coordinator relays a client's offer as
 //! `session_offer`; the [`SessionManager`] answers with `session_answer`,
 //! passes on trickled candidates and closes the session on `session_close`.
+//! Another `session_offer` for one of its running sessions is an ICE restart,
+//! answered with `session_answer` too; a refused one leaves the session
+//! running and gets `session_error`.
 //! Sessions do not depend on the control connection, so a reconnect leaves
 //! them running. The same server also runs the sessions the API opens; only
 //! the Coordinator's own are reported to it.
@@ -18,6 +21,16 @@ use reeframe_protocol::{session_error, IceServer, Message};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use vms_core::AuthProvider;
+
+/// `session_error` codes for ICE restarts, beside the protocol's own.
+pub mod restart_error {
+    /// The site token names another user than the one who opened the session.
+    pub const FORBIDDEN: &str = "forbidden";
+    /// The session is still being answered, or restarted already.
+    pub const RESTART_IN_PROGRESS: &str = "restart_in_progress";
+    /// The session ended.
+    pub const NOT_FOUND: &str = "not_found";
+}
 
 /// The reeflow WebRTC sessions, run by vms-media.
 pub type Reeflow = Arc<vms_media::LiveSessions>;
@@ -131,6 +144,22 @@ impl SessionManager {
                 );
             }
         };
+        if self.inner.mine.lock().unwrap().contains(&session_id) {
+            return self
+                .restart(session_id, sdp, ice_servers, claims.user_id)
+                .await;
+        }
+        if self.inner.live.is_live(&session_id) {
+            tracing::warn!(
+                session_id,
+                "Refusing an offer for a session opened on the API"
+            );
+            return self.send_error(
+                session_id,
+                session_error::INVALID_OFFER,
+                "the session id is in use",
+            );
+        }
         self.inner.mine.lock().unwrap().insert(session_id.clone());
         self.inner.roles.insert(
             &session_id,
@@ -179,6 +208,60 @@ impl SessionManager {
                 self.inner.roles.remove(&session_id);
                 tracing::warn!(session_id, why, "WebRTC session setup failed");
                 self.send_close(session_id, format!("setup failed: {why}"));
+            }
+        }
+    }
+
+    /// An ICE restart of a running session of the Coordinator's, allowed only
+    /// with a site token of the user who opened it.
+    async fn restart(
+        self,
+        session_id: String,
+        sdp: String,
+        ice_servers: Vec<IceServer>,
+        user_id: uuid::Uuid,
+    ) {
+        let owner = self.inner.roles.owner(&session_id).map(|o| o.user_id);
+        if owner != Some(user_id) {
+            tracing::warn!(session_id, "Refusing an ICE restart by another user");
+            return self.send_error(
+                session_id,
+                restart_error::FORBIDDEN,
+                "only the user who opened the session may restart it",
+            );
+        }
+        let restarted = self
+            .inner
+            .live
+            .restart(&session_id, sdp, reeflow::ice_servers(&ice_servers))
+            .await;
+        match restarted {
+            vms_media::Restarted::Answer(sdp) => {
+                tracing::info!(session_id, "WebRTC session restarted ICE");
+                let _ = self
+                    .inner
+                    .outbound
+                    .send(Message::SessionAnswer { session_id, sdp });
+            }
+            vms_media::Restarted::NotFound => {
+                self.send_error(session_id, restart_error::NOT_FOUND, "the session ended");
+            }
+            vms_media::Restarted::InProgress => self.send_error(
+                session_id,
+                restart_error::RESTART_IN_PROGRESS,
+                "the session is being answered or restarted already",
+            ),
+            vms_media::Restarted::Refused(message) => {
+                tracing::warn!(session_id, message, "Refusing an ICE restart");
+                self.send_error(session_id, session_error::INVALID_OFFER, message);
+            }
+            vms_media::Restarted::Failed(why) => {
+                tracing::warn!(session_id, why, "ICE restart failed");
+                self.send_error(
+                    session_id,
+                    session_error::INVALID_OFFER,
+                    format!("restart failed: {why}"),
+                );
             }
         }
     }
@@ -267,17 +350,19 @@ mod tests {
     /// `iat` of the token "valid".
     const TOKEN_IAT: i64 = 1_000;
 
-    /// Accepts only the token "valid".
+    /// Accepts the tokens "valid" and "other", of two users.
     struct FixedToken;
 
     #[async_trait::async_trait]
     impl AuthProvider for FixedToken {
         async fn verify_token(&self, token: &str) -> Result<AuthClaims, VmsError> {
-            if token != "valid" {
-                return Err(VmsError::Unauthorized("bad token".into()));
-            }
+            let user_id = match token {
+                "valid" => uuid::Uuid::nil(),
+                "other" => uuid::Uuid::from_u128(1),
+                _ => return Err(VmsError::Unauthorized("bad token".into())),
+            };
             Ok(AuthClaims {
-                user_id: uuid::Uuid::nil(),
+                user_id,
                 username: "test".into(),
                 roles: vec!["viewer".into()],
                 expires_at: i64::MAX,
@@ -333,13 +418,17 @@ mod tests {
     /// A browser's offer: one H.264 video transceiver to receive and the
     /// `ctl` DataChannel. No DTLS runs in these tests, so any fingerprint does.
     async fn client_offer() -> String {
+        client_offer_with_ufrag("vmst")
+    }
+
+    fn client_offer_with_ufrag(ufrag: &str) -> String {
         let fingerprint = (0..32)
             .map(|i| format!("{i:02X}"))
             .collect::<Vec<_>>()
             .join(":");
         let media = |kind: &str, mid: u8| {
             format!(
-                "c=IN IP4 0.0.0.0\r\na=ice-ufrag:vmst\r\na=ice-pwd:0123456789abcdefghijklmn\r\n\
+                "c=IN IP4 0.0.0.0\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:0123456789abcdefghijklmn\r\n\
                  a=ice-options:trickle\r\na=fingerprint:sha-256 {fingerprint}\r\n\
                  a=setup:actpass\r\na=mid:{mid}\r\n{kind}"
             )
@@ -540,5 +629,62 @@ mod tests {
             error_code(&mut outbound).await,
             session_error::INVALID_OFFER
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_offer_for_a_coordinator_session_restarts_ice_for_its_owner_only() {
+        let (manager, mut outbound) = reeflow_manager(Duration::from_secs(30)).await;
+        let (live, roles) = (manager.inner.live.clone(), manager.inner.roles.clone());
+
+        manager.handle(offer("s1", &client_offer().await, "valid"));
+        assert!(matches!(
+            next(&mut outbound).await,
+            Message::SessionAnswer { .. }
+        ));
+
+        manager.handle(offer("s1", &client_offer_with_ufrag("next"), "other"));
+        assert_eq!(error_code(&mut outbound).await, restart_error::FORBIDDEN);
+        manager.handle(offer("s1", &client_offer().await, "valid"));
+        assert_eq!(
+            error_code(&mut outbound).await,
+            session_error::INVALID_OFFER,
+            "same credentials"
+        );
+        manager.handle(offer("s1", &client_offer_with_ufrag("next"), "bad"));
+        assert_eq!(
+            error_code(&mut outbound).await,
+            session_error::INVALID_TOKEN
+        );
+
+        manager.handle(offer("s1", &client_offer_with_ufrag("next"), "valid"));
+        match next(&mut outbound).await {
+            Message::SessionAnswer { session_id, sdp } => {
+                assert_eq!(session_id, "s1");
+                assert!(sdp.contains("a=candidate"), "{sdp}");
+            }
+            other => panic!("expected session_answer, got {other:?}"),
+        }
+        // Refused restarts left the session and its owner alone.
+        assert_eq!(live.answered(), ["s1"]);
+        assert_eq!(roles.sessions_of(uuid::Uuid::nil()), ["s1"]);
+        assert!(manager.inner.mine.lock().unwrap().contains("s1"));
+        assert_eq!(manager.session_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_coordinator_cannot_offer_for_a_session_opened_on_the_api() {
+        let (manager, mut outbound) = reeflow_manager(Duration::from_secs(30)).await;
+        let live = manager.inner.live.clone();
+        let answered = live
+            .offer("s1", client_offer().await, Vec::new(), None)
+            .await;
+        assert!(matches!(answered, vms_media::Offered::Answer(_)));
+        manager.handle(offer("s1", &client_offer_with_ufrag("next"), "valid"));
+        assert_eq!(
+            error_code(&mut outbound).await,
+            session_error::INVALID_OFFER
+        );
+        assert!(!manager.inner.mine.lock().unwrap().contains("s1"));
+        assert!(live.is_live("s1"));
     }
 }

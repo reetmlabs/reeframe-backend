@@ -7,7 +7,7 @@ use vms_core::rbac::Role;
 use vms_core::AuthClaims;
 
 use crate::error::ApiError;
-use crate::reply::{NoContent, SdpCreated};
+use crate::reply::{NoContent, SdpAnswer, SdpCreated};
 use crate::state::AppState;
 
 /// Largest SDP offer taken.
@@ -39,30 +39,7 @@ pub async fn create_session(req: &mut Request, depot: &mut Depot) -> Result<SdpC
         .obtain::<AuthClaims>()
         .expect("AuthClaims not in depot, auth middleware did not run")
         .clone();
-    let content_type = req
-        .content_type()
-        .map(|m| m.essence_str().to_ascii_lowercase());
-    if content_type.as_deref() != Some("application/sdp") {
-        return Err(ApiError::with_code(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "invalid_offer",
-            "send the offer as application/sdp",
-        ));
-    }
-    let body = req.payload_with_max_size(MAX_OFFER).await.map_err(|_| {
-        ApiError::with_code(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_offer",
-            "the offer is over 64 KiB",
-        )
-    })?;
-    let sdp = String::from_utf8(body.to_vec()).map_err(|_| {
-        ApiError::with_code(
-            StatusCode::BAD_REQUEST,
-            "invalid_offer",
-            "the offer is not UTF-8",
-        )
-    })?;
+    let sdp = read_offer(req).await?;
 
     let roles = current_roles(state, &claims).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -102,6 +79,116 @@ pub async fn create_session(req: &mut Request, depot: &mut Depot) -> Result<SdpC
             state.session_roles.remove(&session_id);
             tracing::warn!(session_id, why, "WebRTC session setup failed");
             Err(ApiError::internal("the session could not be set up"))
+        }
+    }
+}
+
+/// The SDP offer in the body: `application/sdp`, UTF-8, at most 64 KiB.
+async fn read_offer(req: &mut Request) -> Result<String, ApiError> {
+    let content_type = req
+        .content_type()
+        .map(|m| m.essence_str().to_ascii_lowercase());
+    if content_type.as_deref() != Some("application/sdp") {
+        return Err(ApiError::with_code(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_offer",
+            "send the offer as application/sdp",
+        ));
+    }
+    let body = req.payload_with_max_size(MAX_OFFER).await.map_err(|_| {
+        ApiError::with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_offer",
+            "the offer is over 64 KiB",
+        )
+    })?;
+    String::from_utf8(body.to_vec()).map_err(|_| {
+        ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_offer",
+            "the offer is not UTF-8",
+        )
+    })
+}
+
+/// PATCH /live/sessions/{id}, with an ICE-restart offer as `application/sdp`
+///
+/// Restarts ICE on a running session
+///
+/// For a client whose network changed, or whose path broke: send a new offer
+/// for the same peer connection with new ICE credentials (`restartIce()`,
+/// then `createOffer()`), with the same m-lines and mids, after ICE gathering
+/// finished. The answer carries the server's candidates again. The session
+/// id, the `ctl` DataChannel and what each mid plays stay; video goes on once
+/// ICE connects on the new path. Only the user who opened the session may
+/// restart it. A refused restart leaves the session as it was. Errors carry a
+/// `code`: `invalid_offer` (400, 413, 415), `not_found` (404), `forbidden`
+/// (403) or `restart_in_progress` (409).
+#[endpoint(
+    parameters(("id" = String, Path, description = "The session id from `Location`.")),
+    request_body(
+        content = String,
+        content_type = "application/sdp",
+        description = "The client's ICE-restart offer: new `ice-ufrag` and `ice-pwd`, the same m-lines and mids as the session's offer."
+    ),
+    responses(
+        (status_code = 400, description = "Not an ICE restart of this session's offer: the m-lines or mids changed, or the ICE credentials didn't (`invalid_offer`)"),
+        (status_code = 403, description = "Another user opened the session (`forbidden`)"),
+        (status_code = 404, description = "No such session, or it has ended (`not_found`)"),
+        (status_code = 409, description = "The session is being answered or restarted already (`restart_in_progress`)"),
+        (status_code = 413, description = "The offer is over 64 KiB (`invalid_offer`)"),
+        (status_code = 415, description = "The body isn't `application/sdp` (`invalid_offer`)"),
+    )
+)]
+pub async fn restart_session(req: &mut Request, depot: &mut Depot) -> Result<SdpAnswer, ApiError> {
+    let state = depot.obtain::<AppState>().expect("AppState not in depot");
+    let claims = depot
+        .obtain::<AuthClaims>()
+        .expect("AuthClaims not in depot, auth middleware did not run")
+        .clone();
+    let id = req.param::<String>("id").unwrap_or_default();
+    let not_found = || {
+        ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("session {id} not found"),
+        )
+    };
+    let owner = state.session_roles.owner(&id).ok_or_else(not_found)?;
+    if !state.live_sessions.is_live(&id) {
+        return Err(not_found());
+    }
+    if owner.user_id != claims.user_id {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the user who opened the session may restart it",
+        ));
+    }
+    current_roles(state, &claims).await?;
+    let sdp = read_offer(req).await?;
+    match state.live_sessions.restart(&id, sdp, Vec::new()).await {
+        vms_media::Restarted::Answer(sdp) => {
+            tracing::info!(session_id = id, user = %claims.username, "WebRTC session restarted ICE on the API");
+            Ok(SdpAnswer(sdp))
+        }
+        vms_media::Restarted::NotFound => Err(not_found()),
+        vms_media::Restarted::InProgress => Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "restart_in_progress",
+            "the session is being answered or restarted already",
+        )),
+        vms_media::Restarted::Refused(message) => {
+            tracing::warn!(session_id = id, message, "Refused an ICE restart");
+            Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_offer",
+                message,
+            ))
+        }
+        vms_media::Restarted::Failed(why) => {
+            tracing::warn!(session_id = id, why, "ICE restart failed");
+            Err(ApiError::internal("the restart could not be answered"))
         }
     }
 }

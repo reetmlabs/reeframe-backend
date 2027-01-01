@@ -102,9 +102,33 @@ impl EndpointOutRegister for SdpCreated {
                 .add_header(
                     "Location",
                     Header::new(Object::with_type(BasicType::String)).description(
-                        "The session's path, `/live/sessions/{id}`; DELETE it to end the session.",
+                        "The session's path, `/live/sessions/{id}`: PATCH it to restart ICE, DELETE it to end the session.",
                     ),
                 );
         operation.responses.insert("201", response);
+    }
+}
+
+/// `200 OK` with an SDP answer (`application/sdp`), for an ICE restart.
+pub struct SdpAnswer(pub String);
+
+impl Scribe for SdpAnswer {
+    fn render(self, res: &mut Response) {
+        res.status_code(StatusCode::OK);
+        let _ = res.add_header(salvo::http::header::CONTENT_TYPE, "application/sdp", true);
+        let _ = res.write_body(self.0);
+    }
+}
+
+impl EndpointOutRegister for SdpAnswer {
+    fn register(_components: &mut Components, operation: &mut Operation) {
+        use salvo::oapi::{BasicType, Content, Object};
+        let response =
+            salvo::oapi::Response::new("The new SDP answer, with the server's ICE candidates")
+                .add_content(
+                    "application/sdp",
+                    Content::new(Object::with_type(BasicType::String)),
+                );
+        operation.responses.insert("200", response);
     }
 }
