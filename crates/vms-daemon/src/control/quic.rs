@@ -192,6 +192,10 @@ impl Channel {
         self.addr.to_string()
     }
 
+    pub(super) fn route_peer(&self) -> SocketAddr {
+        self.addr
+    }
+
     pub(super) async fn send(&mut self, message: &Message) -> Result<(), String> {
         write_message(&mut self.send, message)
             .await

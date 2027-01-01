@@ -316,6 +316,7 @@ async fn a_close_code_from_the_coordinator_maps_to_its_reason() {
         panic!("login failed");
     };
     let mut channel = Channel::Wss(Box::new(channel));
+    let route = Route::new(channel.route_peer(), Arc::new(|_| None));
     let end = session(
         &mut channel,
         &fast_timings(),
@@ -324,6 +325,7 @@ async fn a_close_code_from_the_coordinator_maps_to_its_reason() {
             sessions: &mut None,
             on_access_revoked: None,
         },
+        route,
     )
     .await;
 

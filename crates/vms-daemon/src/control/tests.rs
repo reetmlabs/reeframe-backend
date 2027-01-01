@@ -124,6 +124,18 @@ async fn refusals_retry_at_the_maximum_and_everything_else_backs_off_normally() 
     }
 }
 
+#[test]
+fn a_new_local_address_is_retried_at_once() {
+    let max = Duration::from_secs(60);
+    let mut backoff = Backoff::new(Duration::from_secs(1), max, Duration::from_secs(30));
+    let end = SessionEnd::AddressChanged {
+        from: "10.77.1.10".parse().unwrap(),
+        to: "10.77.2.10".parse().unwrap(),
+    };
+    assert_eq!(retry_delay(&end, &mut backoff, max), Duration::ZERO);
+    assert_eq!(retry_delay(&end, &mut backoff, max), Duration::ZERO);
+}
+
 // -- Against a local Coordinator stand-in --
 
 pub(super) fn fast_timings() -> Timings {
@@ -137,6 +149,8 @@ pub(super) fn fast_timings() -> Timings {
         retry_base: Duration::from_millis(50),
         retry_max: Duration::from_millis(200),
         stable_uptime: Duration::from_secs(1),
+        route_check: Duration::from_millis(50),
+        probe_timeout: Duration::from_millis(150),
     }
 }
 
@@ -161,6 +175,8 @@ struct Stats {
     client_close: AtomicU32,
     /// Messages other than `ping` the client sent.
     received: std::sync::Mutex<Vec<Message>>,
+    /// Stops the first connection's pongs, like a path that went dead.
+    mute_first: AtomicBool,
 }
 
 struct TestServer {
@@ -264,6 +280,9 @@ async fn serve_connection(
                 continue;
             }
             let first_ping = stats.pings.fetch_add(1, Ordering::SeqCst) == 0 || n > 1;
+            if n == 1 && stats.mute_first.load(Ordering::SeqCst) {
+                continue;
+            }
             match behavior {
                 Behavior::SessionMessages if first_ping => {
                     let close = Message::SessionClose {
@@ -424,6 +443,123 @@ async fn pongs_keep_one_connection_up_and_shutdown_closes_it() {
     assert_eq!(
         server.stats.client_close.load(Ordering::SeqCst),
         CloseReason::Closed.code() + 1
+    );
+}
+
+/// A route lookup that answers with whatever `ip` holds; `None` when it is
+/// empty.
+fn fake_local_ip(ip: Arc<std::sync::Mutex<Option<IpAddr>>>) -> LocalIp {
+    Arc::new(move |_| *ip.lock().unwrap())
+}
+
+fn start_client_with_route(
+    server: &TestServer,
+    key: &SigningKey,
+    local_ip: LocalIp,
+) -> (CancellationToken, JoinHandle<()>) {
+    let client = ControlClient::new(
+        key,
+        server.target(),
+        unreachable_wss_target(),
+        None,
+        server.roots(),
+        fast_timings(),
+    )
+    .unwrap()
+    .with_local_ip(local_ip);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(client.run(shutdown.clone()));
+    (shutdown, task)
+}
+
+#[tokio::test]
+async fn a_new_local_address_keeps_a_connection_that_still_answers() {
+    let key = crate::identity::generate_key();
+    let server = TestServer::start(Behavior::Pong, key.verifying_key());
+    let ip = Arc::new(std::sync::Mutex::new(Some("10.77.1.10".parse().unwrap())));
+    let (shutdown, task) = start_client_with_route(&server, &key, fake_local_ip(ip.clone()));
+    wait_until("a ping", || server.pings() >= 1).await;
+
+    // QUIC moved the connection to the new address, so it answers the probe.
+    *ip.lock().unwrap() = Some("10.77.2.10".parse().unwrap());
+    let pings = server.pings();
+    wait_until("pings after the change", || server.pings() >= pings + 10).await;
+    assert_eq!(server.connections(), 1);
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_local_address_reconnects_at_once_when_the_connection_stops_answering() {
+    let key = crate::identity::generate_key();
+    let server = TestServer::start(Behavior::Pong, key.verifying_key());
+    let ip = Arc::new(std::sync::Mutex::new(Some("10.77.1.10".parse().unwrap())));
+    let (shutdown, task) = start_client_with_route(&server, &key, fake_local_ip(ip.clone()));
+    wait_until("a ping", || server.pings() >= 1).await;
+
+    server.stats.mute_first.store(true, Ordering::SeqCst);
+    *ip.lock().unwrap() = Some("10.77.2.10".parse().unwrap());
+    wait_until("a second connection", || server.connections() >= 2).await;
+    // Closed after the probe, before the silence timeout would close it with
+    // Timeout.
+    wait_until("the client close", || {
+        server.stats.client_close.load(Ordering::SeqCst) != 0
+    })
+    .await;
+    assert_eq!(
+        server.stats.client_close.load(Ordering::SeqCst),
+        CloseReason::Closed.code() + 1
+    );
+
+    // The new address is the baseline now: the new connection stays.
+    let pings = server.pings();
+    wait_until("pings on the new connection", || {
+        server.pings() >= pings + 5
+    })
+    .await;
+    assert_eq!(server.connections(), 2);
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_route_or_one_found_later_keeps_the_connection() {
+    let key = crate::identity::generate_key();
+    let server = TestServer::start(Behavior::Pong, key.verifying_key());
+    let ip = Arc::new(std::sync::Mutex::new(None));
+    let (shutdown, task) = start_client_with_route(&server, &key, fake_local_ip(ip.clone()));
+    wait_until("a ping", || server.pings() >= 1).await;
+
+    // A route found after connecting becomes the baseline.
+    *ip.lock().unwrap() = Some("10.77.1.10".parse().unwrap());
+    wait_until("pings", || server.pings() >= 4).await;
+    // A route that disappears is no change either.
+    *ip.lock().unwrap() = None;
+    wait_until("more pings", || server.pings() >= 8).await;
+    *ip.lock().unwrap() = Some("10.77.1.10".parse().unwrap());
+    wait_until("still more pings", || server.pings() >= 12).await;
+    assert_eq!(server.connections(), 1);
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn the_route_to_loopback_leaves_from_loopback() {
+    assert_eq!(
+        local_ip_toward("127.0.0.1:9".parse().unwrap()),
+        Some("127.0.0.1".parse().unwrap())
     );
 }
 

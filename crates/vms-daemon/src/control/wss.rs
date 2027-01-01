@@ -67,9 +67,11 @@ impl Transport {
             })
             .map_err(SessionEnd::ConnectFailed)?;
         self.login(&mut socket, timings).await?;
+        let route_peer = socket.get_ref().get_ref().0.peer_addr().ok();
         Ok(Channel {
             socket,
             peer: self.url(),
+            route_peer,
             close_code: None,
         })
     }
@@ -174,6 +176,8 @@ async fn next_message(
 pub(super) struct Channel {
     socket: Socket,
     peer: String,
+    /// The TCP peer: the Coordinator, or the outbound proxy.
+    route_peer: Option<std::net::SocketAddr>,
     /// Code of the close frame the Coordinator sent, once it did.
     close_code: Option<u16>,
 }
@@ -181,6 +185,10 @@ pub(super) struct Channel {
 impl Channel {
     pub(super) fn peer(&self) -> String {
         self.peer.clone()
+    }
+
+    pub(super) fn route_peer(&self) -> Option<std::net::SocketAddr> {
+        self.route_peer
     }
 
     pub(super) async fn send(&mut self, message: &Message) -> Result<(), String> {
