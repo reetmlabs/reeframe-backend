@@ -327,13 +327,13 @@ pub fn check_jwks_url(url: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// WebRTC sessions the Coordinator requests over the control channel.
+/// WebRTC sessions, from apps and from the Coordinator.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebRtcConfig {
-    /// Sessions beyond this many are refused. Each runs its own encoder, so
-    /// this bounds the CPU that viewers can take. Set via config file or
-    /// VMS_WEBRTC__MAX_SESSIONS env var.
+    /// Sessions beyond this many are refused. Video is passed through, so this
+    /// mostly bounds the upload bandwidth viewers can take.
+    /// VMS_WEBRTC__MAX_SESSIONS.
     pub max_sessions: usize,
     /// UDP address for the media of every session on the reeflow engine.
     /// VMS_WEBRTC__UDP_BIND.
@@ -364,7 +364,7 @@ impl WebRtcConfig {
 impl Default for WebRtcConfig {
     fn default() -> Self {
         Self {
-            max_sessions: 16,
+            max_sessions: 32,
             udp_bind: "0.0.0.0:8556".into(),
             announce_ip: None,
         }
@@ -910,6 +910,7 @@ mod tests {
 
     #[test]
     fn webrtc_media_uses_udp_8556_and_the_lan_address_unless_set() {
+        assert_eq!(from_toml("").webrtc.max_sessions, 32);
         let cfg = from_toml("[webrtc]\nmax_sessions = 4\n");
         assert_eq!(cfg.webrtc.max_sessions, 4);
         assert_eq!(cfg.webrtc.udp_bind, "0.0.0.0:8556");

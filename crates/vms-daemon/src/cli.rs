@@ -59,7 +59,8 @@ pub struct EnrollArgs {
     #[arg(long)]
     pub coordinator: String,
     /// The enrollment code an admin created for this site in the Coordinator.
-    #[arg(long)]
+    // Codes are base64url, so one can start with `-`.
+    #[arg(long, allow_hyphen_values = true)]
     pub code: String,
     /// Replace an existing site identity with a new key.
     #[arg(long)]
@@ -304,4 +305,51 @@ async fn revoke(api_key_repo: &ApiKeyRepo, key_id: Uuid) -> anyhow::Result<()> {
     api_key_repo.delete_by_id(key_id).await?;
     eprintln!("Token {key_id} revoked.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Command};
+
+    fn enroll_code(args: &[&str]) -> String {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Some(Command::Enroll(a)) => a.code,
+            _ => panic!("not enroll"),
+        }
+    }
+
+    #[test]
+    fn enroll_takes_a_code_that_starts_with_a_hyphen() {
+        Cli::command().debug_assert();
+        let base = ["vms-daemon", "enroll", "--coordinator", "https://c.example"];
+        assert_eq!(
+            enroll_code(&[&base[..], &["--code", "-0abc"]].concat()),
+            "-0abc"
+        );
+        assert_eq!(
+            enroll_code(&[&base[..], &["--code", "--x_Y"]].concat()),
+            "--x_Y"
+        );
+        assert_eq!(
+            enroll_code(&[&base[..], &["--code=-0abc"]].concat()),
+            "-0abc"
+        );
+        assert_eq!(
+            enroll_code(&[
+                "vms-daemon",
+                "enroll",
+                "--code",
+                "-0abc",
+                "--coordinator",
+                "https://c.example"
+            ]),
+            "-0abc"
+        );
+        let forced =
+            Cli::try_parse_from([&base[..], &["--code", "-0abc", "--force"]].concat()).unwrap();
+        assert!(matches!(forced.command, Some(Command::Enroll(a)) if a.force && a.code == "-0abc"));
+    }
 }

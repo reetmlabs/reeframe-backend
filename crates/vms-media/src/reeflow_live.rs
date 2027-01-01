@@ -43,7 +43,7 @@ impl Default for LiveConfig {
         Self {
             bind: SocketAddr::from(([0, 0, 0, 0], 8556)),
             announce: Vec::new(),
-            max_sessions: 16,
+            max_sessions: 32,
             gathering_limit: Duration::from_secs(2),
         }
     }
