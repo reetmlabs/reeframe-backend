@@ -864,6 +864,10 @@ async fn main() -> anyhow::Result<()> {
                     Arc::new(move |id| media.camera_status(id))
                 },
                 default_timezone: cfg.recordings.timezone.clone(),
+                recording: {
+                    let media = media_manager.clone();
+                    Arc::new(move |id| media.is_recording(id))
+                },
             }),
             session_roles.clone(),
             live.clone(),
@@ -874,6 +878,10 @@ async fn main() -> anyhow::Result<()> {
                 coverage: daily_coverage_repo.clone(),
                 recordings: recording_repo.clone(),
                 default_timezone: cfg.recordings.timezone.clone(),
+                recording: {
+                    let media = media_manager.clone();
+                    Arc::new(move |id| media.is_recording(id))
+                },
             }),
             session_roles.clone(),
         ))),

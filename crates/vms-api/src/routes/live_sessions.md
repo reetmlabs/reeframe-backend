@@ -47,6 +47,7 @@ Requests:
 | `playback.stop` | `request`: the `id` of a running playback or still | none |
 | `cameras.list` | optional `after` | `cameras`; see `ctl_cameras.md` |
 | `recordings.days` | `camera`, optional `from` and `to` (dates as `yyyy-mm-dd`) | `recordings.days`: the days with recordings and the earliest recording; see `ctl_cameras.md` |
+| `recordings.ranges` | `camera`, `from`, `to` (at most 7 days apart) | `recordings.ranges`: the recorded stretches of the window, for a timeline; see `ctl_cameras.md` |
 
 Examples:
 
@@ -106,7 +107,7 @@ Binary, big-endian, at most 65,536 bytes each. Each message starts with an 8-byt
 | 4 end | `reason` u8 (0 done, 1 size limit reached, 3 error), `resume` i64 (µs to ask from next after reason 1, -1 otherwise), `frames` u64, `bytes` u64 |
 | 5 image | `time` i64 (µs), `size` u32 (the whole JPEG), then this fragment's bytes. Flags: bit 1 first fragment, bit 2 last fragment. |
 
-- `playback.index` sends index messages, then an end message.
+- `playback.index` sends index messages, then an end message. It costs 24 bytes per GOP; to draw a timeline, `recordings.ranges` on `ctl` gives the recorded stretches in a few bytes each.
 - `playback.frames` sends a config message before the first frame of each recording file, then frames in decode order from the keyframe at or before `from`, then an end message. One request stops after 64 MiB with reason 1; ask again from `resume`.
 - `still` sends the image, then an end message; on failure only an end message with reason 3.
 - After `playback.stop`, no end message comes: treat the stop as the request's end.
