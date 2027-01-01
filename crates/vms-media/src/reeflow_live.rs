@@ -24,8 +24,8 @@ const SWEEP_EVERY: Duration = Duration::from_secs(5);
 /// session joins it.
 const LIVE_GRACE: Duration = Duration::from_secs(10);
 /// How often the primary LAN address is looked up again, when it is the one
-/// announced.
-const ADDRESS_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// announced. It is also looked up before each offer and ICE restart.
+const ADDRESS_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 /// Settings of the reeflow WebRTC server.
 #[derive(Debug, Clone)]
@@ -175,6 +175,69 @@ pub struct LiveSessions {
     ended: Mutex<Option<mpsc::UnboundedReceiver<(String, String)>>>,
     /// Feeds `ended`, for sessions the backend revokes.
     revoked: mpsc::UnboundedSender<(String, String)>,
+    /// Keeps the announced address on the primary LAN address, when no
+    /// address is configured.
+    follow: Option<Arc<Follower>>,
+}
+
+/// Finds the address to announce: the primary LAN address, outside tests.
+type Detect = Box<dyn Fn() -> Option<IpAddr> + Send + Sync>;
+
+/// Moves the server's host candidate to the primary LAN address when it
+/// changes, for example with a new DHCP lease.
+struct Follower {
+    detect: Detect,
+    port: u16,
+    state: Mutex<Followed>,
+}
+
+#[derive(Default)]
+struct Followed {
+    /// What the server announces now; `None` while nothing was found.
+    announced: Option<IpAddr>,
+    /// The last address the server refused, logged once.
+    refused: Option<IpAddr>,
+}
+
+impl Follower {
+    fn new(detect: Detect, port: u16, announced: Option<IpAddr>) -> Self {
+        Self {
+            detect,
+            port,
+            state: Mutex::new(Followed {
+                announced,
+                refused: None,
+            }),
+        }
+    }
+
+    /// Announces the detected address if it changed. Running sessions keep
+    /// their address until they restart ICE.
+    fn check(&self, server: &WebRtc) {
+        let Some(now) = (self.detect)() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.announced == Some(now) || state.refused == Some(now) {
+            return;
+        }
+        let addr = SocketAddr::new(now, self.port).to_string();
+        match server.set_announce(Some(&addr)) {
+            Ok(()) => {
+                tracing::info!(
+                    from = ?state.announced,
+                    to = %addr,
+                    "The LAN address changed: new WebRTC sessions and ICE restarts get the new one"
+                );
+                state.announced = Some(now);
+                state.refused = None;
+            }
+            Err(e) => {
+                tracing::warn!(address = %addr, error = %e, "Cannot announce the new LAN address for WebRTC");
+                state.refused = Some(now);
+            }
+        }
+    }
 }
 
 impl LiveSessions {
@@ -229,7 +292,15 @@ impl LiveSessions {
             access,
             ended: Mutex::new(Some(rx)),
             revoked,
+            follow: None,
         })
+    }
+
+    /// Looks the address up again, if it is followed.
+    fn follow_address(&self) {
+        if let Some(follow) = &self.follow {
+            follow.check(&self.server);
+        }
     }
 
     /// Answers the offer of a new session; an id that is running already is
@@ -243,6 +314,7 @@ impl LiveSessions {
         viewer: Option<Viewer>,
     ) -> Offered {
         let ice = engine_ice_servers(ice_servers);
+        self.follow_address();
         let shape = Shape::of(&sdp);
         {
             // Known before the answer, so a session ending meanwhile is reported.
@@ -296,6 +368,7 @@ impl LiveSessions {
             return r;
         }
         let ice = engine_ice_servers(ice_servers);
+        self.follow_address();
         let answered = match self.server.offer(session_id, &sdp, &ice, Lowest::Any) {
             Ok(pending) => pending.await,
             Err(e) => Some(Err(reeflow::OfferError {
@@ -453,8 +526,8 @@ pub(crate) async fn start(
         live_event: None,
         ctl_request: None,
     };
-    let live =
-        LiveSessions::start(media.engine(), webrtc, callbacks, viewers, access).map_err(|e| {
+    let mut live = LiveSessions::start(media.engine(), webrtc, callbacks, viewers, access)
+        .map_err(|e| {
             VmsError::Media(format!(
                 "cannot bind the WebRTC server to {}: {e}",
                 config.bind
@@ -466,11 +539,11 @@ pub(crate) async fn start(
     if config.announce.is_empty() && config.bind.ip().is_unspecified() {
         let announced = announce
             .as_deref()
-            .and_then(|a| a.parse::<SocketAddr>().ok());
-        tokio::spawn(watch_address(
-            Arc::downgrade(&live.server),
-            announced.map(|a| a.ip()),
-        ));
+            .and_then(|a| a.parse::<SocketAddr>().ok())
+            .map(|a| a.ip());
+        let follower = Arc::new(Follower::new(Box::new(detect_primary), port, announced));
+        live.follow = Some(follower.clone());
+        tokio::spawn(follow_address(Arc::downgrade(&live.server), follower));
     }
     Ok(live)
 }
@@ -502,35 +575,20 @@ async fn sweep(media: Weak<ReeflowMedia>, server: Weak<WebRtc>) {
     }
 }
 
-/// Looks the primary LAN address up again while the server runs, and says
-/// when it is no longer the one announced at start: new sessions then get a
-/// host candidate the host doesn't have.
-async fn watch_address(server: Weak<WebRtc>, announced: Option<IpAddr>) {
-    let mut last = announced;
+fn detect_primary() -> Option<IpAddr> {
+    primary_ip()?.parse().ok()
+}
+
+/// Checks the primary LAN address every few seconds while the server runs.
+async fn follow_address(server: Weak<WebRtc>, follower: Arc<Follower>) {
     let mut every = tokio::time::interval(ADDRESS_CHECK_EVERY);
     every.tick().await;
     loop {
         every.tick().await;
-        if server.strong_count() == 0 {
+        let Some(server) = server.upgrade() else {
             return;
-        }
-        let now = primary_ip().and_then(|ip| ip.parse::<IpAddr>().ok());
-        if now.is_none() || now == last {
-            continue;
-        }
-        last = now;
-        if now == announced {
-            tracing::info!(address = ?now, "The LAN address is the announced one again");
-            continue;
-        }
-        // TODO: pass it to WebRtc::set_announce once reeflow SDK 0.8 is pinned.
-        tracing::warn!(
-            announced = ?announced,
-            now = ?now,
-            "The LAN address changed: new WebRTC sessions still get the old one as their \
-             host candidate until the backend restarts. Set webrtc.announce_ip or give the \
-             host a fixed address"
-        );
+        };
+        follower.check(&server);
     }
 }
 
@@ -772,5 +830,94 @@ mod tests {
                 .await,
             Restarted::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_lan_address_is_announced_to_new_sessions_and_restarts() {
+        let engine = crate::engine::running().unwrap();
+        let config = WebRtcConfig {
+            bind: "0.0.0.0:0".into(),
+            announce: Some("10.1.1.1:0".into()),
+            ..WebRtcConfig::default()
+        };
+        let mut live = LiveSessions::start(
+            engine,
+            config,
+            WebRtcHosts::default(),
+            Viewers::unlogged(),
+            Arc::new(AnySession),
+        )
+        .unwrap();
+        let port = live.server.port().unwrap();
+        let lan: Arc<Mutex<Option<IpAddr>>> =
+            Arc::new(Mutex::new(Some("10.1.1.1".parse().unwrap())));
+        let seen = lan.clone();
+        live.follow = Some(Arc::new(Follower::new(
+            Box::new(move || *seen.lock().unwrap()),
+            port,
+            Some("10.1.1.1".parse().unwrap()),
+        )));
+        let old = format!("10.1.1.1 {port}");
+        let new = format!("10.2.2.2 {port}");
+
+        let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new(), None).await else {
+            panic!("s1 was not answered");
+        };
+        assert!(sdp.contains(&old), "{sdp}");
+
+        *lan.lock().unwrap() = Some("10.2.2.2".parse().unwrap());
+        let Offered::Answer(sdp) = live.offer("s2", browser_offer(), Vec::new(), None).await else {
+            panic!("s2 was not answered");
+        };
+        assert!(sdp.contains(&new) && !sdp.contains(&old), "{sdp}");
+        let Restarted::Answer(sdp) = live
+            .restart("s1", offer_with_ufrag("next"), Vec::new())
+            .await
+        else {
+            panic!("s1 did not restart");
+        };
+        assert!(sdp.contains(&new), "{sdp}");
+
+        // No address, or one the engine refuses, leaves the last one.
+        *lan.lock().unwrap() = None;
+        live.follow_address();
+        *lan.lock().unwrap() = Some("0.0.0.0".parse().unwrap());
+        live.follow_address();
+        let Offered::Answer(sdp) = live.offer("s3", browser_offer(), Vec::new(), None).await else {
+            panic!("s3 was not answered");
+        };
+        assert!(sdp.contains(&new), "{sdp}");
+        let follow = live.follow.as_ref().unwrap();
+        assert_eq!(
+            follow.state.lock().unwrap().refused,
+            Some("0.0.0.0".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_started_without_an_address_announces_one_once_found() {
+        let engine = crate::engine::running().unwrap();
+        let config = WebRtcConfig {
+            bind: "0.0.0.0:0".into(),
+            ..WebRtcConfig::default()
+        };
+        let mut live = LiveSessions::start(
+            engine,
+            config,
+            WebRtcHosts::default(),
+            Viewers::unlogged(),
+            Arc::new(AnySession),
+        )
+        .unwrap();
+        let port = live.server.port().unwrap();
+        live.follow = Some(Arc::new(Follower::new(
+            Box::new(|| "10.3.3.3".parse().ok()),
+            port,
+            None,
+        )));
+        let Offered::Answer(sdp) = live.offer("s1", browser_offer(), Vec::new(), None).await else {
+            panic!("s1 was not answered");
+        };
+        assert!(sdp.contains(&format!("10.3.3.3 {port}")), "{sdp}");
     }
 }

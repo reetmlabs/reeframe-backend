@@ -1,6 +1,6 @@
 [package]
 name    = "vms-media"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 license = "Apache-2.0"
 # Passes the reeflow SDK's library folder on to dependents, see build.rs.

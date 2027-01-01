@@ -3925,7 +3925,7 @@ info:
     identifier: Apache-2.0
     name: Apache-2.0
   title: Reeframe backend API
-  version: 0.4.3
+  version: 0.4.4
 openapi: 3.1.0
 paths:
   /audit/actions:
