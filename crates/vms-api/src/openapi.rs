@@ -558,6 +558,13 @@ mod tests {
         }
         let delete = &spec["paths"]["/live/sessions/{id}"]["delete"];
         assert!(delete["responses"]["204"].is_object());
+        let patch = &spec["paths"]["/live/sessions/{id}"]["patch"];
+        assert!(patch["requestBody"]["content"]["application/sdp"].is_object());
+        assert!(patch["responses"]["200"]["content"]["application/sdp"].is_object());
+        for status in ["400", "403", "404", "409"] {
+            assert!(patch["responses"][status].is_object(), "{status}");
+        }
+        assert_eq!(patch["x-permission"], "live.view");
         assert_eq!(post["x-permission"], "live.view");
     }
 
