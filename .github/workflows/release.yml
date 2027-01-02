@@ -1,6 +1,6 @@
 name: Release
 
-# A version tag (`git tag v0.4.5 && git push origin v0.4.5`) builds everything,
+# A version tag (`git tag v0.4.6 && git push origin v0.4.6`) builds everything,
 # pushes the Docker image when PUBLISH_DOCKER is 'true', and creates the GitHub
 # release. Running the workflow by hand, or a pull request that changes the
 # packaging, is a dry run: it builds and tests the same assets and uploads them
@@ -47,7 +47,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   # ── The release binary and the reeflow SDK's libraries ───────────────────────
-  # Built in Debian 12 for its older glibc. The SDK 0.8.2 libraries need glibc
+  # Built in Debian 12 for its older glibc. The SDK 0.8.5 libraries need glibc
   # 2.38, so the release runs on Ubuntu 24.04 and newer for now. The binary
   # finds libreeflow, and the LGPL FFmpeg beside it, in /usr/lib/reeframe/reeflow,
   # where the packages and the image put them. The SDK is built for x86_64

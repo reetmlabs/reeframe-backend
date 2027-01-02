@@ -9,12 +9,12 @@
 #   fetch-sdk.sh [DIR] [--sources]
 set -euo pipefail
 
-VERSION=0.8.2
+VERSION=0.8.5
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="reeflow-sdk-$VERSION-$TARGET.tar.xz"
-SHA256=d05208a68cda3257af78e7bc9894b17f53a1303c08d01f92f060732c02aa34ee
+SHA256=1d36b9cfb10541447b521512c3fca5c7a3581595637861a062e437756f101341
 SOURCES="ffmpeg-sources-$VERSION.tar.xz"
-SOURCES_SHA256=66204cc31b3d6b249522c1ae3f85a6793572d583be36bd4fff2257fa340c239b
+SOURCES_SHA256=b25d5ec20d059b98ac064bb18df8a5ea176896e171d99b6c5594a4fb2ed92567
 RELEASE="https://github.com/reetmlabs/reeframe-reeflow-sdk/releases/download/v$VERSION"
 
 dir="$(cd "$(dirname "$0")/../.." && pwd)/.reeflow-sdk"

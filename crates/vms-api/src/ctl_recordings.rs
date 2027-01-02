@@ -1,6 +1,7 @@
-//! `recordings.days` on a live session's `ctl` DataChannel: the days a camera
-//! has recordings on and its earliest recording, for a playback calendar.
-//! See `routes/ctl_cameras.md`.
+//! Recording requests on a live session's `ctl` DataChannel: `recordings.days`,
+//! the days a camera has recordings on and its earliest recording, for a
+//! playback calendar, and `recordings.ranges`, the recorded stretches of a
+//! time window, for a timeline. See `routes/ctl_cameras.md`.
 
 use std::sync::Arc;
 
@@ -16,8 +17,13 @@ pub const MAX_DAYS: i64 = 366;
 /// Longest string `id` the ctl channel takes.
 const MAX_ID: usize = 64;
 
-/// The request type this module answers.
+/// The request types this module answers.
 pub const REQUEST: &str = "recordings.days";
+pub const RANGES: &str = "recordings.ranges";
+/// Longest window one `recordings.ranges` request may span, in µs.
+pub const MAX_WINDOW_US: i64 = 7 * 24 * 3600 * 1_000_000;
+/// Bytes of ranges one reply may carry, under the ctl channel's 16 KiB limit.
+const RANGES_BUDGET: usize = 14 * 1024;
 
 /// One day with recordings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +32,24 @@ pub struct RecordedDay {
     /// Seconds in the day's finished stretches of recording; the one still
     /// being written counts 0.
     pub seconds: i64,
+}
+
+/// A camera's recorded stretches in a window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    /// Whether the camera records now.
+    pub recording: bool,
+    /// Oldest first, clipped to the window; the last is open when it is still
+    /// being recorded and ends now.
+    pub ranges: Vec<RecordedRange>,
+}
+
+/// One stretch of recording, in µs since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedRange {
+    pub start: i64,
+    pub end: i64,
+    pub open: bool,
 }
 
 /// Where recording days come from.
@@ -43,6 +67,8 @@ pub trait DaySource: Send + Sync {
     ) -> Result<Vec<RecordedDay>, VmsError>;
     /// The start of the camera's oldest recording, in µs since 1970.
     async fn earliest(&self, camera: Uuid) -> Result<Option<i64>, VmsError>;
+    /// The camera's recorded stretches in `[from, to)`, µs since 1970.
+    async fn ranges(&self, camera: Uuid, from: i64, to: i64) -> Result<Recorded, VmsError>;
 }
 
 /// Days from the daily recording coverage, kept by the stat monitor.
@@ -50,8 +76,11 @@ pub struct RepoDays {
     pub cameras: vms_db::CameraRepo,
     pub coverage: vms_db::DailyRecordingCoverageRepo,
     pub recordings: vms_db::RecordingRepo,
-    /// The `[recordings] timezone` default for cameras without their own.
+    /// The zone for cameras without their own: `[recordings] timezone`, else
+    /// the server's.
     pub default_timezone: String,
+    /// Whether a camera records now.
+    pub recording: Arc<dyn Fn(Uuid) -> bool + Send + Sync>,
 }
 
 #[async_trait::async_trait]
@@ -90,9 +119,37 @@ impl DaySource for RepoDays {
             .await?
             .map(|t| t.timestamp_micros()))
     }
+
+    async fn ranges(&self, camera: Uuid, from: i64, to: i64) -> Result<Recorded, VmsError> {
+        let at = |us: i64| {
+            chrono::DateTime::from_timestamp_micros(us)
+                .unwrap_or_default()
+                .fixed_offset()
+        };
+        let (from, to) = (at(from), at(to));
+        let spans = self
+            .recordings
+            .spans_for_cameras(&[camera], from, to)
+            .await?
+            .into_iter()
+            .map(|(_, start, end)| (start, end));
+        let recording = (self.recording)(camera);
+        let now = chrono::Utc::now().fixed_offset();
+        Ok(Recorded {
+            recording,
+            ranges: vms_engine::coverage::merge_intervals(spans, from, to, now, recording)
+                .into_iter()
+                .map(|i| RecordedRange {
+                    start: i.start.timestamp_micros(),
+                    end: i.end.timestamp_micros(),
+                    open: i.open,
+                })
+                .collect(),
+        })
+    }
 }
 
-/// Answers `recordings.days`.
+/// Answers `recordings.days` and `recordings.ranges`.
 pub struct CtlRecordings {
     source: Arc<dyn DaySource>,
     roles: Arc<SessionRoles>,
@@ -103,13 +160,19 @@ impl CtlRecordings {
         Self { source, roles }
     }
 
+    /// Whether `kind` is a request type this module answers.
+    pub fn answers(kind: &str) -> bool {
+        kind == REQUEST || kind == RANGES
+    }
+
     /// The reply to a ctl request of `session_id`, or `None` when the request
-    /// is not `recordings.days`.
+    /// is not one of this module's.
     pub async fn handle(&self, session_id: &str, request: &[u8]) -> Option<String> {
         let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(request) else {
             return None;
         };
-        if m.get("type").and_then(Value::as_str) != Some(REQUEST) {
+        let kind = m.get("type").and_then(Value::as_str)?;
+        if !Self::answers(kind) {
             return None;
         }
         let id = match m.get("id") {
@@ -133,20 +196,34 @@ impl CtlRecordings {
         else {
             return Some(error(&id, "bad_message", "camera must be a camera id"));
         };
+        Some(if kind == REQUEST {
+            self.days(session_id, &id, camera, &m).await
+        } else {
+            self.ranges(session_id, &id, camera, &m).await
+        })
+    }
+
+    async fn days(
+        &self,
+        session_id: &str,
+        id: &Value,
+        camera: Uuid,
+        m: &serde_json::Map<String, Value>,
+    ) -> String {
         let (Ok(from), Ok(to)) = (date(m.get("from")), date(m.get("to"))) else {
-            return Some(error(
-                &id,
+            return error(
+                id,
                 "bad_message",
                 "from and to must be null or dates as yyyy-mm-dd",
-            ));
+            );
         };
         if !self.may_read(session_id) {
-            return Some(error(&id, "denied", "recording days need recordings.read"));
+            return error(id, "denied", "recording days need recordings.read");
         }
         let time_zone = match self.source.time_zone(camera).await {
             Ok(Some(zone)) => zone,
-            Ok(None) => return Some(error(&id, "unknown_camera", "no such camera")),
-            Err(e) => return Some(unavailable(&id, &e)),
+            Ok(None) => return error(id, "unknown_camera", "no such camera"),
+            Err(e) => return unavailable(id, &e),
         };
         let today = vms_engine::tz::Zone::get(&time_zone)
             .map(|z| chrono::Utc::now().with_timezone(&z).date_naive())
@@ -164,34 +241,98 @@ impl CtlRecordings {
             }
         };
         if from >= to || (to - from).num_days() > MAX_DAYS {
-            return Some(error(
-                &id,
+            return error(
+                id,
                 "bad_range",
                 "from must be before to, at most 366 days apart",
-            ));
+            );
         }
         let days = match self.source.days(camera, from, to).await {
             Ok(days) => days,
-            Err(e) => return Some(unavailable(&id, &e)),
+            Err(e) => return unavailable(id, &e),
         };
         let earliest = match self.source.earliest(camera).await {
             Ok(earliest) => earliest,
-            Err(e) => return Some(unavailable(&id, &e)),
+            Err(e) => return unavailable(id, &e),
         };
-        Some(
-            json!({
-                "id": id,
-                "type": REQUEST,
-                "v": 1,
-                "camera": camera.to_string(),
-                "time_zone": time_zone,
-                "from": from.to_string(),
-                "to": to.to_string(),
-                "earliest": earliest,
-                "days": days.iter().map(|d| json!([d.day.to_string(), d.seconds])).collect::<Vec<_>>(),
-            })
-            .to_string(),
-        )
+        json!({
+            "id": id,
+            "type": REQUEST,
+            "v": 1,
+            "camera": camera.to_string(),
+            "time_zone": time_zone,
+            "from": from.to_string(),
+            "to": to.to_string(),
+            "earliest": earliest,
+            "days": days.iter().map(|d| json!([d.day.to_string(), d.seconds])).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    async fn ranges(
+        &self,
+        session_id: &str,
+        id: &Value,
+        camera: Uuid,
+        m: &serde_json::Map<String, Value>,
+    ) -> String {
+        let (Some(from), Some(to)) = (
+            m.get("from").and_then(Value::as_i64),
+            m.get("to").and_then(Value::as_i64),
+        ) else {
+            return error(
+                id,
+                "bad_message",
+                "from and to must be times in µs since 1970",
+            );
+        };
+        if from >= to || to - from > MAX_WINDOW_US {
+            return error(
+                id,
+                "bad_range",
+                "from must be before to, at most 7 days apart",
+            );
+        }
+        if !self.may_read(session_id) {
+            return error(id, "denied", "recording ranges need recordings.read");
+        }
+        match self.source.time_zone(camera).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return error(id, "unknown_camera", "no such camera"),
+            Err(e) => return unavailable(id, &e),
+        }
+        let recorded = match self.source.ranges(camera, from, to).await {
+            Ok(recorded) => recorded,
+            Err(e) => return unavailable(id, &e),
+        };
+        let mut used = 0;
+        let mut ranges = Vec::new();
+        let mut next = None;
+        let mut open = false;
+        for r in &recorded.ranges {
+            let entry = json!([r.start, r.end]);
+            let len = entry.to_string().len() + 1;
+            if used + len > RANGES_BUDGET {
+                next = Some(r.start);
+                break;
+            }
+            used += len;
+            ranges.push(entry);
+            open = r.open;
+        }
+        json!({
+            "id": id,
+            "type": RANGES,
+            "v": 1,
+            "camera": camera.to_string(),
+            "from": from,
+            "to": to,
+            "recording": recorded.recording,
+            "ranges": ranges,
+            "open": open && next.is_none(),
+            "next": next,
+        })
+        .to_string()
     }
 
     fn may_read(&self, session_id: &str) -> bool {
@@ -231,6 +372,7 @@ mod tests {
     struct Fixed {
         days: Vec<RecordedDay>,
         asked: Mutex<Vec<(NaiveDate, NaiveDate)>>,
+        recorded: Recorded,
     }
 
     #[async_trait::async_trait]
@@ -254,6 +396,9 @@ mod tests {
         }
         async fn earliest(&self, _: Uuid) -> Result<Option<i64>, VmsError> {
             Ok(Some(1_767_225_600_000_000))
+        }
+        async fn ranges(&self, _: Uuid, _: i64, _: i64) -> Result<Recorded, VmsError> {
+            Ok(self.recorded.clone())
         }
     }
 
@@ -283,6 +428,7 @@ mod tests {
                 },
             ],
             asked: Mutex::new(Vec::new()),
+            recorded: Recorded::default(),
         });
         let roles = Arc::new(SessionRoles::default());
         roles.insert("s1", owner("viewer"));
@@ -367,6 +513,7 @@ mod tests {
                 })
                 .collect(),
             asked: Mutex::new(Vec::new()),
+            recorded: Recorded::default(),
         });
         let roles = Arc::new(SessionRoles::default());
         roles.insert("s1", owner("viewer"));
@@ -467,6 +614,129 @@ mod tests {
         }
     }
 
+    const T0: i64 = 1_767_225_600_000_000;
+    const HOUR: i64 = 3_600_000_000;
+
+    fn with_ranges(recorded: Recorded) -> CtlRecordings {
+        let roles = Arc::new(SessionRoles::default());
+        roles.insert("s1", owner("viewer"));
+        let source = Arc::new(Fixed {
+            days: Vec::new(),
+            asked: Mutex::new(Vec::new()),
+            recorded,
+        });
+        CtlRecordings::new(source, roles)
+    }
+
+    fn range(start: i64, end: i64, open: bool) -> RecordedRange {
+        RecordedRange { start, end, open }
+    }
+
+    #[tokio::test]
+    async fn ranges_come_as_pairs_with_the_recording_state_and_the_open_end() {
+        let ctl = with_ranges(Recorded {
+            recording: true,
+            ranges: vec![
+                range(T0, T0 + HOUR, false),
+                range(T0 + 2 * HOUR, T0 + 3 * HOUR, true),
+            ],
+        });
+        let reply = ask(
+            &ctl,
+            "s1",
+            json!({"id": 5, "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": T0, "to": T0 + 24 * HOUR}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "id": 5,
+                "type": "recordings.ranges",
+                "v": 1,
+                "camera": cam1(),
+                "from": T0,
+                "to": T0 + 24 * HOUR,
+                "recording": true,
+                "ranges": [[T0, T0 + HOUR], [T0 + 2 * HOUR, T0 + 3 * HOUR]],
+                "open": true,
+                "next": null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn too_many_ranges_continue_from_next() {
+        let ranges: Vec<_> = (0..2_000)
+            .map(|n| {
+                range(
+                    T0 + n * 60_000_000,
+                    T0 + n * 60_000_000 + 30_000_000,
+                    n == 1_999,
+                )
+            })
+            .collect();
+        let ctl = with_ranges(Recorded {
+            recording: true,
+            ranges: ranges.clone(),
+        });
+        let reply = ask(
+            &ctl,
+            "s1",
+            json!({"id": "x".repeat(64), "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": T0, "to": T0 + 7 * 24 * HOUR}),
+        )
+        .await
+        .unwrap();
+        let got = reply["ranges"].as_array().unwrap();
+        assert!(got.len() > 300 && got.len() < 2_000, "{}", got.len());
+        assert_eq!(reply["next"], ranges[got.len()].start);
+        assert_eq!(reply["open"], false);
+    }
+
+    #[tokio::test]
+    async fn bad_range_requests_get_the_matching_error() {
+        let ctl = with_ranges(Recorded::default());
+        let cases = [
+            (
+                json!({"id": 1, "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": T0}),
+                "bad_message",
+            ),
+            (
+                json!({"id": 1, "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": "2027-01-01", "to": T0}),
+                "bad_message",
+            ),
+            (
+                json!({"id": 1, "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": T0, "to": T0}),
+                "bad_range",
+            ),
+            (
+                json!({"id": 1, "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": T0, "to": T0 + MAX_WINDOW_US + 1}),
+                "bad_range",
+            ),
+            (
+                json!({"id": 1, "type": "recordings.ranges", "v": 1, "camera": Uuid::from_u128(2).to_string(), "from": T0, "to": T0 + HOUR}),
+                "unknown_camera",
+            ),
+            (
+                json!({"id": 1, "type": "recordings.ranges", "v": 2, "camera": cam1(), "from": T0, "to": T0 + HOUR}),
+                "bad_version",
+            ),
+        ];
+        for (request, code) in cases {
+            let reply = ask(&ctl, "s1", request.clone()).await.unwrap();
+            assert_eq!(reply["code"], code, "{request}");
+        }
+        ctl.roles.insert("none", owner("no-such-role"));
+        let denied = ask(
+            &ctl,
+            "none",
+            json!({"id": 1, "type": "recordings.ranges", "v": 1, "camera": cam1(), "from": T0, "to": T0 + HOUR}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["code"], "denied");
+    }
+
     #[tokio::test]
     async fn days_come_from_the_coverage_rows_with_recordings_in_the_cameras_zone() {
         use sea_orm_migration::MigratorTrait;
@@ -531,6 +801,26 @@ mod tests {
             })
             .await
             .unwrap();
+        // Two closed minutes an hour later, 10 s apart.
+        let first = start + chrono::Duration::hours(1);
+        for (n, offset) in [(1, 0), (2, 70)] {
+            let path = format!("/rec/b{n}.mp4");
+            let begin = first + chrono::Duration::seconds(offset);
+            recordings
+                .open_chunk(OpenChunk {
+                    camera_id: camera.id,
+                    file_path: path.clone(),
+                    chunk_index: n,
+                    start_time: begin,
+                    codec: None,
+                })
+                .await
+                .unwrap();
+            recordings
+                .close_chunk_by_path(camera.id, &path, begin + chrono::Duration::seconds(60), 1)
+                .await
+                .unwrap();
+        }
         let roles = Arc::new(SessionRoles::default());
         roles.insert("s1", owner("viewer"));
         let ctl = CtlRecordings::new(
@@ -539,6 +829,7 @@ mod tests {
                 coverage,
                 recordings,
                 default_timezone: "Europe/Berlin".into(),
+                recording: Arc::new(|_| false),
             }),
             roles,
         );
@@ -556,6 +847,20 @@ mod tests {
             reply["days"],
             json!([["2026-12-30", 7_200], ["2026-12-31", 0]])
         );
+
+        // The first chunk is still open and the camera doesn't record, so it
+        // is left out, like playback leaves it out.
+        let reply = ask(
+            &ctl,
+            "s1",
+            json!({"id": 3, "type": "recordings.ranges", "v": 1, "camera": camera.id.to_string(), "from": start.timestamp_micros(), "to": (start + chrono::Duration::hours(3)).timestamp_micros()}),
+        )
+        .await
+        .unwrap();
+        let us = |secs: i64| (first + chrono::Duration::seconds(secs)).timestamp_micros();
+        assert_eq!(reply["recording"], false);
+        assert_eq!(reply["ranges"], json!([[us(0), us(60)], [us(70), us(130)]]));
+        assert_eq!(reply["open"], false);
         let unknown = ask(
             &ctl,
             "s1",

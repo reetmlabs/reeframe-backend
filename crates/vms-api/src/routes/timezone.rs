@@ -9,7 +9,8 @@ use crate::{
 };
 
 /// Per-camera override of the global `[recordings] timezone`. `null` means
-/// "no override, inherit the global default."
+/// "no override, inherit the global default" (the server's zone when that is
+/// not set).
 #[derive(Serialize, salvo::oapi::ToSchema)]
 pub struct CameraTimezoneDto {
     pub timezone: Option<String>,
