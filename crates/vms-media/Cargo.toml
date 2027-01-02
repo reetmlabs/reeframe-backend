@@ -9,7 +9,6 @@ links   = "vms_media"
 [dependencies]
 vms-core      = { path = "../vms-core" }
 tokio         = { workspace = true }
-futures       = { workspace = true }
 dashmap       = { workspace = true }
 reeflow       = { workspace = true }
 # Only for DEP_REEFLOW_LIB, the SDK's library folder, in build.rs.
