@@ -46,6 +46,7 @@ Requests:
 | `still` | `camera`, optional `at` (a recorded frame; left out: the picture now), optional `width` and `height` (even, 16 to 3840; default 640x360) | none; a JPEG comes on `frames` |
 | `playback.stop` | `request`: the `id` of a running playback or still | none |
 | `cameras.list` | optional `after` | `cameras`; see `ctl_cameras.md` |
+| `recordings.days` | `camera`, optional `from` and `to` (dates as `yyyy-mm-dd`) | `recordings.days`: the days with recordings and the earliest recording; see `ctl_cameras.md` |
 
 Examples:
 
@@ -87,6 +88,7 @@ Replies and notices:
   - `bad_range`
   - `no_recordings`
   - `unsupported`: the request isn't available.
+  - `unavailable`: the backend couldn't read what was asked for; try again.
 - `pong`.
 - `{"type":"unsupported"}`: the request type is unknown to this server.
 

@@ -282,6 +282,20 @@ impl RecordingRepo {
             .ok_or(VmsError::RecordingNotFound(id))
     }
 
+    /// Start of the camera's oldest chunk still in the database, if any.
+    pub async fn earliest_start(
+        &self,
+        camera_id: Uuid,
+    ) -> Result<Option<DateTimeWithTimeZone>, VmsError> {
+        Ok(recording::Entity::find()
+            .filter(recording::Column::CameraId.eq(camera_id))
+            .order_by_asc(recording::Column::StartTime)
+            .one(&self.db)
+            .await
+            .map_err(db_err)?
+            .map(|r| r.start_time))
+    }
+
     /// Chunks belonging to a camera, oldest first. Used to build a concatenated
     /// export.
     pub async fn list_range_ordered(
@@ -476,6 +490,34 @@ mod tests {
 
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, open.id);
+    }
+
+    #[tokio::test]
+    async fn earliest_start_is_the_oldest_chunk_of_that_camera() {
+        let db = test_db().await;
+        let camera_id = create_camera(&db).await;
+        let other = create_camera(&db).await;
+        let repo = RecordingRepo::new(db);
+        assert_eq!(repo.earliest_start(camera_id).await.unwrap(), None);
+
+        let t0 = Utc::now().fixed_offset() - chrono::Duration::days(3);
+        for (camera, file, start) in [
+            (camera_id, "b.mp4", t0 + chrono::Duration::hours(2)),
+            (camera_id, "a.mp4", t0),
+            (other, "c.mp4", t0 - chrono::Duration::days(1)),
+        ] {
+            repo.open_chunk(OpenChunk {
+                camera_id: camera,
+                file_path: format!("/rec/{file}"),
+                chunk_index: 0,
+                start_time: start,
+                codec: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(repo.earliest_start(camera_id).await.unwrap(), Some(t0));
     }
 
     #[tokio::test]

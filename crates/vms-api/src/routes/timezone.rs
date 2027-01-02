@@ -82,6 +82,7 @@ pub async fn update_camera_timezone(
             },
         )
         .await?;
+    state.cameras_changed();
 
     Ok(Json(to_dto(camera)))
 }
