@@ -3471,8 +3471,8 @@ components:
       type: object
     UpdateCameraTimezoneBody:
       description: |-
-        `null` clears the override (falls back to the global default); omitting
-        the field leaves the current override unchanged.
+        `null` or an empty string clears the override (falls back to the global
+        default); omitting the field leaves the current override unchanged.
       properties:
         timezone:
           type:

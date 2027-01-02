@@ -16,11 +16,17 @@ pub struct CameraTimezoneDto {
     pub timezone: Option<String>,
 }
 
-/// `null` clears the override (falls back to the global default); omitting
-/// the field leaves the current override unchanged.
+/// `null` or an empty string clears the override (falls back to the global
+/// default); omitting the field leaves the current override unchanged.
 #[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateCameraTimezoneBody {
+    #[serde(default, deserialize_with = "crate::nullable::deserialize")]
     pub timezone: Option<Option<String>>,
+}
+
+/// Trims the zone and turns a blank one into a cleared override.
+fn normalized(timezone: Option<Option<String>>) -> Option<Option<String>> {
+    timezone.map(|zone| zone.map(|z| z.trim().to_owned()).filter(|z| !z.is_empty()))
 }
 
 fn to_dto(camera: vms_db::entities::camera::Model) -> CameraTimezoneDto {
@@ -74,7 +80,7 @@ pub async fn update_camera_timezone(
                 enabled: None,
                 retention_days: None,
                 retention_disk_threshold_percent: None,
-                timezone: body.timezone,
+                timezone: normalized(body.timezone),
                 motion_detection_enabled: None,
                 thumbnails_enabled: None,
                 live_view_stream: None,
@@ -86,4 +92,28 @@ pub async fn update_camera_timezone(
     state.cameras_changed();
 
     Ok(Json(to_dto(camera)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(json: &str) -> Option<Option<String>> {
+        normalized(
+            serde_json::from_str::<UpdateCameraTimezoneBody>(json)
+                .unwrap()
+                .timezone,
+        )
+    }
+
+    #[test]
+    fn null_or_blank_clears_the_zone_and_a_missing_field_keeps_it() {
+        assert_eq!(patch(r#"{"timezone":null}"#), Some(None));
+        assert_eq!(patch(r#"{"timezone":"  "}"#), Some(None));
+        assert_eq!(patch("{}"), None);
+        assert_eq!(
+            patch(r#"{"timezone":" Asia/Kolkata "}"#),
+            Some(Some("Asia/Kolkata".into()))
+        );
+    }
 }

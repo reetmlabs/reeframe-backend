@@ -19,7 +19,15 @@ pub fn normalize_cron(expr: &str) -> String {
 /// The zone a camera's recording days are counted in: its own `timezone`,
 /// else `default`. An unknown name means UTC, as in the daily coverage.
 pub fn camera_zone(camera_timezone: Option<&str>, default: &str) -> Zone {
-    Zone::get(camera_timezone.unwrap_or(default)).unwrap_or(Zone::UTC)
+    Zone::get(camera_zone_name(camera_timezone, default)).unwrap_or(Zone::UTC)
+}
+
+/// The camera's own zone name, or `default` when it has none or a blank one.
+pub fn camera_zone_name<'a>(camera_timezone: Option<&'a str>, default: &'a str) -> &'a str {
+    camera_timezone
+        .map(str::trim)
+        .filter(|zone| !zone.is_empty())
+        .unwrap_or(default)
 }
 
 /// Parse an IANA timezone string (e.g. `"America/New_York"`).
@@ -78,6 +86,7 @@ mod tests {
             "UTC"
         );
         assert_eq!(camera_zone(None, "nowhere").name(), "UTC");
+        assert_eq!(camera_zone(Some(""), "Asia/Kolkata").name(), "Asia/Kolkata");
     }
 
     #[test]
