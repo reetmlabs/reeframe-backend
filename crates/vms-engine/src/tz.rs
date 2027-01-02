@@ -42,6 +42,54 @@ impl fmt::Debug for Zone {
     }
 }
 
+/// The host's time zone as an IANA name, from `TZ`, then the `/etc/localtime`
+/// link, then `/etc/timezone`; `UTC` when none names a known zone.
+pub fn host_zone_name() -> String {
+    resolve_timezone(
+        std::env::var("TZ").ok().as_deref(),
+        std::fs::read_link("/etc/localtime").ok().as_deref(),
+        std::fs::read_to_string("/etc/timezone").ok().as_deref(),
+    )
+}
+
+/// The first source that names a known IANA zone, or `UTC`.
+fn resolve_timezone(
+    tz_env: Option<&str>,
+    localtime_link: Option<&std::path::Path>,
+    etc_timezone: Option<&str>,
+) -> String {
+    // `TZ` may be `Europe/Berlin`, `:Europe/Berlin` or a path into zoneinfo.
+    let from_env = tz_env.map(|tz| zone_from_path(tz.trim().trim_start_matches(':')));
+    let from_link = localtime_link.and_then(|p| p.to_str()).map(zone_from_path);
+    let from_file = etc_timezone.and_then(|s| s.lines().next()).map(str::trim);
+    [from_env, from_link, from_file]
+        .into_iter()
+        .flatten()
+        .find(|name| TimeZone::get(name).is_ok())
+        .filter(|name| !UTC_ALIASES.contains(name))
+        .map_or_else(|| "UTC".to_owned(), str::to_owned)
+}
+
+/// IANA names of UTC itself, reported as `UTC`.
+const UTC_ALIASES: [&str; 7] = [
+    "Etc/UTC",
+    "Etc/UCT",
+    "Etc/Universal",
+    "Etc/Zulu",
+    "UCT",
+    "Universal",
+    "Zulu",
+];
+
+/// `Europe/Berlin` out of `/usr/share/zoneinfo/Europe/Berlin` (also the
+/// `posix/` and `right/` trees); anything else unchanged.
+fn zone_from_path(path: &str) -> &str {
+    let zone = path.rsplit_once("zoneinfo/").map_or(path, |(_, zone)| zone);
+    zone.strip_prefix("posix/")
+        .or_else(|| zone.strip_prefix("right/"))
+        .unwrap_or(zone)
+}
+
 /// The offset of a `Zone` at one instant. It keeps the zone because chrono
 /// rebuilds the time zone from an offset.
 #[derive(Clone)]
@@ -124,6 +172,51 @@ mod tests {
     use chrono::{NaiveDate, TimeZone, Utc};
 
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn timezone_comes_from_tz_then_localtime_then_etc_timezone() {
+        let link = Path::new("../usr/share/zoneinfo/America/New_York");
+        assert_eq!(
+            resolve_timezone(Some("Europe/Berlin"), Some(link), Some("Asia/Tokyo\n")),
+            "Europe/Berlin"
+        );
+        assert_eq!(
+            resolve_timezone(Some(":/usr/share/zoneinfo/Europe/Paris"), None, None),
+            "Europe/Paris"
+        );
+        // A POSIX rule or an unknown name is skipped.
+        assert_eq!(
+            resolve_timezone(Some("CET-1CEST"), Some(link), None),
+            "America/New_York"
+        );
+        assert_eq!(
+            resolve_timezone(
+                None,
+                Some(Path::new("/usr/share/zoneinfo/posix/Asia/Tehran")),
+                None
+            ),
+            "Asia/Tehran"
+        );
+        assert_eq!(
+            resolve_timezone(None, Some(Path::new("/etc/foo")), Some("Asia/Tokyo\n")),
+            "Asia/Tokyo"
+        );
+        assert_eq!(resolve_timezone(None, None, Some("nowhere\n")), "UTC");
+        assert_eq!(resolve_timezone(None, None, None), "UTC");
+        for alias in UTC_ALIASES {
+            assert_eq!(resolve_timezone(Some(alias), None, None), "UTC", "{alias}");
+        }
+        assert_eq!(
+            resolve_timezone(None, Some(Path::new("/usr/share/zoneinfo/Etc/UTC")), None),
+            "UTC"
+        );
+    }
+
+    #[test]
+    fn host_zone_name_is_a_known_zone() {
+        assert!(jiff::tz::TimeZone::get(&host_zone_name()).is_ok());
+    }
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d)

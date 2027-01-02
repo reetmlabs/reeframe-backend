@@ -830,6 +830,9 @@ async fn main() -> anyhow::Result<()> {
         })?;
     tracing::info!("Trigger evaluator schedulers started");
 
+    let default_timezone = cfg.recordings.default_timezone();
+    tracing::info!(timezone = %default_timezone, "Recording days use this zone for cameras without their own");
+
     // -- Stat Monitor --
     let stat_monitor = StatMonitor::new(trigger_evaluator.clone(), pipeline_registry.clone());
     stat_monitor.set_retention(RetentionConfig {
@@ -844,7 +847,7 @@ async fn main() -> anyhow::Result<()> {
         camera_repo: camera_repo.clone(),
         coverage_repo: daily_coverage_repo.clone(),
         retention_days: cfg.recordings.retention_days,
-        default_timezone: cfg.recordings.timezone.clone(),
+        default_timezone: default_timezone.clone(),
     });
     stat_monitor.set_recording_intent(RecordingIntentConfig {
         camera_repo: camera_repo.clone(),
@@ -863,7 +866,7 @@ async fn main() -> anyhow::Result<()> {
                     let media = media_manager.clone();
                     Arc::new(move |id| media.camera_status(id))
                 },
-                default_timezone: cfg.recordings.timezone.clone(),
+                default_timezone: default_timezone.clone(),
                 recording: {
                     let media = media_manager.clone();
                     Arc::new(move |id| media.is_recording(id))
@@ -877,7 +880,7 @@ async fn main() -> anyhow::Result<()> {
                 cameras: camera_repo.clone(),
                 coverage: daily_coverage_repo.clone(),
                 recordings: recording_repo.clone(),
-                default_timezone: cfg.recordings.timezone.clone(),
+                default_timezone: default_timezone.clone(),
                 recording: {
                     let media = media_manager.clone();
                     Arc::new(move |id| media.is_recording(id))

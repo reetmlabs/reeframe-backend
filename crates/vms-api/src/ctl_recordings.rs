@@ -76,7 +76,8 @@ pub struct RepoDays {
     pub cameras: vms_db::CameraRepo,
     pub coverage: vms_db::DailyRecordingCoverageRepo,
     pub recordings: vms_db::RecordingRepo,
-    /// The `[recordings] timezone` default for cameras without their own.
+    /// The zone for cameras without their own: `[recordings] timezone`, else
+    /// the server's.
     pub default_timezone: String,
     /// Whether a camera records now.
     pub recording: Arc<dyn Fn(Uuid) -> bool + Send + Sync>,

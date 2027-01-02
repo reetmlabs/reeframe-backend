@@ -90,8 +90,19 @@ pub struct RecordingsConfig {
     pub retention_disk_threshold_percent: f64,
     /// IANA timezone (e.g. "Europe/Berlin") used to compute daily recording
     /// coverage day boundaries for any camera with no timezone override of
-    /// its own.
+    /// its own. Empty means the server's own time zone.
     pub timezone: String,
+}
+
+impl RecordingsConfig {
+    /// The zone recording days are counted in for cameras without their own:
+    /// `timezone`, else the server's.
+    pub fn default_timezone(&self) -> String {
+        match self.timezone.trim() {
+            "" => vms_engine::tz::host_zone_name(),
+            zone => zone.to_owned(),
+        }
+    }
 }
 
 impl Default for RecordingsConfig {
@@ -99,7 +110,7 @@ impl Default for RecordingsConfig {
         Self {
             retention_days: 30,
             retention_disk_threshold_percent: 90.0,
-            timezone: "UTC".into(),
+            timezone: String::new(),
         }
     }
 }
@@ -755,6 +766,18 @@ fn flatten(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_days_default_to_the_configured_zone_else_the_servers() {
+        let mut recordings = RecordingsConfig::default();
+        assert_eq!(recordings.timezone, "");
+        assert_eq!(
+            recordings.default_timezone(),
+            vms_engine::tz::host_zone_name()
+        );
+        recordings.timezone = " Asia/Tokyo ".into();
+        assert_eq!(recordings.default_timezone(), "Asia/Tokyo");
+    }
 
     /// A fresh install defaults to "local" auth with no `jwks_url`, so it can
     /// boot and authenticate without any Coordinator setup.
