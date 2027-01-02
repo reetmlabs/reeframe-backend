@@ -95,7 +95,7 @@ impl CameraSource for RepoCameras {
             .into_iter()
             .map(|m| CtlCamera {
                 enabled: m.enabled,
-                recording: m.enabled && (self.recording)(m.id),
+                recording: (self.recording)(m.id),
                 id: m.id,
                 groups: m.group_names(),
                 state: state_of(&(self.status)(m.id)),
@@ -683,7 +683,10 @@ mod tests {
         let old = repo.create(create("Old gate", false)).await.unwrap();
         let source = Arc::new(RepoCameras {
             repo,
-            status: Arc::new(|_| vms_media::CameraStatus::default()),
+            status: Arc::new(|_| vms_media::CameraStatus {
+                live: true,
+                ..Default::default()
+            }),
             default_timezone: "Europe/Berlin".into(),
             recording: Arc::new(|_| true),
         });
@@ -712,11 +715,11 @@ mod tests {
                 "id": c.id.to_string(),
                 "name": c.name,
                 "groups": ["Yard"],
-                "state": "unknown",
+                "state": "online",
                 "has_sub": true,
                 "time_zone": "Europe/Berlin",
                 "enabled": enabled,
-                "recording": enabled,
+                "recording": true,
             })
         };
         let mut want = vec![(gate.id, entry(&gate, true)), (old.id, entry(&old, false))];
