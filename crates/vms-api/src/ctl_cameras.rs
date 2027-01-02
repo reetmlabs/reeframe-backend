@@ -95,14 +95,10 @@ impl CameraSource for RepoCameras {
             .into_iter()
             .map(|m| CtlCamera {
                 enabled: m.enabled,
-                recording: m.enabled && (self.recording)(m.id),
+                recording: (self.recording)(m.id),
                 id: m.id,
                 groups: m.group_names(),
-                state: if m.enabled {
-                    state_of(&(self.status)(m.id))
-                } else {
-                    CameraState::Unknown
-                },
+                state: state_of(&(self.status)(m.id)),
                 has_sub: m.sub_rtsp_url.is_some(),
                 time_zone: vms_engine::time_helpers::camera_zone(
                     m.timezone.as_deref(),
@@ -719,11 +715,11 @@ mod tests {
                 "id": c.id.to_string(),
                 "name": c.name,
                 "groups": ["Yard"],
-                "state": if enabled { "online" } else { "unknown" },
+                "state": "online",
                 "has_sub": true,
                 "time_zone": "Europe/Berlin",
                 "enabled": enabled,
-                "recording": enabled,
+                "recording": true,
             })
         };
         let mut want = vec![(gate.id, entry(&gate, true)), (old.id, entry(&old, false))];

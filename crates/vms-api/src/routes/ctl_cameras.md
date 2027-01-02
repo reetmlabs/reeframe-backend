@@ -24,11 +24,11 @@ Reply:
   - `id`: the camera's id, as `live.start` takes it.
   - `name`: up to 128 characters; longer names are cut.
   - `groups`: the camera's groups, at most 16, each up to 64 characters.
-  - `state`: `online` while video flows, `offline` while the backend wants the stream but it is down, `unknown` otherwise (not opened yet, or disabled).
+  - `state`: `online` while video flows, `offline` while the backend wants the stream but it is down, `unknown` otherwise (not opened yet).
   - `has_sub`: whether the camera has a sub stream.
   - `time_zone`: the IANA name of the zone the camera's recording days are counted in (`recordings.days`, below): the camera's own time zone, else the backend's `recordings.timezone`, else `UTC`. Use it to show the camera's local time and to pick a day for playback.
   - `enabled`: `false` for a disabled camera. It has no live video (`live.start` gets `unknown_camera`), but its recordings stay, and `recordings.days` and `recordings.ranges` take its id. Before 0.4.6 disabled cameras were left out of the list.
-  - `recording`: whether the camera records now, continuously or because an event started a recording. A disabled camera always has `state` `unknown` and `recording` `false`.
+  - `recording`: whether the camera records now, continuously or because an event started a recording. Disabling a camera withdraws it from live sessions but does not stop a recording that is running, so a disabled camera can still show `recording` `true` and `state` `online`.
 - `next`: `null` on the last page, else the cursor to pass as `after` for the next page.
 - A page holds at most 50 cameras, and fewer when needed to keep the reply under the 16 KiB `ctl` limit.
 
