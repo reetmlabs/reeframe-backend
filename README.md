@@ -124,7 +124,7 @@ For a quick live start, set the camera's sub stream to a keyframe every 1 s ([do
 
 In Docker, set `VMS_RTSP__PUBLIC_HOST` to the Docker host's address so `restream_url` is playable from another machine. Otherwise it contains the container's address.
 
-The container runs in UTC unless you set its time zone, either with `TZ` (`-e TZ=Europe/Berlin`, or `TZ: Europe/Berlin` under `environment` in `docker-compose.yml`) or by mounting the host's zone read-only (`-v /etc/localtime:/etc/localtime:ro`). `GET /system/health` reports it as `timezone`.
+The container runs in UTC unless you set its time zone, either with `TZ` (`-e TZ=Europe/Berlin`, or `TZ: Europe/Berlin` under `environment` in `docker-compose.yml`) or by mounting the host's zone read-only (`-v /etc/localtime:/etc/localtime:ro`). `GET /system/health` reports it as `timezone`. Cameras without their own time zone count their recording days in it unless `recordings.timezone` is set.
 
 For scripts and other services, mint a long-lived API key with `vms-daemon token generate`.
 

@@ -53,7 +53,7 @@ Generate it with `openssl rand -base64 32`.
 | `events.disk_low_percent` | `5` | The `disk_low` event when the recording disk has less free space than this percentage, once per crossing; `disk_recovered` when it is 1 point over it again. The health endpoint reports `degraded` under it too. |
 | `events.license_warning_days` | `14` | The `license_expiring` event this many days before a Pro license ends. Never on Community. |
 | `recordings.retention_disk_threshold_percent` | `90` | Above this disk usage, delete the oldest recordings first. `0` turns it off. |
-| `recordings.timezone` | `UTC` | IANA time zone for daily coverage summaries, for cameras without their own |
+| `recordings.timezone` | empty | IANA time zone for daily coverage summaries, for cameras without their own. Empty means the server's time zone (`TZ`, else `/etc/localtime`, else `/etc/timezone`, else `UTC`), as `GET /system/health` reports it |
 | `api.bind` | `0.0.0.0:8080` | REST API address |
 | `api.tls` | `true` | Serve the API over HTTPS. `false` serves plain HTTP, which is allowed only on a loopback `api.bind` (for a reverse proxy on the same machine) unless `api.allow_insecure_http` is set; anything else stops startup. |
 | `api.tls_cert_file`, `api.tls_key_file` | empty | PEM certificate chain and private key to serve. Set both or neither. When both are empty, the backend generates a self-signed certificate on its first start and keeps it in `tls/api.crt` and `tls/api.key` (mode 600) in `data_dir`. The daemon logs the leaf certificate's SHA-256 fingerprint at startup, and `vms-daemon fingerprint` prints it. Clients pin it. |

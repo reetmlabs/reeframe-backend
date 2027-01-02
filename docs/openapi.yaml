@@ -738,7 +738,8 @@ components:
     CameraTimezone:
       description: |-
         Per-camera override of the global `[recordings] timezone`. `null` means
-        "no override, inherit the global default."
+        "no override, inherit the global default" (the server's zone when that is
+        not set).
       properties:
         timezone:
           type:
@@ -3020,7 +3021,8 @@ components:
         timezone:
           description: |-
             The host's time zone as an IANA name, such as `Europe/Berlin`; `UTC`
-            when none is configured. Recordings use `recordings.timezone`.
+            when none is configured. Recording days use it for cameras without a
+            zone of their own when `recordings.timezone` is not set.
           type: string
         uptime_secs:
           format: uint64

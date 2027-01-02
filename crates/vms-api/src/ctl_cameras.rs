@@ -80,7 +80,8 @@ pub trait CameraSource: Send + Sync {
 pub struct RepoCameras {
     pub repo: vms_db::CameraRepo,
     pub status: Arc<dyn Fn(Uuid) -> vms_media::CameraStatus + Send + Sync>,
-    /// The `[recordings] timezone` default for cameras without their own.
+    /// The zone for cameras without their own: `[recordings] timezone`, else
+    /// the server's.
     pub default_timezone: String,
     pub recording: Arc<dyn Fn(Uuid) -> bool + Send + Sync>,
 }
