@@ -98,7 +98,11 @@ impl CameraSource for RepoCameras {
                 recording: m.enabled && (self.recording)(m.id),
                 id: m.id,
                 groups: m.group_names(),
-                state: state_of(&(self.status)(m.id)),
+                state: if m.enabled {
+                    state_of(&(self.status)(m.id))
+                } else {
+                    CameraState::Unknown
+                },
                 has_sub: m.sub_rtsp_url.is_some(),
                 time_zone: vms_engine::time_helpers::camera_zone(
                     m.timezone.as_deref(),
@@ -683,7 +687,10 @@ mod tests {
         let old = repo.create(create("Old gate", false)).await.unwrap();
         let source = Arc::new(RepoCameras {
             repo,
-            status: Arc::new(|_| vms_media::CameraStatus::default()),
+            status: Arc::new(|_| vms_media::CameraStatus {
+                live: true,
+                ..Default::default()
+            }),
             default_timezone: "Europe/Berlin".into(),
             recording: Arc::new(|_| true),
         });
@@ -712,7 +719,7 @@ mod tests {
                 "id": c.id.to_string(),
                 "name": c.name,
                 "groups": ["Yard"],
-                "state": "unknown",
+                "state": if enabled { "online" } else { "unknown" },
                 "has_sub": true,
                 "time_zone": "Europe/Berlin",
                 "enabled": enabled,
