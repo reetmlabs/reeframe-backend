@@ -153,6 +153,7 @@ pub struct CreatePipelineBody {
 #[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdatePipelineBody {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::nullable::deserialize")]
     pub description: Option<Option<String>>,
 }
 

@@ -20,7 +20,10 @@ fn resolve_camera_timezone(
     camera_timezone: Option<&str>,
     default_timezone: &str,
 ) -> crate::tz::Zone {
-    parse_iana_tz(camera_timezone.unwrap_or(default_timezone))
+    parse_iana_tz(crate::time_helpers::camera_zone_name(
+        camera_timezone,
+        default_timezone,
+    ))
 }
 
 /// Seconds before the first sample; later samples use the fast or slow interval.
@@ -1041,6 +1044,12 @@ mod tests {
     fn resolve_camera_timezone_falls_back_to_the_default() {
         let tz = resolve_camera_timezone(None, "Europe/Berlin");
         assert_eq!(tz.name(), "Europe/Berlin");
+    }
+
+    #[test]
+    fn resolve_camera_timezone_treats_a_blank_override_as_unset() {
+        let tz = resolve_camera_timezone(Some(" "), "Asia/Kolkata");
+        assert_eq!(tz.name(), "Asia/Kolkata");
     }
 
     #[test]

@@ -20,7 +20,9 @@ pub struct RetentionPolicyDto {
 /// a field leaves its current override unchanged.
 #[derive(Deserialize, salvo::oapi::ToSchema)]
 pub struct UpdateRetentionPolicyBody {
+    #[serde(default, deserialize_with = "crate::nullable::deserialize")]
     pub retention_days: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "crate::nullable::deserialize")]
     pub retention_disk_threshold_percent: Option<Option<f64>>,
 }
 

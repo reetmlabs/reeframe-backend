@@ -10,6 +10,7 @@ pub mod error;
 pub mod login_throttle;
 pub mod logs;
 pub mod middleware;
+pub mod nullable;
 pub mod openapi;
 pub mod reply;
 pub mod routes;
